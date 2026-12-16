@@ -4,6 +4,8 @@
 //   --blargg  segue o protocolo das ROMs de teste ($6000 status, $6004 texto).
 //             Saida: 0 passou, 1 falhou, 2 tempo esgotado.
 //   --hold    ex.: --hold START@60-70 --hold A,RIGHT@100-400
+//   --regs    imprime registradores da CPU e estado do DMC no fim
+//   --wav ARQ grava o audio (estereo, 16 bits, 48 kHz)
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
 #include <cstdio>
 #include <cstdlib>
@@ -55,16 +57,20 @@ int main(int argc, char** argv) {
         return 64;
     }
     uint64_t frames = 600;
-    std::string png;
+    std::string png, wav;
+    std::vector<int16_t> audio;
     bool blargg = false;
     bool hash = false;
+    bool regs = false;
     std::vector<Hold> holds;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--png" && i + 1 < argc) png = argv[++i];
+        else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
+        else if (a == "--regs") regs = true;
         else if (a == "--hold" && i + 1 < argc) {
             const std::string h = argv[++i];
             const auto at = h.find('@'), dash = h.find('-', at);
@@ -89,6 +95,10 @@ int main(int argc, char** argv) {
         for (const auto& h : holds)
             if (fr >= h.from && fr <= h.to) in.port[0].buttons |= h.buttons;
         core.run_frame(in, true);
+        if (!wav.empty()) {
+            const auto s2 = core.get_audio_samples();
+            audio.insert(audio.end(), s2.begin(), s2.end());
+        }
 
         if (blargg) {
             const bool sig = core.peek(0x6001) == 0xDE && core.peek(0x6002) == 0xB0 && core.peek(0x6003) == 0x61;
@@ -114,9 +124,28 @@ int main(int argc, char** argv) {
     }
     if (blargg && result == 2) std::printf("tempo esgotado; texto: %s\n", blargg_text(core).c_str());
 
+    if (regs) {
+        const auto& c = core.cpu_state();
+        const auto& d = core.apu_state().dmc;
+        std::printf("PC:%04X A:%02X X:%02X Y:%02X P:%02X S:%02X CYC:%llu | DMC left:%u full:%u irq:%u pend:%u\n", c.pc, c.a, c.x,
+                    c.y, c.p, c.s, (unsigned long long)c.cycles, d.bytes_left, d.buffer_full, d.irq_flag, d.dma_pending);
+    }
     uint32_t w, h;
     const uint32_t* fb = core.get_framebuffer(w, h);
     if (!png.empty()) tools::write_png(png, fb, w, h);
+    if (!wav.empty()) {
+        FILE* wf = std::fopen(wav.c_str(), "wb");
+        if (wf) {
+            const uint32_t data = uint32_t(audio.size() * 2), rate = 48000;
+            auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, wf); };
+            auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, wf); };
+            std::fwrite("RIFF", 1, 4, wf); u32(36 + data); std::fwrite("WAVEfmt ", 1, 8, wf);
+            u32(16); u16(1); u16(2); u32(rate); u32(rate * 4); u16(4); u16(16);
+            std::fwrite("data", 1, 4, wf); u32(data);
+            std::fwrite(audio.data(), 2, audio.size(), wf);
+            std::fclose(wf);
+        }
+    }
     if (hash) {
         const auto crc = db::crc32(reinterpret_cast<const uint8_t*>(fb), size_t(w) * h * 4);
         std::printf("%08X\n", crc);
