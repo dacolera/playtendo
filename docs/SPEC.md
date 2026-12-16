@@ -48,9 +48,9 @@ Desenvolver um emulador nativo, unificado e de altíssima precisão para **PlayS
 │   │   └── icore.hpp          # Contrato: reset(), run_frame(), serialize(), unserialize()
 │   │
 │   ├── /cores                 # Implementação 100% do zero (Zero Legado)
-│   │   ├── /nes               # CPU 6502 cycle-accurate, PPU dot-accurate, APU, Mappers
-│   │   ├── /snes              # CPU 65C816, PPU, SPC700, Coprocessadores (SA-1, SuperFX)
-│   │   └── /n64               # VR4300 Dynarec, Bus/RDRAM timing, RSP Dynarec, RDP
+│   │   ├── /vega              # NES: CPU 6502 cycle-accurate, PPU dot-accurate, APU, Mappers
+│   │   ├── /atlas             # SNES: CPU 65C816, PPU, SPC700, Coprocessadores (SA-1, SuperFX)
+│   │   └── /pandora           # N64: VR4300 Dynarec, Bus/RDRAM timing, RSP Dynarec, RDP
 │   │
 │   ├── /database              # Motor de Identificação e Perfis Automáticos
 │   │   ├── hash_scanner.cpp   # Cálculo rápido de CRC32 / SHA-1 (ignorando headers iNES/SMC)
@@ -63,6 +63,17 @@ Desenvolver um emulador nativo, unificado e de altíssima precisão para **PlayS
 │   └── /shaders               # Shaders GLSL/HLSL pré-compilados para SPIR-V
 └── CMakeLists.txt             # Toolchain Clang/LLVM direcionado para x86_64-scei-ps5
 ```
+
+### Codinomes dos cores
+Internamente (pastas, namespaces, classes, logs e mensagens de commit) cada core usa um codinome:
+
+| Console | Core |
+| --- | --- |
+| NES (Nintendinho) | **Vega** |
+| SNES | **Atlas** |
+| Nintendo 64 | **Pandora** |
+
+O nome do console continua sendo usado onde o assunto é o sistema e não o core: coluna `system` do `games.db` (`'NES'`, `'SNES'`, `'N64'`), detecção de ROM e textos para o usuário.
 
 ---
 
