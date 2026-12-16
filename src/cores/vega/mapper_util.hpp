@@ -3,12 +3,15 @@
 #include <cstring>
 
 #include "cart.hpp"
+#include "pod_state.hpp"
 
 namespace playtendo::vega {
 
 // Mapper com estado proprio numa struct POD (serializada com memcpy).
 template <class S>
 class MapperWith : public Mapper {
+    static_assert(kPodStateOk<S>, "estado de mapper com padding: declare o padding explicitamente (pod_state.hpp)");
+
 public:
     using Mapper::Mapper;
 

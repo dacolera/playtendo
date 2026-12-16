@@ -1,6 +1,7 @@
 #pragma once
 // Vega: APU do 2A03 (2 pulsos, triangulo, ruido, DMC, frame counter).
 // Avanca 1 ciclo de CPU por tick. Estado POD.
+#include "pod_state.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -14,6 +15,7 @@ struct ApuPulse {
     uint8_t enabled = 0, duty = 0, step = 0, length = 0, halt = 0;
     uint8_t sweep_enabled = 0, sweep_period = 0, sweep_negate = 0, sweep_shift = 0;
     uint8_t sweep_reload = 0, sweep_divider = 0;
+    uint8_t pad_ = 0;
     uint16_t period = 0, timer = 0;
     ApuEnvelope env;
 };
@@ -21,11 +23,13 @@ struct ApuPulse {
 struct ApuTriangle {
     uint8_t enabled = 0, length = 0, halt = 0;   // halt = flag de controle do contador linear
     uint8_t linear = 0, linear_reload_value = 0, linear_reload = 0, step = 0;
+    uint8_t pad_ = 0;
     uint16_t period = 0, timer = 0;
 };
 
 struct ApuNoise {
     uint8_t enabled = 0, length = 0, halt = 0, mode = 0, period_index = 0;
+    uint8_t pad_ = 0;
     uint16_t lfsr = 1, timer = 0;
     ApuEnvelope env;
 };
@@ -43,6 +47,7 @@ struct ApuState {
     ApuTriangle tri;
     ApuNoise noise;
     ApuDmc dmc;
+    uint8_t pad0_[2] = {};
     uint32_t fc_cycle = 0;        // ciclos desde o ultimo reset do frame counter
     uint8_t fc_mode5 = 0, fc_irq_inhibit = 0, fc_irq = 0;
     uint8_t fc_pending = 0, fc_pending_value = 0, fc_pending_delay = 0;
@@ -50,14 +55,25 @@ struct ApuState {
     // Mudancas feitas no mesmo ciclo de um clock de meio quadro (ver write).
     uint8_t len_reload_pending[4] = {}, len_reload_value[4] = {};
     uint8_t halt_pending[4] = {}, halt_value[4] = {};
+    uint8_t pad1_[5] = {};
     // Saida: media por amostra + filtros do circuito de saida do console.
     double acc = 0.0;
     uint32_t acc_count = 0;
+    uint32_t pad2_ = 0;
     double sample_phase = 0.0;
     double hp1_prev_in = 0.0, hp1_prev_out = 0.0;
     double hp2_prev_in = 0.0, hp2_prev_out = 0.0;
     double lp_prev = 0.0;
 };
+// ApuState tem double, e o trait de pod_state.hpp nao vale para ponto
+// flutuante: confere os canais pelo trait e o todo pela soma dos membros.
+// Um membro novo muda o sizeof e obriga a atualizar a soma.
+static_assert(kPodStateOk<ApuPulse> && kPodStateOk<ApuTriangle> && kPodStateOk<ApuNoise> && kPodStateOk<ApuDmc>,
+              "canal da APU com padding (pod_state.hpp)");
+static_assert(sizeof(ApuState) == 2 * sizeof(ApuPulse) + sizeof(ApuTriangle) + sizeof(ApuNoise) + sizeof(ApuDmc) +
+                                      2 + 4 + 7 + 4 * 4 + 5 + 8 + 4 + 4 + 6 * 8,
+              "ApuState com padding ou membro fora da soma (pod_state.hpp)");
+
 
 class ApuDmaBus {
 public:

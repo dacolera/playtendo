@@ -34,7 +34,7 @@ struct CpuState {
     uint8_t poll_prev = 0;      // amostra do penultimo ciclo
     uint8_t poll_cur = 0;       // amostra do ultimo ciclo
     uint8_t jammed = 0;         // opcode KIL/JAM executado
-    uint8_t pad_[5] = {};
+    uint8_t pad_[12] = {};
     uint64_t cycles = 0;
 };
 

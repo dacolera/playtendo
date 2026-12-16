@@ -2,6 +2,7 @@
 // Vega: console NES completo atras do contrato ICore.
 #include <array>
 #include <memory>
+#include <vector>
 
 #include "apu.hpp"
 #include "cart.hpp"
@@ -20,11 +21,13 @@ struct SystemState {
     uint8_t oam_dma_pending = 0;
     uint8_t dmc_dma_pending = 0;
     uint8_t apu_ticked = 0;      // APU ja avancou no ciclo atual
+    uint8_t pad0_[4] = {};
     uint64_t pad_last_read[2] = {~0ull, ~0ull};
     uint8_t oam_dma_page = 0;
     uint8_t pad_strobe = 0;
     uint8_t pad_shift[2] = {};
     uint8_t pad_latched[2] = {};
+    uint8_t pad1_[2] = {};
 };
 
 // Contadores para ferramentas (deteccao de placa em dumps sem header).
@@ -104,6 +107,10 @@ private:
     Ppu ppu_;
     Apu apu_;
     std::unique_ptr<Mapper> mapper_;
+    // Estado do cartucho logo apos a criacao: o reset(true) volta a ele (power
+    // cycle), preservando so a RAM com bateria.
+    std::vector<uint8_t> mapper_power_on_;
+    std::vector<uint8_t> battery_scratch_;
     SystemState sys_;
     uint8_t ram_[2048] = {};
 
