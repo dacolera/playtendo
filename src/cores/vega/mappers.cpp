@@ -121,6 +121,7 @@ class Mmc3 final : public MapperWith<Mmc3State> {
 public:
     Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
         if (info_.mapper == 119) chr_ram_.assign(8192, 0);
+        if (info_.mapper == 74) chr_ram_.assign(2048, 0);
         update();
     }
     void cpu_cycle() override { s_.cycle++; }
@@ -211,9 +212,12 @@ private:
             set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
         base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;
         base_.prg_ram_writable = !(s_.ram_protect & 0x40);
+        // Bloco externo de PRG: 47 (128 KB via $6000), 245 (256 KB pelo bit 1 de R0).
         const bool m47 = info_.mapper == 47;
-        const int prg_mask = m47 ? 0x0F : 0xFF, prg_or = m47 ? s_.outer << 4 : 0;
-        const int last = m47 ? (prg_or | 0x0F) : -1, second = m47 ? (prg_or | 0x0E) : -2;
+        int prg_mask = 0xFF, prg_or = 0, last = -1, second = -2;
+        if (m47) prg_mask = 0x0F, prg_or = s_.outer << 4;
+        if (info_.mapper == 245) prg_mask = 0x1F, prg_or = (s_.regs[0] & 2) << 4;
+        if (prg_mask != 0xFF) last = prg_or | (prg_mask & 0xFF), second = prg_or | (prg_mask - 1);
         if (s_.select & 0x40) {
             set_prg8(0, second);
             set_prg8(2, (s_.regs[6] & prg_mask) | prg_or);
@@ -235,6 +239,11 @@ private:
             int b = bank[slot];
             if (info_.mapper == 119 && (b & 0x40)) {
                 ram_slot_[slot] = int8_t(b & 7);
+                continue;
+            }
+            // 74 (Waixing): os bancos 8 e 9 sao 2 KB de CHR RAM na placa.
+            if (info_.mapper == 74 && (b == 8 || b == 9)) {
+                ram_slot_[slot] = int8_t(b & 1);
                 continue;
             }
             ram_slot_[slot] = -1;
@@ -363,7 +372,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 47: case 118: case 119: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 47: case 74: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);

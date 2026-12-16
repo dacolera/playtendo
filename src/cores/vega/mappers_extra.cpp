@@ -1355,7 +1355,7 @@ std::unique_ptr<Mapper> create_mapper_extra(const CartInfo& info, std::span<cons
     case 184: return std::make_unique<Sunsoft1>(info, prg, chr);
     case 185: return std::make_unique<M185>(info, prg, chr);
     case 232: return std::make_unique<M232>(info, prg, chr);
-    default: return nullptr;
+    default: return create_mapper_more(info, prg, chr);
     }
 }
 
