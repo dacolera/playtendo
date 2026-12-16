@@ -1,0 +1,20 @@
+/build*/
+/out/
+*.o
+*.a
+*.so
+*.elf
+*.spv
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+# ROMs e saves nunca entram no repositorio
+*.nes
+*.sfc
+*.smc
+*.z64
+*.v64
+*.n64
+*.srm
+*.state
