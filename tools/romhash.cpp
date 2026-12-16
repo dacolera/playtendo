@@ -8,11 +8,11 @@
 #include <iterator>
 #include <vector>
 
-static const char* system_name(retro::db::System s) {
+static const char* system_name(playtendo::db::System s) {
     switch (s) {
-    case retro::db::System::NES: return "NES";
-    case retro::db::System::SNES: return "SNES";
-    case retro::db::System::N64: return "N64";
+    case playtendo::db::System::NES: return "NES";
+    case playtendo::db::System::SNES: return "SNES";
+    case playtendo::db::System::N64: return "N64";
     default: return "UNKNOWN";
     }
 }
@@ -31,8 +31,8 @@ int main(int argc, char** argv) {
             continue;
         }
         std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const auto h = retro::db::hash_rom(data.data(), data.size(), retro::db::System::Unknown, argv[i]);
-        if (h.system == retro::db::System::Unknown) {
+        const auto h = playtendo::db::hash_rom(data.data(), data.size(), playtendo::db::System::Unknown, argv[i]);
+        if (h.system == playtendo::db::System::Unknown) {
             std::fprintf(stderr, "%s: sistema nao identificado ou ROM invalida\n", argv[i]);
             rc = 1;
             continue;

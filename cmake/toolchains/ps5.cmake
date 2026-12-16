@@ -8,7 +8,7 @@
 #   cmake -S . -B build-ps5 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/ps5.cmake \
 #         -DPS5_SDK_ROOT=/caminho/do/sdk
 
-set(RETRO_TARGET_PS5 ON CACHE BOOL "Build para PS5" FORCE)
+set(PLAYTENDO_TARGET_PS5 ON CACHE BOOL "Build para PS5" FORCE)
 set(CMAKE_SYSTEM_NAME FreeBSD)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
 

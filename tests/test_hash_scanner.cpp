@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-using namespace retro::db;
+using namespace playtendo::db;
 
 static int g_failures = 0;
 #define EXPECT(cond)                                                          \

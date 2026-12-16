@@ -8,7 +8,7 @@ completa em [`docs/SPEC.md`](docs/SPEC.md).
 
 | Módulo | Status |
 | --- | --- |
-| `src/core_interface/icore.hpp` | Contrato da spec, sem alterações |
+| `src/core_interface/icore.hpp` | Contrato v2: 4 controles, timing, firmwares, saves, vibração |
 | `src/database/hash_scanner` | Pronto: CRC32, SHA-1, normalização iNES/SMC/N64, com testes |
 | `assets/db/schema.sql` | Schema da spec + índice por CRC32 |
 | `tools/romhash` | Gera CRC32/SHA-1 de dumps para alimentar o `games.db` |
@@ -25,10 +25,11 @@ completa em [`docs/SPEC.md`](docs/SPEC.md).
 
 ## Build de host (Linux)
 
-Requer CMake 3.20+ e GCC 10+ ou Clang 14+.
+Requer CMake 3.20+ e GCC 10+ ou Clang 14+. Sem compilador novo no sistema, o Zig
+serve como toolchain (traz Clang e libc++): `pip install cmake ninja ziglang`.
 
 ```sh
-cmake -S . -B build
+cmake -S . -B build -G Ninja      # ou: CC="zig cc" CXX="zig c++" cmake ...
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/romhash caminho/da/rom.z64
