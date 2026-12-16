@@ -97,6 +97,15 @@ Versão 2 do contrato (16/12/2026). Em relação à versão original desta espec
 
 Continuam valendo: `load_rom`, `reset`, `run_frame(input, render_video)`, `state_size`, `serialize` e `unserialize` sem alocação durante o jogo.
 
+### Extensão opcional: mapa de memória (`imemory_map.hpp`)
+
+Ferramentas externas (conquistas, desafios, trapaças, depuração) leem e escrevem a RAM do jogo por uma interface separada, [`src/core_interface/imemory_map.hpp`](../src/core_interface/imemory_map.hpp). Ela **não faz parte do `ICore`**: o core implementa as duas interfaces, quem precisa descobre a extensão com `dynamic_cast<IMemoryMap*>`, e um core sem ela continua válido.
+
+* **`memory_regions()`:** regiões no mapa lógico de cada console, o mesmo que o RetroAchievements usa depois de dobrar espelhos. No Vega, a RAM interna fica em `0x0000-0x07FF` e a RAM do cartucho em `0x6000`, quando existir.
+* **`mem_read()`:** sem efeito colateral (não toca registro, barramento nem estado). Fora das regiões, devolve 0.
+* **`mem_write()`:** muda só a memória, como uma trapaça. Fora das regiões, não faz nada.
+* **Sem alocação** em `mem_read` e `mem_write`, que rodam a cada quadro junto do Run-Ahead.
+
 > **Nota sobre `run_frame(input, render_video)`:** Quando `render_video == false` (durante os frames especulativos do *Run-Ahead*), o core pula a rasterização final de pixels na PPU/RDP, economizando ciclos de CPU/GPU enquanto atualiza toda a lógica de estado e áudio.
 
 ---

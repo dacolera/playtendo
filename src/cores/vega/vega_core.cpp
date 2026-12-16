@@ -1,7 +1,9 @@
 #include "vega_core.hpp"
 #include "unif.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "palette.hpp"
 
@@ -45,6 +47,7 @@ VegaCore::~VegaCore() = default;
 void VegaCore::set_firmware(Firmware, std::span<const uint8_t>) {}
 
 bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
+    region_count_ = 0;
     if (is_unif(rom_data)) {
         std::vector<uint8_t> image;
         if (!unif_to_ines(rom_data, image)) return false;
@@ -61,8 +64,33 @@ bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     default: region_ = mapper_->info().nes2 && mapper_->info().timing == 0 ? Region::NTSC : region_hint_; break;
     }
     apply_region();
+    regions_[0] = {"WRAM", 0x0000, sizeof(ram_), MemEndian::Little};
+    region_count_ = 1;
+    if (const auto wram = mapper_->work_ram(); !wram.empty())
+        regions_[region_count_++] = {"PRG-RAM", 0x6000, uint32_t(std::min<size_t>(wram.size(), 0x2000)),
+                                     MemEndian::Little};
     reset(true);
     return true;
+}
+
+uint8_t VegaCore::mem_read(uint32_t address) const {
+    if (address < sizeof(ram_)) return ram_[address];
+    if (mapper_ && address >= 0x6000 && address < 0x8000) {
+        const auto wram = std::as_const(*mapper_).work_ram();
+        if (address - 0x6000 < wram.size()) return wram[address - 0x6000];
+    }
+    return 0;
+}
+
+void VegaCore::mem_write(uint32_t address, uint8_t value) {
+    if (address < sizeof(ram_)) {
+        ram_[address] = value;
+        return;
+    }
+    if (mapper_ && address >= 0x6000 && address < 0x8000) {
+        const auto wram = mapper_->work_ram();
+        if (address - 0x6000 < wram.size()) wram[address - 0x6000] = value;
+    }
 }
 
 void VegaCore::reset(bool hard_reset) {
