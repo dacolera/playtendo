@@ -1,14 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 project(playtendo LANGUAGES CXX)
 
-# C++20 obrigatorio (std::span no contrato dos cores). Host: GCC 10+ ou Clang 14+.
+# C++20 obrigatorio (std::span no contrato dos cores). Host: GCC 10+ ou Clang 14+
+# (ou Zig: CC="zig cc" CXX="zig c++", que traz Clang e libc++).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(RETRO_BUILD_TESTS "Compila os testes de host" ON)
-option(RETRO_BUILD_TOOLS "Compila as ferramentas de desenvolvimento (romhash)" ON)
+option(PLAYTENDO_BUILD_TESTS "Compila os testes de host" ON)
+option(PLAYTENDO_BUILD_TOOLS "Compila as ferramentas de desenvolvimento (romhash)" ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -19,25 +20,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # ---------------------------------------------------------------- contrato dos cores
-add_library(retro_core_interface INTERFACE)
-target_include_directories(retro_core_interface INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_library(playtendo_core_interface INTERFACE)
+target_include_directories(playtendo_core_interface INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # ---------------------------------------------------------------- banco de perfis
-add_library(retro_database STATIC
+add_library(playtendo_database STATIC
   src/database/hash_scanner.cpp
 )
-target_include_directories(retro_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # ---------------------------------------------------------------- ferramentas
-if(RETRO_BUILD_TOOLS AND NOT RETRO_TARGET_PS5)
+if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(romhash tools/romhash.cpp)
-  target_link_libraries(romhash PRIVATE retro_database)
+  target_link_libraries(romhash PRIVATE playtendo_database)
 endif()
 
 # ---------------------------------------------------------------- testes
-if(RETRO_BUILD_TESTS AND NOT RETRO_TARGET_PS5)
+if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   enable_testing()
   add_executable(test_hash_scanner tests/test_hash_scanner.cpp)
-  target_link_libraries(test_hash_scanner PRIVATE retro_database)
+  target_link_libraries(test_hash_scanner PRIVATE playtendo_database)
   add_test(NAME hash_scanner COMMAND test_hash_scanner)
+
+  add_executable(test_icore_compiles tests/test_icore_compiles.cpp)
+  target_link_libraries(test_icore_compiles PRIVATE playtendo_core_interface)
+  add_test(NAME icore_compiles COMMAND test_icore_compiles)
 endif()

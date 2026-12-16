@@ -83,44 +83,19 @@ O nome do console continua sendo usado onde o assunto é o sistema e não o core
 ---
 
 ## 4. Contrato dos Cores (`icore.hpp`)
-Para que o sistema de **Run-Ahead** e o **Menu Rápido** funcionem de forma idêntica nos três consoles sem vazamento de memória ou dessincronização, todo core escrito do zero deve obedecer rigorosamente a esta interface:
+Para que o sistema de **Run-Ahead** e o **Menu Rápido** funcionem de forma idêntica nos três consoles sem vazamento de memória ou dessincronização, todo core escrito do zero deve obedecer rigorosamente à interface em [`src/core_interface/icore.hpp`](../src/core_interface/icore.hpp) (namespace `playtendo`).
 
-```cpp
-#pragma once
-#include <cstdint>
-#include <span>
+Versão 2 do contrato (16/12/2026). Em relação à versão original desta especificação:
 
-struct InputState {
-    uint32_t buttons;     // Bitmask padronizado
-    int16_t analog_x;
-    int16_t analog_y;
-    int16_t analog_rx;    // Usado para C-Buttons no N64
-    int16_t analog_ry;
-    float gyro_x, gyro_y; // Emulação de Zapper (NES) e SNES Mouse
-};
+* **Até 4 controles:** `run_frame` recebe um `InputFrame` com 4 portas (N64 e multitap do SNES).
+* **Botões padronizados:** enum `Button` define o bitmask de `InputState::buttons`.
+* **Timing:** `av_info()` informa quadros por segundo, taxa de áudio, resolução máxima e região (NTSC, PAL, Dendy).
+* **Firmwares:** `set_firmware()` recebe dumps opcionais (BIOS do FDS, coprocessadores do SNES, PIF do N64), conforme a regra de LLE da premissa 1.
+* **Saves do cartucho:** `battery_ram()` expõe SRAM, EEPROM ou FlashRAM para a plataforma gravar.
+* **Formatos fixos:** vídeo em XRGB8888 (`const uint32_t*`); áudio estéreo intercalado em int16.
+* **Vibração:** `rumble(port)` devolve a intensidade pedida pelo jogo.
 
-class ICore {
-public:
-    virtual ~ICore() = default;
-
-    // Inicialização e carregamento
-    virtual bool load_rom(std::span<const uint8_t> rom_data) = 0;
-    virtual void reset(bool hard_reset) = 0;
-
-    // Execução determinística de exato 1 frame de vídeo
-    virtual void run_frame(const InputState& input, bool render_video) = 0;
-
-    // Serialização ultrarrápida em memória para Run-Ahead e Save States
-    // O buffer deve ser pré-alocado para evitar malloc/new durante o gameplay
-    virtual size_t state_size() const = 0;
-    virtual bool serialize(std::span<uint8_t> buffer) const = 0;
-    virtual bool unserialize(std::span<const uint8_t> buffer) = 0;
-
-    // Ponteiros diretos para o pipeline Vulkan e Áudio
-    virtual const void* get_framebuffer(uint32_t& width, uint32_t& height) const = 0;
-    virtual std::span<const int16_t> get_audio_samples() const = 0;
-};
-```
+Continuam valendo: `load_rom`, `reset`, `run_frame(input, render_video)`, `state_size`, `serialize` e `unserialize` sem alocação durante o jogo.
 
 > **Nota sobre `run_frame(input, render_video)`:** Quando `render_video == false` (durante os frames especulativos do *Run-Ahead*), o core pula a rasterização final de pixels na PPU/RDP, economizando ciclos de CPU/GPU enquanto atualiza toda a lógica de estado e áudio.
 

@@ -13,7 +13,7 @@
 #include <span>
 #endif
 
-namespace retro::db {
+namespace playtendo::db {
 
 enum class System : uint8_t { Unknown, NES, SNES, N64 };
 
@@ -60,4 +60,4 @@ inline RomHash hash_rom(std::span<const uint8_t> rom, System system = System::Un
 }
 #endif
 
-} // namespace retro::db
+} // namespace playtendo::db

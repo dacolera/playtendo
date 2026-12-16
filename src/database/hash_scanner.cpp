@@ -4,7 +4,7 @@
 #include <cctype>
 #include <cstring>
 
-namespace retro::db {
+namespace playtendo::db {
 namespace {
 
 // ---------------------------------------------------------------- CRC32 (IEEE 802.3, refletido)
@@ -193,4 +193,4 @@ std::string RomHash::sha1_hex() const {
     return s;
 }
 
-} // namespace retro::db
+} // namespace playtendo::db
