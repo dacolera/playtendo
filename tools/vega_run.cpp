@@ -7,6 +7,7 @@
 //   --regs    imprime registradores da CPU e estado do DMC no fim
 //   --wav ARQ grava o audio (estereo, 16 bits, 48 kHz)
 //   --sweep   aperta Start/A em ciclos e classifica: ok, black, frozen, jam
+//   --state-check salva o estado no meio, refaz o fim a partir dele e compara
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
     bool hash = false;
     bool regs = false;
     bool sweep = false;
+    bool state_check = false;
     std::vector<Hold> holds;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -74,6 +76,7 @@ int main(int argc, char** argv) {
         else if (a == "--hash") hash = true;
         else if (a == "--regs") regs = true;
         else if (a == "--sweep") sweep = true;
+        else if (a == "--state-check") state_check = true;
         else if (a == "--hold" && i + 1 < argc) {
             const std::string h = argv[++i];
             const auto at = h.find('@'), dash = h.find('-', at);
@@ -96,12 +99,18 @@ int main(int argc, char** argv) {
     uint32_t last_crc = 0;
     int reset_wait = -1;
     bool reset_armed = true;
-    for (uint64_t fr = 0; fr < frames; ++fr) {
+    auto input_for = [&](uint64_t fr) {
         InputFrame in;
         for (const auto& h : holds)
             if (fr >= h.from && fr <= h.to) in.port[0].buttons |= h.buttons;
         if (sweep && fr >= 300 && fr % 300 < 6) in.port[0].buttons |= ((fr / 300) & 1) ? BTN_START : BTN_A;
-        core.run_frame(in, true);
+        return in;
+    };
+    std::vector<uint8_t> mid_state(state_check ? core.state_size() : 0);
+    const uint64_t mid_frame = frames / 2;
+    for (uint64_t fr = 0; fr < frames; ++fr) {
+        if (state_check && fr == mid_frame) core.serialize(mid_state);
+        core.run_frame(input_for(fr), true);
         if (sweep) {
             uint32_t sw, sh;
             const uint32_t* sfb = core.get_framebuffer(sw, sh);
@@ -135,6 +144,18 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+    }
+    if (state_check) {
+        // Estado final da execucao continua contra o refeito a partir do meio.
+        std::vector<uint8_t> end_a(core.state_size()), end_b(core.state_size());
+        core.serialize(end_a);
+        core.unserialize(mid_state);
+        for (uint64_t fr = mid_frame; fr < frames; ++fr) core.run_frame(input_for(fr), true);
+        core.serialize(end_b);
+        size_t diff = 0;
+        while (diff < end_a.size() && end_a[diff] == end_b[diff]) ++diff;
+        if (diff == end_a.size()) std::printf("STATECHECK ok\n");
+        else std::printf("STATECHECK diverge no byte %zu de %zu\n", diff, end_a.size());
     }
     if (blargg && result == 2) std::printf("tempo esgotado; texto: %s\n", blargg_text(core).c_str());
 

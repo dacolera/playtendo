@@ -70,7 +70,7 @@ void VegaCore::run_ppu_until(uint64_t clock) {
 
 void VegaCore::apu_step() {
     if (!sys_.apu_ticked) {
-        apu_.tick();
+        apu_.tick(mapper_->audio_out());
         sys_.apu_ticked = 1;
     }
 }

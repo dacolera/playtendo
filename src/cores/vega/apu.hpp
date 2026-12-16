@@ -71,7 +71,7 @@ public:
 
     void power_on();
     void reset();
-    void tick();                         // 1 ciclo de CPU
+    void tick(double expansion = 0.0);   // 1 ciclo de CPU; expansion = som do cartucho
     void write(uint16_t addr, uint8_t v);
     uint8_t read_status(uint8_t open_bus);  // $4015
     uint8_t peek_status() const;

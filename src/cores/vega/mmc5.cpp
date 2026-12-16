@@ -9,9 +9,10 @@
 //   bancos de CHR com sprites 8x16 e aplicar atributos estendidos e split.
 // - Sem leituras do PPU por 3 ciclos de CPU (vblank ou renderizacao
 //   desligada), ou lendo o vetor de NMI, o "in frame" cai.
-// O som (dois pulsos e PCM) vem junto com os outros sons de expansao.
+// Som: dois pulsos e PCM (expansion_audio.hpp).
 #include <cstring>
 
+#include "expansion_audio.hpp"
 #include "mapper_util.hpp"
 
 namespace playtendo::vega {
@@ -34,6 +35,7 @@ struct Mmc5State {
     uint8_t ext_byte = 0, split_tile = 0, in_split = 0, split_y = 0;
     uint8_t pad_[4] = {};
     uint8_t exram[1024] = {};
+    Mmc5Audio audio;
 };
 
 class Mmc5 final : public MapperWith<Mmc5State> {
@@ -53,7 +55,10 @@ public:
 
     bool irq() const override { return s_.irq_pending && s_.irq_enabled; }
 
+    double audio_out() const override { return s_.audio.output(); }
+
     void cpu_cycle() override {
+        s_.audio.cpu_cycle();
         if (s_.idle_cycles < 3 && ++s_.idle_cycles == 3) {
             s_.in_frame = 0;
             s_.fetch_index = 0xFFFF;
@@ -95,6 +100,7 @@ public:
             s_.irq_pending = 0;
             return v;
         }
+        case 0x5015: return s_.audio.status();
         case 0x5205: return uint8_t(s_.mul_a * s_.mul_b);
         case 0x5206: return uint8_t((s_.mul_a * s_.mul_b) >> 8);
         }
@@ -151,7 +157,9 @@ public:
         case 0x5204: s_.irq_enabled = v >> 7; return;
         case 0x5205: s_.mul_a = v; return;
         case 0x5206: s_.mul_b = v; return;
-        default: return;  // $5000-$5015: som
+        default:
+            if (addr >= 0x5000 && addr <= 0x5015) s_.audio.write(addr, v);
+            return;
         }
         update_prg();
     }

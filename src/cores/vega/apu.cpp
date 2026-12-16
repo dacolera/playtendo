@@ -377,7 +377,7 @@ void Apu::dmc_dma_complete(uint8_t value) {
 
 // ---------------------------------------------------------------- tick
 
-void Apu::tick() {
+void Apu::tick(double expansion) {
     // Frame counter.
     bool q = false, h = false;
     if (st_.fc_pending && --st_.fc_pending_delay == 0) {
@@ -425,7 +425,7 @@ void Apu::tick() {
     st_.odd_cycle ^= 1;
 
     // Saida de audio.
-    st_.acc += mix();
+    st_.acc += mix() + expansion;
     st_.acc_count++;
     st_.sample_phase += 1.0;
     if (st_.sample_phase >= cycles_per_sample_) {

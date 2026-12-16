@@ -3,6 +3,7 @@
 // hardware; o estado proprio fica numa struct POD.
 #include <cstring>
 
+#include "expansion_audio.hpp"
 #include "mapper_util.hpp"
 
 namespace playtendo::vega {
@@ -386,17 +387,22 @@ private:
     bool vrc2_ = false;
 };
 
-// 24 e 26: VRC6 (bancos e IRQ; o som de expansao vem depois).
+// 24 e 26: VRC6 (bancos, IRQ e som).
 struct Vrc6State {
     uint8_t prg16 = 0, prg8 = 0, ctrl = 0, chr[8] = {};
     uint8_t pad_[1] = {};
     VrcIrq irq;
+    Vrc6Audio audio;
 };
 class Vrc6 final : public MapperWith<Vrc6State> {
 public:
     Vrc6(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
-    void cpu_cycle() override { s_.irq.cpu_cycle(); }
+    void cpu_cycle() override {
+        s_.irq.cpu_cycle();
+        s_.audio.cpu_cycle();
+    }
     bool irq() const override { return s_.irq.flag; }
+    double audio_out() const override { return s_.audio.output(); }
     void cpu_write(uint16_t addr, uint8_t v) override {
         if (addr < 0x8000) {
             if (s_.ctrl & 0x80) Mapper::cpu_write(addr, v);
@@ -406,7 +412,11 @@ public:
         if (info_.mapper == 26) reg = ((reg & 1) << 1) | ((reg >> 1) & 1);
         switch (addr & 0xF000) {
         case 0x8000: s_.prg16 = v & 0x0F; break;
-        case 0xB000: if (reg == 3) s_.ctrl = v; break;
+        case 0x9000: case 0xA000: s_.audio.write(uint16_t(addr & 0xF000), reg, v); return;
+        case 0xB000:
+            if (reg == 3) s_.ctrl = v;
+            else s_.audio.write(0xB000, reg, v);
+            break;
         case 0xC000: s_.prg8 = v & 0x1F; break;
         case 0xD000: s_.chr[reg] = v; break;
         case 0xE000: s_.chr[4 + reg] = v; break;
@@ -415,7 +425,7 @@ public:
             else if (reg == 1) s_.irq.write_control(v);
             else if (reg == 2) s_.irq.ack();
             return;
-        default: return;  // $9000-$A002: som de expansao
+        default: return;
         }
         update();
     }
@@ -440,6 +450,55 @@ private:
             break;
         }
         set_mirroring(kMirVHAB[(s_.ctrl >> 2) & 3]);
+    }
+};
+
+// 85: VRC7 (bancos e IRQ; a sintese FM do OPLL vem depois). Cada par de
+// registros e separado por A4 (VRC7a) ou A3 (VRC7b); aceitamos os dois.
+struct Vrc7State {
+    uint8_t prg[3] = {}, chr[8] = {}, ctrl = 0;
+    uint8_t pad_[4] = {};
+    VrcIrq irq;
+};
+class Vrc7 final : public MapperWith<Vrc7State> {
+public:
+    Vrc7(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
+    void cpu_cycle() override { s_.irq.cpu_cycle(); }
+    bool irq() const override { return s_.irq.flag; }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x6000 && addr < 0x8000 && !(s_.ctrl & 0x80)) return open_bus;
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) {
+            if (s_.ctrl & 0x80) Mapper::cpu_write(addr, v);
+            return;
+        }
+        const bool second = (addr & 0x18) != 0;
+        switch (addr & 0xF000) {
+        case 0x8000: s_.prg[second ? 1 : 0] = v & 0x3F; break;
+        case 0x9000: if (!second) s_.prg[2] = v & 0x3F; else return; break;  // $9010/$9030: FM
+        case 0xA000: case 0xB000: case 0xC000: case 0xD000:
+            s_.chr[((addr - 0xA000) >> 11) | (second ? 1 : 0)] = v;
+            break;
+        case 0xE000:
+            if (second) { s_.irq.latch = v; return; }
+            s_.ctrl = v;
+            break;
+        default:  // $F000
+            if (second) s_.irq.ack();
+            else s_.irq.write_control(v);
+            return;
+        }
+        update();
+    }
+
+private:
+    void update() {
+        for (int i = 0; i < 3; ++i) set_prg8(i, s_.prg[i]);
+        set_prg8(3, -1);
+        for (int i = 0; i < 8; ++i) set_chr1(i, s_.chr[i]);
+        set_mirroring(kMirVHAB[s_.ctrl & 3]);
     }
 };
 
@@ -539,6 +598,7 @@ struct N163State {
     uint8_t irq_flag = 0;
     uint8_t pad2_[1] = {};
     uint8_t sound_ram[128] = {};
+    N163Audio audio;
 };
 class Namco163 final : public MapperWith<N163State> {
 public:
@@ -546,8 +606,11 @@ public:
         n163_ = info_.mapper == 19;
         update();
     }
+    double audio_out() const override { return n163_ ? s_.audio.output(s_.sound_ram) : 0.0; }
     void cpu_cycle() override {
-        if (!n163_ || !(s_.counter & 0x8000) || (s_.counter & 0x7FFF) == 0x7FFF) return;
+        if (!n163_) return;
+        s_.audio.cpu_cycle(s_.sound_ram);
+        if (!(s_.counter & 0x8000) || (s_.counter & 0x7FFF) == 0x7FFF) return;
         s_.counter++;
         if ((s_.counter & 0x7FFF) == 0x7FFF) s_.irq_flag = 1;
     }
@@ -588,7 +651,11 @@ public:
         const int idx = (addr - 0x8000) >> 11;  // 0-15
         if (idx < 8) s_.chr[idx] = v;
         else if (idx < 12) { s_.nt[idx - 8] = v; s_.nt_written = 1; }
-        else if (idx == 12) { s_.prg[0] = v & 0x3F; s_.mirroring340 = v >> 6; }
+        else if (idx == 12) {
+            s_.prg[0] = v & 0x3F;
+            s_.mirroring340 = v >> 6;
+            s_.audio.disabled = (v >> 6) & 1;  // N163: bit 6 desliga o som
+        }
         else if (idx == 13) { s_.prg[1] = v & 0x3F; s_.chr_ram_off = v >> 6; }
         else if (idx == 14) s_.prg[2] = v & 0x3F;
         else s_.sound_addr = v;
@@ -1060,19 +1127,22 @@ private:
     }
 };
 
-// 69: Sunsoft FME-7 / 5A / 5B (o som do 5B vem depois).
+// 69: Sunsoft FME-7 / 5A / 5B (com o som do 5B).
 struct Fme7State {
     uint8_t command = 0, chr[8] = {}, prg[4] = {}, mirroring = 0, irq_ctrl = 0, irq_flag = 0;
     uint16_t counter = 0;
+    Sunsoft5bAudio audio;
 };
 class Fme7 final : public MapperWith<Fme7State> {
 public:
     Fme7(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
     void cpu_cycle() override {
+        s_.audio.cpu_cycle();
         if (!(s_.irq_ctrl & 0x80)) return;
         if (s_.counter == 0 && (s_.irq_ctrl & 1)) s_.irq_flag = 1;
         s_.counter--;
     }
+    double audio_out() const override { return s_.audio.output(); }
     bool irq() const override { return s_.irq_flag; }
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
         if (addr >= 0x6000 && addr < 0x8000) {
@@ -1092,7 +1162,8 @@ public:
         switch (addr & 0xE000) {
         case 0x8000: s_.command = v & 0x0F; return;
         case 0xA000: break;
-        default: return;  // $C000/$E000: som do 5B
+        case 0xC000: s_.audio.write_select(v); return;
+        default: s_.audio.write_data(v); return;
         }
         const int c = s_.command;
         if (c < 8) s_.chr[c] = v;
@@ -1256,6 +1327,7 @@ std::unique_ptr<Mapper> create_mapper_extra(const CartInfo& info, std::span<cons
     case 21: case 22: case 23: case 25: return std::make_unique<Vrc24>(info, prg, chr);
     case 24: case 26: return std::make_unique<Vrc6>(info, prg, chr);
     case 32: return std::make_unique<IremG101>(info, prg, chr);
+    case 85: return std::make_unique<Vrc7>(info, prg, chr);
     case 33: case 48: return std::make_unique<TaitoTc>(info, prg, chr);
     case 64: return std::make_unique<Rambo1>(info, prg, chr);
     case 65: return std::make_unique<IremH3001>(info, prg, chr);

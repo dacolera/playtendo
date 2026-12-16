@@ -60,6 +60,8 @@ public:
     virtual void ppu_reg_write(uint16_t /*reg*/, uint8_t /*value*/) {}
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
+    // Som de expansao, na escala do mixer da APU (0 sem chip de som).
+    virtual double audio_out() const { return 0.0; }
     virtual void reset(bool /*hard*/) {}
 
     // Serializacao: base + memoria do cartucho + estado do mapper.
