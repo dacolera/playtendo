@@ -2,22 +2,10 @@
 // Estado proprio de cada mapper fica numa struct POD (serializada com memcpy).
 #include <cstring>
 
-#include "cart.hpp"
+#include "mapper_util.hpp"
 
 namespace playtendo::vega {
 namespace {
-
-template <class S>
-class MapperWith : public Mapper {
-public:
-    using Mapper::Mapper;
-
-protected:
-    size_t extra_size() const override { return sizeof(S); }
-    void save_extra(uint8_t* out) const override { std::memcpy(out, &s_, sizeof(S)); }
-    void load_extra(const uint8_t* in) override { std::memcpy(&s_, in, sizeof(S)); }
-    S s_{};
-};
 
 // ---------------------------------------------------------------- 0: NROM
 class Nrom final : public Mapper {
@@ -335,7 +323,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 34: return std::make_unique<Bnrom>(info, prg, chr);
     case 66: return std::make_unique<Gxrom>(info, prg, chr);
     case 71: return std::make_unique<Camerica>(info, prg, chr);
-    default: return nullptr;
+    default: return create_mapper_extra(info, prg, chr);
     }
 }
 

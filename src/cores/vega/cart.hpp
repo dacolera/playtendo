@@ -32,11 +32,15 @@ bool parse_ines(std::span<const uint8_t> rom, CartInfo& info, size_t& prg_offset
 struct MapperBaseState {
     uint32_t prg_off[4] = {};   // janelas de 8 KB em $8000, $A000, $C000, $E000
     uint32_t chr_off[8] = {};   // janelas de 1 KB em $0000-$1FFF
-    uint8_t nt_page[4] = {};    // pagina de 1 KB por nametable (0-1 CIRAM, 2-3 extra)
+    // Pagina de 1 KB por nametable: 0-1 CIRAM, 2-3 RAM extra (quatro telas),
+    // kNtChr + n = banco n de 1 KB da CHR ROM (Sunsoft-4).
+    uint16_t nt_page[4] = {};
     uint8_t prg_ram_enabled = 1;
     uint8_t prg_ram_writable = 1;
     uint8_t pad_[2] = {};
 };
+
+constexpr uint16_t kNtChr = 0x100;
 
 class Mapper {
 public:
@@ -52,6 +56,8 @@ public:
     virtual uint8_t ppu_read(uint16_t addr);
     virtual void ppu_write(uint16_t addr, uint8_t value);
     virtual void ppu_addr(uint16_t /*addr*/) {}
+    // Escrita da CPU num registro do PPU ($2000-$2007): o MMC5 espia $2000 e $2001.
+    virtual void ppu_reg_write(uint16_t /*reg*/, uint8_t /*value*/) {}
     virtual void cpu_cycle() {}
     virtual bool irq() const { return false; }
     virtual void reset(bool /*hard*/) {}
@@ -78,6 +84,7 @@ protected:
     void set_chr4(int slot, int bank);
     void set_chr8(int bank);
     void set_mirroring(Mirroring m);
+    void set_nt_chr(int slot, int bank);  // nametable vinda da CHR ROM
 
     uint8_t prg_ram_read(uint16_t addr, uint8_t open_bus) const;
     void prg_ram_write(uint16_t addr, uint8_t v);

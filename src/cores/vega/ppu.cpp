@@ -10,6 +10,7 @@ void Ppu::power_on() {
     st_ = PpuState{};
     st_.scanline = 0;
     st_.dot = 0;
+    st_.ready = warmup_ ? 0 : 1;
 }
 
 void Ppu::reset() {
@@ -17,7 +18,7 @@ void Ppu::reset() {
     st_.w = 0;
     st_.read_buffer = 0;
     st_.odd_frame = 0;
-    st_.ready = 0;
+    st_.ready = warmup_ ? 0 : 1;
     st_.t = 0;
     st_.x = 0;
 }

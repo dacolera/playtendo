@@ -35,6 +35,8 @@ add_library(playtendo_vega STATIC
   src/cores/vega/cart.cpp
   src/cores/vega/cpu.cpp
   src/cores/vega/mappers.cpp
+  src/cores/vega/mappers_extra.cpp
+  src/cores/vega/mmc5.cpp
   src/cores/vega/palette.cpp
   src/cores/vega/ppu.cpp
   src/cores/vega/vega_core.cpp
