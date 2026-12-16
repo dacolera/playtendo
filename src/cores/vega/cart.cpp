@@ -99,14 +99,19 @@ void Mapper::set_chr8(int bank) {
     for (int i = 0; i < 8; ++i) set_chr1(i, bank * 8 + i);
 }
 void Mapper::set_mirroring(Mirroring m) {
-    static constexpr uint8_t kPages[5][4] = {
+    static constexpr uint16_t kPages[5][4] = {
         {0, 0, 1, 1}, // horizontal
         {0, 1, 0, 1}, // vertical
         {0, 0, 0, 0}, // tela unica A
         {1, 1, 1, 1}, // tela unica B
         {0, 1, 2, 3}, // quatro telas
     };
-    std::memcpy(base_.nt_page, kPages[int(m)], 4);
+    std::memcpy(base_.nt_page, kPages[int(m)], sizeof(base_.nt_page));
+}
+void Mapper::set_nt_chr(int slot, int bank) {
+    const int count = int(chr_.size() / 1024);
+    if (count == 0) return;
+    base_.nt_page[slot & 3] = uint16_t(kNtChr + (unsigned(bank) % unsigned(count)));
 }
 
 uint8_t Mapper::prg_ram_read(uint16_t addr, uint8_t open_bus) const {
@@ -129,14 +134,18 @@ void Mapper::cpu_write(uint16_t addr, uint8_t value) {
 
 uint8_t Mapper::ppu_read(uint16_t addr) {
     if (addr < 0x2000) return chr_[base_.chr_off[addr >> 10] + (addr & 0x3FF)];
-    return ciram_[base_.nt_page[(addr >> 10) & 3] * 1024 + (addr & 0x3FF)];
+    const uint16_t page = base_.nt_page[(addr >> 10) & 3];
+    if (page >= kNtChr) return chr_[size_t(page - kNtChr) * 1024 + (addr & 0x3FF)];
+    return ciram_[page * 1024 + (addr & 0x3FF)];
 }
 void Mapper::ppu_write(uint16_t addr, uint8_t value) {
     if (addr < 0x2000) {
         if (chr_is_ram_) chr_[base_.chr_off[addr >> 10] + (addr & 0x3FF)] = value;
         return;
     }
-    ciram_[base_.nt_page[(addr >> 10) & 3] * 1024 + (addr & 0x3FF)] = value;
+    const uint16_t page = base_.nt_page[(addr >> 10) & 3];
+    if (page >= kNtChr) return;
+    ciram_[page * 1024 + (addr & 0x3FF)] = value;
 }
 
 std::span<uint8_t> Mapper::battery_ram() {

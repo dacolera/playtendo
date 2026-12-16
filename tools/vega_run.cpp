@@ -6,6 +6,8 @@
 //   --hold    ex.: --hold START@60-70 --hold A,RIGHT@100-400
 //   --regs    imprime registradores da CPU e estado do DMC no fim
 //   --wav ARQ grava o audio (estereo, 16 bits, 48 kHz)
+//   --sweep   aperta Start/A em ciclos e classifica: ok, black, frozen, jam
+//   --state-check salva o estado no meio, refaz o fim a partir dele e compara
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +64,8 @@ int main(int argc, char** argv) {
     bool blargg = false;
     bool hash = false;
     bool regs = false;
+    bool sweep = false;
+    bool state_check = false;
     std::vector<Hold> holds;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -71,6 +75,8 @@ int main(int argc, char** argv) {
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
         else if (a == "--regs") regs = true;
+        else if (a == "--sweep") sweep = true;
+        else if (a == "--state-check") state_check = true;
         else if (a == "--hold" && i + 1 < argc) {
             const std::string h = argv[++i];
             const auto at = h.find('@'), dash = h.find('-', at);
@@ -83,18 +89,35 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     vega::VegaCore core;
     if (!core.load_rom(rom)) {
-        std::fprintf(stderr, "ROM invalida ou mapper sem suporte\n");
+        if (sweep) std::printf("SWEEP status=unsupported\n");
+        else std::fprintf(stderr, "ROM invalida ou mapper sem suporte\n");
         return 3;
     }
 
     int result = 2;
+    uint64_t still = 0;
+    uint32_t last_crc = 0;
     int reset_wait = -1;
     bool reset_armed = true;
-    for (uint64_t fr = 0; fr < frames; ++fr) {
+    auto input_for = [&](uint64_t fr) {
         InputFrame in;
         for (const auto& h : holds)
             if (fr >= h.from && fr <= h.to) in.port[0].buttons |= h.buttons;
-        core.run_frame(in, true);
+        if (sweep && fr >= 300 && fr % 300 < 6) in.port[0].buttons |= ((fr / 300) & 1) ? BTN_START : BTN_A;
+        return in;
+    };
+    std::vector<uint8_t> mid_state(state_check ? core.state_size() : 0);
+    const uint64_t mid_frame = frames / 2;
+    for (uint64_t fr = 0; fr < frames; ++fr) {
+        if (state_check && fr == mid_frame) core.serialize(mid_state);
+        core.run_frame(input_for(fr), true);
+        if (sweep) {
+            uint32_t sw, sh;
+            const uint32_t* sfb = core.get_framebuffer(sw, sh);
+            const uint32_t crc = db::crc32(reinterpret_cast<const uint8_t*>(sfb), size_t(sw) * sh * 4);
+            still = (crc == last_crc) ? still + 1 : 0;
+            last_crc = crc;
+        }
         if (!wav.empty()) {
             const auto s2 = core.get_audio_samples();
             audio.insert(audio.end(), s2.begin(), s2.end());
@@ -122,6 +145,18 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (state_check) {
+        // Estado final da execucao continua contra o refeito a partir do meio.
+        std::vector<uint8_t> end_a(core.state_size()), end_b(core.state_size());
+        core.serialize(end_a);
+        core.unserialize(mid_state);
+        for (uint64_t fr = mid_frame; fr < frames; ++fr) core.run_frame(input_for(fr), true);
+        core.serialize(end_b);
+        size_t diff = 0;
+        while (diff < end_a.size() && end_a[diff] == end_b[diff]) ++diff;
+        if (diff == end_a.size()) std::printf("STATECHECK ok\n");
+        else std::printf("STATECHECK diverge no byte %zu de %zu\n", diff, end_a.size());
+    }
     if (blargg && result == 2) std::printf("tempo esgotado; texto: %s\n", blargg_text(core).c_str());
 
     if (regs) {
@@ -132,6 +167,21 @@ int main(int argc, char** argv) {
     }
     uint32_t w, h;
     const uint32_t* fb = core.get_framebuffer(w, h);
+    if (sweep) {
+        // Cores distintas na imagem final (ate 3 bastam para dizer "tem imagem").
+        uint32_t colors[3] = {fb[0], 0, 0};
+        int ncolors = 1;
+        for (size_t i = 0; i < size_t(w) * h && ncolors < 3; ++i) {
+            bool seen = false;
+            for (int k = 0; k < ncolors; ++k) seen |= colors[k] == fb[i];
+            if (!seen) colors[ncolors++] = fb[i];
+        }
+        const char* status = "ok";
+        if (core.cpu_state().jammed) status = "jam";
+        else if (ncolors == 1 && still >= 600) status = "black";
+        else if (still >= 1800) status = "frozen";
+        std::printf("SWEEP status=%s still=%llu colors=%d\n", status, (unsigned long long)still, ncolors);
+    }
     if (!png.empty()) tools::write_png(png, fb, w, h);
     if (!wav.empty()) {
         FILE* wf = std::fopen(wav.c_str(), "wb");

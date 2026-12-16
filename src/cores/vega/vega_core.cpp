@@ -36,7 +36,7 @@ void VegaCore::reset(bool hard_reset) {
     if (!mapper_) return;
     if (hard_reset) {
         sys_ = SystemState{};
-        std::memset(ram_, 0, sizeof(ram_));
+        std::memset(ram_, 0xFF, sizeof(ram_));
         ppu_.power_on();
         apu_.power_on();
         mapper_->reset(true);
@@ -70,7 +70,7 @@ void VegaCore::run_ppu_until(uint64_t clock) {
 
 void VegaCore::apu_step() {
     if (!sys_.apu_ticked) {
-        apu_.tick();
+        apu_.tick(mapper_->audio_out());
         sys_.apu_ticked = 1;
     }
 }
@@ -169,6 +169,7 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
         ram_[addr & 0x7FF] = value;
     } else if (addr < 0x4000) {
         ppu_.write_reg(addr, value);
+        mapper_->ppu_reg_write(uint16_t(addr & 0x2007), value);
     } else if (addr < 0x4020) {
         if (addr == 0x4014) {
             sys_.oam_dma_page = value;

@@ -56,6 +56,8 @@ struct PpuState {
 };
 
 class Ppu {
+    bool warmup_ = false;
+
 public:
     static constexpr int kWidth = 256, kHeight = 240;
 
@@ -63,6 +65,10 @@ public:
 
     void power_on();
     void reset();
+    // Modelo NES (frontal): o PPU ignora escritas no primeiro quadro depois de
+    // ligar ou resetar. No Famicom o /RST do PPU fica preso em nivel alto e
+    // esse periodo nao existe; muitos jogos japoneses dependem disso.
+    void set_warmup(bool on) { warmup_ = on; }
     void tick();
 
     uint8_t read_reg(uint16_t addr);           // $2000-$2007 (ja espelhado)
