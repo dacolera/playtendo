@@ -1,4 +1,5 @@
 #include "vega_core.hpp"
+#include "unif.hpp"
 
 #include <cstring>
 
@@ -26,7 +27,14 @@ VegaCore::~VegaCore() = default;
 void VegaCore::set_firmware(Firmware, std::span<const uint8_t>) {}
 
 bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
-    mapper_ = create_mapper(rom_data);
+    if (is_unif(rom_data)) {
+        std::vector<uint8_t> image;
+        if (!unif_to_ines(rom_data, image)) return false;
+        mapper_ = create_mapper(image);
+    } else {
+        mapper_ = create_mapper(rom_data);
+    }
+    probe_ = ProbeStats{};
     if (!mapper_) return false;
     reset(true);
     return true;
@@ -137,6 +145,7 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
             return v;
         }
     } else {
+        if (addr >= 0x6000 && addr < 0x8000) probe_.wram_reads++;
         v = mapper_->cpu_read(addr, sys_.open_bus);
     }
     sys_.open_bus = v;
@@ -182,6 +191,7 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
             apu_.write(addr, value);
         }
     } else {
+        if (addr >= 0x6000 && addr < 0x8000) probe_.wram_writes++;
         mapper_->cpu_write(addr, value);
     }
 }

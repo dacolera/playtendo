@@ -26,6 +26,13 @@ struct SystemState {
     uint8_t pad_latched[2] = {};
 };
 
+// Contadores para ferramentas (deteccao de placa em dumps sem header).
+// Fora do estado serializado; nao afetam a emulacao.
+struct ProbeStats {
+    uint32_t nt_writes[4] = {};       // escritas do PPU por quadrante de nametable
+    uint32_t wram_writes = 0, wram_reads = 0;
+};
+
 class VegaCore final : public ICore, private CpuBus, private PpuBus, private ApuDmaBus {
 public:
     VegaCore();
@@ -50,6 +57,7 @@ public:
     uint64_t frame_count() const { return frames_; }
     const CpuState& cpu_state() const { return cpu_.state(); }
     const ApuState& apu_state() const { return apu_.state(); }
+    const ProbeStats& probe_stats() const { return probe_; }
 
 private:
     // CpuBus
@@ -59,10 +67,15 @@ private:
     bool irq_line() const override;
     // PpuBus
     uint8_t ppu_read(uint16_t addr) override { return mapper_->ppu_read(addr); }
-    void ppu_write(uint16_t addr, uint8_t value) override { mapper_->ppu_write(addr, value); }
+    void ppu_write(uint16_t addr, uint8_t value) override {
+        if (addr >= 0x2000 && addr < 0x3000) probe_.nt_writes[(addr >> 10) & 3]++;
+        mapper_->ppu_write(addr, value);
+    }
     void ppu_addr_bus(uint16_t addr) override { mapper_->ppu_addr(addr); }
     // ApuDmaBus
     void request_dmc_dma() override { sys_.dmc_dma_pending = 1; }
+
+    ProbeStats probe_;
 
     void apu_step();
     void begin_cycle(bool read);

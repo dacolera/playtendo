@@ -24,10 +24,20 @@ add_library(playtendo_core_interface INTERFACE)
 target_include_directories(playtendo_core_interface INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # ---------------------------------------------------------------- banco de perfis
+set(NES_CARTS_INC ${CMAKE_CURRENT_BINARY_DIR}/generated/nes_carts_data.inc)
+add_custom_command(
+  OUTPUT ${NES_CARTS_INC}
+  COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/assets/db/nes_carts.tsv -DOUT=${NES_CARTS_INC}
+          -DNAME=kNesCartsTsv -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/db/nes_carts.tsv ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake
+  COMMENT "Embutindo assets/db/nes_carts.tsv")
 add_library(playtendo_database STATIC
   src/database/hash_scanner.cpp
+  src/database/nes_carts.cpp
+  ${NES_CARTS_INC}
 )
-target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+                           PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # ---------------------------------------------------------------- Vega (NES)
 add_library(playtendo_vega STATIC
@@ -37,6 +47,7 @@ add_library(playtendo_vega STATIC
   src/cores/vega/mappers.cpp
   src/cores/vega/mappers_extra.cpp
   src/cores/vega/mmc5.cpp
+  src/cores/vega/unif.cpp
   src/cores/vega/palette.cpp
   src/cores/vega/ppu.cpp
   src/cores/vega/vega_core.cpp
@@ -52,6 +63,9 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(vega_run tools/vega_run.cpp)
   target_include_directories(vega_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_link_libraries(vega_run PRIVATE playtendo_vega playtendo_database)
+  add_executable(vega_probe tools/vega_probe.cpp)
+  target_include_directories(vega_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(vega_probe PRIVATE playtendo_vega playtendo_database)
 endif()
 
 # ---------------------------------------------------------------- testes
@@ -70,6 +84,10 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
   add_test(NAME vega_nestest COMMAND test_vega_nestest)
   set_tests_properties(vega_nestest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_vega_unif tests/test_vega_unif.cpp)
+  target_link_libraries(test_vega_unif PRIVATE playtendo_vega playtendo_database)
+  add_test(NAME vega_unif COMMAND test_vega_unif)
 
   add_executable(test_vega_state tests/test_vega_state.cpp)
   target_link_libraries(test_vega_state PRIVATE playtendo_vega playtendo_database)

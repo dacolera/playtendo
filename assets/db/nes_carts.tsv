@@ -1,0 +1,7 @@
+# Placas de NES para dumps sem header iNES, por SHA-1 do arquivo cru (PRG + CHR).
+# source: probe = vega_probe (analise do codigo + emulacao) conferido por captura.
+# sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source
+adfe24b8cfb6411ddea238058d027ec0458fa3c4	Adventures of Lolo (USA)	1	0	32	32	H	0	0	probe
+4f6f7340b707eb50f1bd989157a201fc98a29fed	Bases Loaded (USA)	1	0	256	64	H	0	0	probe
+a856db911542dc835db7ce67dad3e159bd7a637f	Boulder Dash (USA)	1	0	32	32	H	0	0	probe
+16682a20548d3be269f50b954b5a4f3c6e0dc05b	Caveman Games (USA)	1	0	128	128	H	0	0	probe
