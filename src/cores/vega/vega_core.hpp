@@ -59,6 +59,7 @@ public:
     uint64_t frame_count() const { return frames_; }
     const CpuState& cpu_state() const { return cpu_.state(); }
     const ApuState& apu_state() const { return apu_.state(); }
+    const PpuState& ppu_state() const { return ppu_.state(); }
     const ProbeStats& probe_stats() const { return probe_; }
 
 private:
