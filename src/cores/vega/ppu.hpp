@@ -103,6 +103,7 @@ private:
     void render_dot();
     void bg_fetch();
     void sprite_eval();
+    void set_fetch(uint16_t addr);
     void sprite_fetch();
     void output_pixel();
 

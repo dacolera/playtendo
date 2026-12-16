@@ -22,3 +22,6 @@ sprite_overflow_tests/4.Obscure.nes	81C95C6D
 sprite_overflow_tests/5.Emulator.nes	D9D26B3C
 dmc_dma_during_read4/dma_2007_write.nes	F73B2028
 dmc_dma_during_read4/read_write_2007.nes	88B9148A
+dmc_dma_during_read4/dma_2007_read.nes	ABDF3844
+dmc_dma_during_read4/dma_4016_read.nes	27305F9E
+sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes	97B5F988

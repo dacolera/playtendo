@@ -54,6 +54,7 @@ public:
 
     // Ferramentas e testes: leitura sem efeito colateral.
     uint8_t peek(uint16_t addr);
+    uint8_t nt_peek(uint16_t addr) const { return mapper_ ? mapper_->nt_peek(addr) : 0; }
     uint64_t frame_count() const { return frames_; }
     const CpuState& cpu_state() const { return cpu_.state(); }
     const ApuState& apu_state() const { return apu_.state(); }

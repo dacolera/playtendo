@@ -191,7 +191,7 @@ private:
         const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
         if (a12 && !s_.a12) {
             // Borda de subida conta so se A12 ficou baixo por alguns ciclos de M2.
-            if (s_.cycle - s_.a12_low_since >= 3) clock_irq();
+            if (s_.cycle - s_.a12_low_since >= 4) clock_irq();
         } else if (!a12 && s_.a12) {
             s_.a12_low_since = s_.cycle;
         }

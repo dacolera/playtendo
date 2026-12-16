@@ -9,6 +9,7 @@
 //   --sweep   aperta Start/A em ciclos e classifica: ok, black, frozen, jam
 //   --state-check salva o estado no meio, refaz o fim a partir dele e compara
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
+//   --text    imprime a nametable $2000 como texto (tile = codigo ASCII), linhas nao vazias
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
     std::vector<int16_t> audio;
     bool blargg = false;
     bool hash = false;
+    bool text = false;
     bool regs = false;
     bool sweep = false;
     bool state_check = false;
@@ -77,6 +79,7 @@ int main(int argc, char** argv) {
         else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
+        else if (a == "--text") text = true;
         else if (a == "--regs") regs = true;
         else if (a == "--sweep") sweep = true;
         else if (a == "--state-check") state_check = true;
@@ -223,6 +226,17 @@ int main(int argc, char** argv) {
             std::fwrite("data", 1, 4, wf); u32(data);
             std::fwrite(audio.data(), 2, audio.size(), wf);
             std::fclose(wf);
+        }
+    }
+    if (text) {
+        for (int row = 0; row < 30; ++row) {
+            std::string line;
+            for (int col = 0; col < 32; ++col) {
+                const uint8_t t = core.nt_peek(uint16_t(0x2000 + row * 32 + col));
+                line += (t >= 0x20 && t < 0x7F) ? char(t) : ' ';
+            }
+            while (!line.empty() && line.back() == ' ') line.pop_back();
+            if (!line.empty()) std::printf("%s\n", line.c_str());
         }
     }
     if (hash) {

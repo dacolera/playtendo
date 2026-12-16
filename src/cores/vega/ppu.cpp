@@ -330,6 +330,13 @@ void Ppu::sprite_eval() {
     }
 }
 
+// Fase de endereco de uma busca: o PPU poe o endereco no barramento um dot
+// antes da leitura. Mappers que observam A12 (MMC3 e clones) veem a borda aqui.
+void Ppu::set_fetch(uint16_t addr) {
+    st_.fetch_addr = addr;
+    bus_.ppu_addr_bus(addr);
+}
+
 void Ppu::sprite_fetch() {
     const int d = st_.dot;
     st_.oam_addr = 0;
@@ -337,9 +344,9 @@ void Ppu::sprite_fetch() {
     const int sub = (d - 257) & 7;
     const uint8_t* s = &st_.sec_oam[slot * 4];
     switch (sub) {
-    case 0: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break; // NT descartada
+    case 0: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break; // NT descartada
     case 1: mem_read(st_.fetch_addr); break;
-    case 2: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break; // AT descartada
+    case 2: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break; // AT descartada
     case 3: mem_read(st_.fetch_addr); break;
     case 4:
     case 6: {
@@ -351,7 +358,7 @@ void Ppu::sprite_fetch() {
         uint16_t a;
         if (h == 16) a = uint16_t(((tile & 1) << 12) | ((tile & 0xFE) << 4) | ((row & 8) << 1) | (row & 7));
         else a = uint16_t(((st_.ctrl & 0x08) << 9) | (tile << 4) | row);
-        st_.fetch_addr = uint16_t(a | (sub == 6 ? 8 : 0));
+        set_fetch(uint16_t(a | (sub == 6 ? 8 : 0)));
         break;
     }
     case 5:
@@ -380,10 +387,10 @@ void Ppu::render_dot() {
 
     if ((d >= 1 && d <= 256) || (d >= 321 && d <= 336)) {
         switch (d & 7) {
-        case 1: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break;
+        case 1: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break;
         case 2: st_.nt_byte = mem_read(st_.fetch_addr); break;
         case 3:
-            st_.fetch_addr = uint16_t(0x23C0 | (st_.v & 0x0C00) | ((st_.v >> 4) & 0x38) | ((st_.v >> 2) & 0x07));
+            set_fetch(uint16_t(0x23C0 | (st_.v & 0x0C00) | ((st_.v >> 4) & 0x38) | ((st_.v >> 2) & 0x07)));
             break;
         case 4: {
             const uint8_t at = mem_read(st_.fetch_addr);
@@ -392,10 +399,10 @@ void Ppu::render_dot() {
             break;
         }
         case 5:
-            st_.fetch_addr = uint16_t(((st_.ctrl & 0x10) << 8) | (st_.nt_byte << 4) | ((st_.v >> 12) & 7));
+            set_fetch(uint16_t(((st_.ctrl & 0x10) << 8) | (st_.nt_byte << 4) | ((st_.v >> 12) & 7)));
             break;
         case 6: st_.pt_lo = mem_read(st_.fetch_addr); break;
-        case 7: st_.fetch_addr = uint16_t(st_.fetch_addr + 8); break;
+        case 7: set_fetch(uint16_t(st_.fetch_addr + 8)); break;
         case 0:
             st_.pt_hi = mem_read(st_.fetch_addr);
             inc_coarse_x();
@@ -405,7 +412,7 @@ void Ppu::render_dot() {
     if (d == 256) inc_y();
     if (d == 257) st_.v = uint16_t((st_.v & ~0x041F) | (st_.t & 0x041F));
     if (pre && d >= 280 && d <= 304) st_.v = uint16_t((st_.v & ~0x7BE0) | (st_.t & 0x7BE0));
-    if (d == 337 || d == 339) st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF));
+    if (d == 337 || d == 339) set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF)));
     if (d == 338 || d == 340) mem_read(st_.fetch_addr);
 
     if (!pre && d >= 1 && d <= 256) sprite_eval();

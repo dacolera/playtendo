@@ -28,7 +28,7 @@ struct A12Watch {
     bool rise(uint16_t addr, uint64_t cycle) {
         const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
         bool edge = false;
-        if (a12 && !level) edge = cycle - low_since >= 3;
+        if (a12 && !level) edge = cycle - low_since >= 4;
         else if (!a12 && level) low_since = cycle;
         level = a12;
         return edge;
