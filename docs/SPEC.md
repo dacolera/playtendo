@@ -15,6 +15,11 @@ Desenvolver um emulador nativo, unificado e de altíssima precisão para **PlayS
 1. **Acurácia Total (Cycle-Accurate / Low-Level Emulation):**
    * **NES & SNES:** Emulação estrita por ciclo/dot (nível *Mesen* / *bsnes*). Zero atalhos de renderização por scanline inteira para garantir suporte nativo a efeitos mid-scanline (ex.: *A.S.P.: Air Strike Patrol*). Suporte nativo aos chips de aprimoramento do SNES (Super FX, SA-1, S-DD1, DSP-1/2/3/4, CX4) e mappers complexos do NES.
    * **Nintendo 64:** Arquitetura monolítica sem plugins. Sincronização precisa entre CPU (NEC VR4300), barramento RDRAM, RSP e RDP. Emulação de baixo nível (LLE) para microcódigos customizados (ex.: *Factor 5*, *Boss Game Studios*) e efeitos de framebuffer (ex.: *Rare*, *Pokémon Stadium 2*).
+   * **Regra geral: LLE sempre.** Todo componente é emulado em baixo nível, a não ser que isso seja impossível. HLE só entra como alternativa quando falta algo que não pode ser distribuído junto, e nunca como atalho de desempenho. Casos conhecidos:
+     * Firmware interno de coprocessadores do SNES (DSP-1/2/3/4, ST010/ST011, ST018, CX4): LLE quando o usuário tiver o dump do firmware; HLE só sem ele.
+     * Boot do N64 pela ROM do PIF: LLE com o dump; boot simulado só sem ele.
+     * BIOS do Famicom Disk System: necessária para FDS.
+     * Firmwares e BIOS nunca entram no repositório. São detectados automaticamente nas pastas de ROM, sem configuração do usuário.
 2. **Run-Ahead Nativo (Zero Input Lag):**
    * Como o PS5 possui 8 núcleos Zen 2, os cores de **NES** e **SNES** devem suportar serialização de estado ultrarrápida (Save State em memória RAM na casa dos microssegundos) para executar **1 a 2 frames de Run-Ahead** em paralelo, entregando tempo de resposta superior ao hardware original em TVs modernas.
    * No **N64**, ativar Run-Ahead apenas quando o orçamento de frame permitir e a serialização de estado da RDRAM for determinística e rápida o suficiente para manter 60 FPS cravados.
