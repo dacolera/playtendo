@@ -74,6 +74,11 @@ public:
     // Firmwares opcionais: chamar antes de load_rom. O core copia o conteudo.
     virtual void set_firmware(Firmware id, std::span<const uint8_t> data) = 0;
 
+    // Regiao do jogo segundo a plataforma (games.db ou etiqueta do nome do
+    // arquivo). Chamar antes de load_rom. Quando o proprio cartucho informa a
+    // regiao (header NES 2.0, por exemplo), o core segue o cartucho.
+    virtual void set_region(Region /*region*/) {}
+
     // Inicializacao e carregamento. A ROM pode vir com header de dump.
     virtual bool load_rom(std::span<const uint8_t> rom_data) = 0;
     virtual void reset(bool hard_reset) = 0;

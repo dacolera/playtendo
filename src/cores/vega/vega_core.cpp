@@ -7,19 +7,37 @@
 
 namespace playtendo::vega {
 namespace {
-// NTSC: CPU = mestre / 12, PPU = mestre / 4.
-constexpr uint64_t kCpuDivider = 12;
-constexpr uint64_t kPpuDivider = 4;
-// Ponto do ciclo de CPU em que o acesso ao barramento acontece.
-constexpr uint64_t kReadPhase = 8;
-constexpr uint64_t kWritePhase = 7;
-constexpr double kCpuHz = 21477272.0 / 12.0;
+// Relogio mestre e divisores de cada console. read/write: ponto do ciclo de
+// CPU (em ciclos do mestre) em que o acesso ao barramento acontece. No NTSC
+// esses pontos foram ajustados pelas ROMs de teste; no PAL e no Dendy eles
+// ficam na mesma distancia em dots do PPU (estimativa, sem ROM de teste).
+struct ClockSpec {
+    double master_hz;
+    uint64_t cpu_div, ppu_div, read_phase, write_phase;
+};
+constexpr ClockSpec kNtscClock = {21477272.0, 12, 4, 8, 7};
+constexpr ClockSpec kPalClock = {26601712.5, 16, 5, 10, 9};
+constexpr ClockSpec kDendyClock = {26601712.5, 15, 5, 10, 9};
+const ClockSpec& clock_of(Region r) {
+    return r == Region::PAL ? kPalClock : r == Region::Dendy ? kDendyClock : kNtscClock;
+}
 } // namespace
 
 VegaCore::VegaCore() : cpu_(*this), ppu_(*this), apu_(*this) {
     palette_ = generate_ntsc_palette();
     ppu_.set_output(pixels_.data());
-    apu_.set_output(audio_.data(), audio_.size() / 2, kCpuHz, 48000.0);
+    apply_region();
+}
+
+void VegaCore::apply_region() {
+    const ClockSpec& c = clock_of(region_);
+    cpu_div_ = c.cpu_div;
+    ppu_div_ = c.ppu_div;
+    read_phase_ = c.read_phase;
+    write_phase_ = c.write_phase;
+    ppu_.set_timing(region_ == Region::PAL ? PpuTiming::Pal : region_ == Region::Dendy ? PpuTiming::Dendy : PpuTiming::Ntsc);
+    apu_.set_pal(region_ == Region::PAL);
+    apu_.set_output(audio_.data(), audio_.size() / 2, c.master_hz / double(c.cpu_div), 48000.0);
 }
 
 VegaCore::~VegaCore() = default;
@@ -36,6 +54,13 @@ bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     }
     probe_ = ProbeStats{};
     if (!mapper_) return false;
+    // Regiao: o header NES 2.0 manda; sem ele, a dica da plataforma.
+    switch (mapper_->info().timing) {
+    case 1: region_ = Region::PAL; break;
+    case 3: region_ = Region::Dendy; break;
+    default: region_ = mapper_->info().nes2 && mapper_->info().timing == 0 ? Region::NTSC : region_hint_; break;
+    }
+    apply_region();
     reset(true);
     return true;
 }
@@ -59,19 +84,22 @@ void VegaCore::reset(bool hard_reset) {
 
 AvInfo VegaCore::av_info() const {
     AvInfo info;
-    info.fps = 21477272.0 / 4.0 / (341.0 * 262.0 - 0.5);
+    const ClockSpec& c = clock_of(region_);
+    // NTSC: 262 linhas e um dot a menos a cada dois quadros; PAL e Dendy: 312.
+    info.fps = region_ == Region::NTSC ? c.master_hz / double(c.ppu_div) / (341.0 * 262.0 - 0.5)
+                                       : c.master_hz / double(c.ppu_div) / (341.0 * 312.0);
     info.sample_rate = 48000;
     info.max_width = Ppu::kWidth;
     info.max_height = Ppu::kHeight;
-    info.region = Region::NTSC;
+    info.region = region_;
     return info;
 }
 
 // ---------------------------------------------------------------- relogio
 
 void VegaCore::run_ppu_until(uint64_t clock) {
-    while (sys_.ppu_clock + kPpuDivider <= clock) {
-        sys_.ppu_clock += kPpuDivider;
+    while (sys_.ppu_clock + ppu_div_ <= clock) {
+        sys_.ppu_clock += ppu_div_;
         ppu_.tick();
     }
 }
@@ -85,12 +113,12 @@ void VegaCore::apu_step() {
 
 void VegaCore::begin_cycle(bool read) {
     apu_step();
-    sys_.master_clock += read ? kReadPhase : kWritePhase;
+    sys_.master_clock += read ? read_phase_ : write_phase_;
     run_ppu_until(sys_.master_clock);
 }
 
 void VegaCore::end_cycle(bool read) {
-    sys_.master_clock += kCpuDivider - (read ? kReadPhase : kWritePhase);
+    sys_.master_clock += cpu_div_ - (read ? read_phase_ : write_phase_);
     run_ppu_until(sys_.master_clock);
     sys_.cpu_cycle++;
     sys_.apu_ticked = 0;

@@ -9,6 +9,8 @@
 //   --sweep   aperta Start/A em ciclos e classifica: ok, black, frozen, jam
 //   --state-check salva o estado no meio, refaz o fim a partir dele e compara
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
+//   --region  ntsc, pal, dendy ou auto (padrao: pela etiqueta do nome do arquivo,
+//             (E), (Europe) ou (PAL); o header NES 2.0 tem prioridade)
 //   --text    imprime a nametable $2000 como texto (tile = codigo ASCII), linhas nao vazias
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +70,7 @@ int main(int argc, char** argv) {
     bool blargg = false;
     bool hash = false;
     bool text = false;
+    std::string region = "auto";
     bool regs = false;
     bool sweep = false;
     bool state_check = false;
@@ -80,6 +83,7 @@ int main(int argc, char** argv) {
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
         else if (a == "--text") text = true;
+        else if (a == "--region" && i + 1 < argc) region = argv[++i];
         else if (a == "--regs") regs = true;
         else if (a == "--sweep") sweep = true;
         else if (a == "--state-check") state_check = true;
@@ -120,6 +124,16 @@ int main(int argc, char** argv) {
         }
     }
     vega::VegaCore core;
+    {
+        const std::string name = argv[1];
+        Region r = Region::NTSC;
+        if (region == "pal") r = Region::PAL;
+        else if (region == "dendy") r = Region::Dendy;
+        else if (region == "auto" && (name.find("(E)") != std::string::npos || name.find("(Europe") != std::string::npos ||
+                                      name.find("(PAL)") != std::string::npos))
+            r = Region::PAL;
+        core.set_region(r);
+    }
     if (!core.load_rom(rom)) {
         if (sweep) std::printf("SWEEP status=unsupported\n");
         else std::fprintf(stderr, "ROM invalida ou mapper sem suporte\n");

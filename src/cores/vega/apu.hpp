@@ -65,10 +65,18 @@ public:
     virtual void request_dmc_dma() = 0;
 };
 
+struct ApuTimingTable {
+    uint16_t noise[16];
+    uint16_t dmc[16];
+    uint32_t step1, step2, step3, step4a, step4b, step4c, step5, step5_end;
+};
+
 class Apu {
 public:
-    explicit Apu(ApuDmaBus& bus) : bus_(bus) {}
+    explicit Apu(ApuDmaBus& bus) : bus_(bus) { set_pal(false); }
 
+    // 2A07 (PAL) tem outros periodos de ruido, DMC e frame counter.
+    void set_pal(bool pal);
     void power_on();
     void reset();
     void tick(double expansion = 0.0);   // 1 ciclo de CPU; expansion = som do cartucho
@@ -101,6 +109,7 @@ private:
     void emit(double v);
 
     ApuDmaBus& bus_;
+    const ApuTimingTable* tt_ = nullptr;
     ApuState st_;
     int16_t* out_ = nullptr;
     size_t out_cap_ = 0, out_count_ = 0;

@@ -40,6 +40,7 @@ public:
 
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
     bool load_rom(std::span<const uint8_t> rom_data) override;
+    void set_region(Region region) override { region_hint_ = region; }
     void reset(bool hard_reset) override;
     AvInfo av_info() const override;
     void run_frame(const InputFrame& input, bool render_video) override;
@@ -101,6 +102,9 @@ private:
     std::array<uint32_t, Ppu::kWidth * Ppu::kHeight> rgb_{};
     std::array<uint32_t, 512> palette_{};
     std::array<int16_t, 2 * 2048> audio_{};
+    void apply_region();
+    Region region_ = Region::NTSC, region_hint_ = Region::NTSC;
+    uint64_t cpu_div_ = 12, ppu_div_ = 4, read_phase_ = 8, write_phase_ = 7;
     size_t audio_count_ = 0;
     uint64_t frames_ = 0;
 };
