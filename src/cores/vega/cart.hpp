@@ -102,4 +102,8 @@ protected:
 
 std::unique_ptr<Mapper> create_mapper(std::span<const uint8_t> rom_file);
 
+// Monta uma imagem NES 2.0 (header + PRG + CHR) a partir de um dump sem header
+// e da descricao da placa (games.db ou deteccao). raw = PRG seguido da CHR.
+std::vector<uint8_t> build_ines(std::span<const uint8_t> raw, const CartInfo& info);
+
 } // namespace playtendo::vega

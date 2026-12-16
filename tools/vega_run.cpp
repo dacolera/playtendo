@@ -18,7 +18,10 @@
 #include <vector>
 
 #include "common/png.hpp"
+#include "cores/vega/cart.hpp"
+#include "cores/vega/unif.hpp"
 #include "cores/vega/vega_core.hpp"
+#include "database/nes_carts.hpp"
 
 using namespace playtendo;
 
@@ -87,6 +90,32 @@ int main(int argc, char** argv) {
 
     std::ifstream f(argv[1], std::ios::binary);
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    // Dump sem header: a placa vem da tabela de cartuchos (games.db).
+    const bool ines = rom.size() >= 4 && rom[0] == 'N' && rom[1] == 'E' && rom[2] == 'S' && rom[3] == 0x1A;
+    if (!ines && !vega::is_unif(rom)) {
+        const auto digest = db::sha1(rom.data(), rom.size());
+        std::string hex;
+        for (uint8_t b : digest) {
+            char hx[3];
+            std::snprintf(hx, sizeof hx, "%02x", b);
+            hex += hx;
+        }
+        if (const auto cart = db::find_nes_cart(hex)) {
+            vega::CartInfo info;
+            info.mapper = cart->mapper;
+            info.submapper = cart->submapper;
+            info.prg_rom_size = size_t(cart->prg_kb) * 1024;
+            info.chr_rom_size = size_t(cart->chr_kb) * 1024;
+            info.chr_ram_size = info.chr_rom_size ? 0 : 8192;
+            info.prg_ram_size = cart->prg_ram_kb ? size_t(cart->prg_ram_kb) * 1024 : 8192;
+            info.battery = cart->battery;
+            info.mirroring = cart->mirroring == 'V' ? vega::Mirroring::Vertical
+                             : cart->mirroring == '4' ? vega::Mirroring::FourScreen
+                                                      : vega::Mirroring::Horizontal;
+            info.nes2 = true;
+            if (info.prg_rom_size + info.chr_rom_size == rom.size()) rom = vega::build_ines(rom, info);
+        }
+    }
     vega::VegaCore core;
     if (!core.load_rom(rom)) {
         if (sweep) std::printf("SWEEP status=unsupported\n");

@@ -174,6 +174,34 @@ void Mapper::load(const uint8_t* in) {
 std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const uint8_t> prg,
                                           std::span<const uint8_t> chr); // mappers.cpp
 
+std::vector<uint8_t> build_ines(std::span<const uint8_t> raw, const CartInfo& info) {
+    std::vector<uint8_t> out(16 + raw.size());
+    const size_t prg_units = info.prg_rom_size / 16384, chr_units = info.chr_rom_size / 8192;
+    // Tamanho de RAM em NES 2.0: 64 << n bytes.
+    auto shift_of = [](size_t bytes) {
+        uint8_t n = 0;
+        while (n < 15 && (size_t(64) << n) < bytes) ++n;
+        return bytes ? n : uint8_t(0);
+    };
+    out[0] = 'N'; out[1] = 'E'; out[2] = 'S'; out[3] = 0x1A;
+    out[4] = uint8_t(prg_units);
+    out[5] = uint8_t(chr_units);
+    uint8_t f6 = uint8_t((info.mapper & 0x0F) << 4);
+    if (info.mirroring == Mirroring::Vertical) f6 |= 0x01;
+    if (info.mirroring == Mirroring::FourScreen) f6 |= 0x08;
+    if (info.battery) f6 |= 0x02;
+    out[6] = f6;
+    out[7] = uint8_t((info.mapper & 0xF0) | 0x08);
+    out[8] = uint8_t(((info.mapper >> 8) & 0x0F) | (info.submapper << 4));
+    out[9] = uint8_t(((prg_units >> 8) & 0x0F) | ((chr_units >> 8) << 4));
+    const uint8_t ram = shift_of(info.prg_ram_size);
+    out[10] = info.battery ? uint8_t(ram << 4) : ram;
+    out[11] = chr_units ? 0 : shift_of(info.chr_ram_size ? info.chr_ram_size : 8192);
+    out[12] = info.timing;
+    std::memcpy(out.data() + 16, raw.data(), raw.size());
+    return out;
+}
+
 std::unique_ptr<Mapper> create_mapper(std::span<const uint8_t> rom_file) {
     CartInfo info;
     size_t off = 0;
