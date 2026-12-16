@@ -31,7 +31,12 @@ target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 
 # ---------------------------------------------------------------- Vega (NES)
 add_library(playtendo_vega STATIC
+  src/cores/vega/cart.cpp
   src/cores/vega/cpu.cpp
+  src/cores/vega/mappers.cpp
+  src/cores/vega/palette.cpp
+  src/cores/vega/ppu.cpp
+  src/cores/vega/vega_core.cpp
 )
 target_include_directories(playtendo_vega PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_vega PUBLIC playtendo_core_interface)
@@ -40,6 +45,10 @@ target_link_libraries(playtendo_vega PUBLIC playtendo_core_interface)
 if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(romhash tools/romhash.cpp)
   target_link_libraries(romhash PRIVATE playtendo_database)
+
+  add_executable(vega_run tools/vega_run.cpp)
+  target_include_directories(vega_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_link_libraries(vega_run PRIVATE playtendo_vega playtendo_database)
 endif()
 
 # ---------------------------------------------------------------- testes
@@ -58,4 +67,9 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
   add_test(NAME vega_nestest COMMAND test_vega_nestest)
   set_tests_properties(vega_nestest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_vega_state tests/test_vega_state.cpp)
+  target_link_libraries(test_vega_state PRIVATE playtendo_vega playtendo_database)
+  add_test(NAME vega_state COMMAND test_vega_state)
+  set_tests_properties(vega_state PROPERTIES SKIP_RETURN_CODE 77)
 endif()

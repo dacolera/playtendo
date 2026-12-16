@@ -1,0 +1,82 @@
+#pragma once
+// Vega: console NES completo atras do contrato ICore.
+#include <array>
+#include <memory>
+
+#include "cart.hpp"
+#include "core_interface/icore.hpp"
+#include "cpu.hpp"
+#include "ppu.hpp"
+
+namespace playtendo::vega {
+
+struct SystemState {
+    uint64_t master_clock = 0;   // em ciclos do cristal (21,477272 MHz no NTSC)
+    uint64_t ppu_clock = 0;      // instante do proximo dot da PPU
+    uint64_t cpu_cycle = 0;
+    uint8_t open_bus = 0;
+    uint8_t oam_dma_pending = 0;
+    uint8_t oam_dma_page = 0;
+    uint8_t pad_strobe = 0;
+    uint8_t pad_shift[2] = {};
+    uint8_t pad_latched[2] = {};
+};
+
+class VegaCore final : public ICore, private CpuBus, private PpuBus {
+public:
+    VegaCore();
+    ~VegaCore() override;
+
+    void set_firmware(Firmware id, std::span<const uint8_t> data) override;
+    bool load_rom(std::span<const uint8_t> rom_data) override;
+    void reset(bool hard_reset) override;
+    AvInfo av_info() const override;
+    void run_frame(const InputFrame& input, bool render_video) override;
+
+    size_t state_size() const override;
+    bool serialize(std::span<uint8_t> buffer) const override;
+    bool unserialize(std::span<const uint8_t> buffer) override;
+
+    std::span<uint8_t> battery_ram() override;
+    const uint32_t* get_framebuffer(uint32_t& width, uint32_t& height) const override;
+    std::span<const int16_t> get_audio_samples() const override;
+
+    // Ferramentas e testes: leitura sem efeito colateral.
+    uint8_t peek(uint16_t addr);
+    uint64_t frame_count() const { return frames_; }
+
+private:
+    // CpuBus
+    uint8_t cpu_read(uint16_t addr) override;
+    void cpu_write(uint16_t addr, uint8_t value) override;
+    bool nmi_line() const override { return ppu_.nmi_line(); }
+    bool irq_line() const override;
+    // PpuBus
+    uint8_t ppu_read(uint16_t addr) override { return mapper_->ppu_read(addr); }
+    void ppu_write(uint16_t addr, uint8_t value) override { mapper_->ppu_write(addr, value); }
+    void ppu_addr_bus(uint16_t addr) override { mapper_->ppu_addr(addr); }
+
+    void begin_cycle(bool read);
+    void end_cycle(bool read);
+    void run_ppu_until(uint64_t clock);
+    uint8_t bus_read(uint16_t addr);
+    void bus_write(uint16_t addr, uint8_t value);
+    void run_oam_dma(uint16_t halted_addr);
+    void latch_pads();
+
+    Cpu cpu_;
+    Ppu ppu_;
+    std::unique_ptr<Mapper> mapper_;
+    SystemState sys_;
+    uint8_t ram_[2048] = {};
+
+    InputFrame input_{};
+    std::array<uint16_t, Ppu::kWidth * Ppu::kHeight> pixels_{};
+    std::array<uint32_t, Ppu::kWidth * Ppu::kHeight> rgb_{};
+    std::array<uint32_t, 512> palette_{};
+    std::array<int16_t, 2 * 2048> audio_{};
+    size_t audio_count_ = 0;
+    uint64_t frames_ = 0;
+};
+
+} // namespace playtendo::vega

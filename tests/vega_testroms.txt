@@ -1,0 +1,47 @@
+# ROMs de teste do Vega (caminho relativo a nes-test-roms).
+#   blargg CAMINHO          resultado em $6000 / $6004
+#   screen QUADROS CAMINHO  resultado na tela; hash conferido contra
+#                           tests/vega_testroms_baseline.tsv
+blargg instr_test-v5/all_instrs.nes
+blargg instr_timing/instr_timing.nes
+screen 1200 cpu_timing_test6/cpu_timing_test.nes
+screen 600 cpu_dummy_reads/cpu_dummy_reads.nes
+blargg cpu_dummy_writes/cpu_dummy_writes_oam.nes
+blargg cpu_dummy_writes/cpu_dummy_writes_ppumem.nes
+blargg cpu_exec_space/test_cpu_exec_space_ppuio.nes
+blargg cpu_exec_space/test_cpu_exec_space_apu.nes
+blargg cpu_interrupts_v2/cpu_interrupts.nes
+blargg cpu_reset/registers.nes
+blargg cpu_reset/ram_after_reset.nes
+screen 300 branch_timing_tests/1.Branch_Basics.nes
+screen 300 branch_timing_tests/2.Backward_Branch.nes
+screen 300 branch_timing_tests/3.Forward_Branch.nes
+blargg ppu_vbl_nmi/ppu_vbl_nmi.nes
+blargg ppu_open_bus/ppu_open_bus.nes
+blargg ppu_read_buffer/test_ppu_read_buffer.nes
+blargg oam_read/oam_read.nes
+blargg oam_stress/oam_stress.nes
+screen 300 sprite_hit_tests_2005.10.05/01.basics.nes
+screen 300 sprite_hit_tests_2005.10.05/02.alignment.nes
+screen 300 sprite_hit_tests_2005.10.05/03.corners.nes
+screen 300 sprite_hit_tests_2005.10.05/04.flip.nes
+screen 300 sprite_hit_tests_2005.10.05/05.left_clip.nes
+screen 300 sprite_hit_tests_2005.10.05/06.right_edge.nes
+screen 300 sprite_hit_tests_2005.10.05/07.screen_bottom.nes
+screen 300 sprite_hit_tests_2005.10.05/08.double_height.nes
+screen 300 sprite_hit_tests_2005.10.05/09.timing_basics.nes
+screen 300 sprite_hit_tests_2005.10.05/10.timing_order.nes
+screen 300 sprite_hit_tests_2005.10.05/11.edge_timing.nes
+screen 300 sprite_overflow_tests/1.Basics.nes
+screen 300 sprite_overflow_tests/2.Details.nes
+screen 300 sprite_overflow_tests/3.Timing.nes
+screen 300 sprite_overflow_tests/4.Obscure.nes
+screen 300 sprite_overflow_tests/5.Emulator.nes
+blargg mmc3_test_2/rom_singles/1-clocking.nes
+blargg mmc3_test_2/rom_singles/2-details.nes
+blargg mmc3_test_2/rom_singles/3-A12_clocking.nes
+blargg mmc3_test_2/rom_singles/4-scanline_timing.nes
+blargg mmc3_test_2/rom_singles/5-MMC3.nes
+blargg apu_test/apu_test.nes
+blargg dmc_dma_during_read4/dma_2007_read.nes
+blargg sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes

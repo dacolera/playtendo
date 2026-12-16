@@ -1,0 +1,109 @@
+#pragma once
+// Vega: PPU 2C02, emulada pixel a pixel (um tick = um dot).
+//
+// Todas as buscas de memoria acontecem no dot em que o chip as faz, incluindo
+// as buscas descartadas (NT extra, sprites vazios), porque mappers como o MMC3
+// contam bordas da linha A12 no barramento da PPU.
+#include <cstdint>
+
+namespace playtendo::vega {
+
+class PpuBus {
+public:
+    virtual ~PpuBus() = default;
+    // Leitura/escrita em 0x0000-0x2FFF (CHR e nametables, sob controle do mapper).
+    virtual uint8_t ppu_read(uint16_t addr) = 0;
+    virtual void ppu_write(uint16_t addr, uint8_t value) = 0;
+    // Endereco colocado no barramento sem leitura (ex.: escrita em $2006).
+    virtual void ppu_addr_bus(uint16_t /*addr*/) {}
+};
+
+struct PpuState {
+    int16_t scanline = 0;   // 0-239 visiveis, 240 pos, 241-260 vblank, 261 pre
+    int16_t dot = 0;        // 0-340
+    uint32_t frame = 0;
+
+    uint8_t ctrl = 0, mask = 0, status = 0, oam_addr = 0;
+    uint16_t v = 0, t = 0;
+    uint8_t x = 0, w = 0;
+
+    uint8_t read_buffer = 0;
+    uint8_t io_latch = 0;
+    uint8_t odd_frame = 0;
+    uint8_t ready = 0;          // ignora escritas logo apos ligar
+    uint8_t suppress_vbl = 0;   // leitura de $2002 um dot antes do VBL
+    uint8_t frame_done = 0;
+    uint8_t skip_dot = 0;       // decisao do pulo do quadro impar
+    uint8_t nmi_out = 0;        // linha de NMI vista pela CPU (atrasada 1 dot)
+    uint32_t io_refresh[8] = {}; // quadro da ultima carga de cada bit do latch
+
+    // Fundo
+    uint8_t nt_byte = 0, at_byte = 0, pt_lo = 0, pt_hi = 0;
+    uint16_t bg_lo = 0, bg_hi = 0, at_lo = 0, at_hi = 0;
+    uint16_t fetch_addr = 0;
+
+    // Sprites
+    uint8_t oam[256] = {};
+    uint8_t sec_oam[32] = {};
+    uint8_t oam_latch = 0;
+    uint8_t eval_n = 0, eval_m = 0, eval_sec = 0, eval_count = 0, eval_done = 0;
+    uint8_t eval_sprite0 = 0;
+    uint8_t sp_lo[8] = {}, sp_hi[8] = {}, sp_attr[8] = {}, sp_x[8] = {};
+    uint8_t sp_count = 0, sp_zero_line = 0;
+    uint8_t next_count = 0, next_zero = 0;
+
+    uint8_t palette[32] = {};
+};
+
+class Ppu {
+public:
+    static constexpr int kWidth = 256, kHeight = 240;
+
+    explicit Ppu(PpuBus& bus) : bus_(bus) {}
+
+    void power_on();
+    void reset();
+    void tick();
+
+    uint8_t read_reg(uint16_t addr);           // $2000-$2007 (ja espelhado)
+    void write_reg(uint16_t addr, uint8_t v);
+    void write_oam_dma(uint8_t v) { write_reg(0x2004, v); }
+
+    bool nmi_line() const { return st_.nmi_out; }
+    bool take_frame_done() { const bool d = st_.frame_done; st_.frame_done = 0; return d; }
+
+    // Saida em indices de 9 bits (cor 6 bits + enfase 3 bits); render == false
+    // pula a escrita dos pixels (Run-Ahead).
+    void set_output(uint16_t* pixels) { out_ = pixels; }
+    void set_render(bool on) { render_ = on; }
+
+    PpuState& state() { return st_; }
+    const PpuState& state() const { return st_; }
+
+private:
+    bool rendering() const { return st_.mask & 0x18; }
+    uint8_t io_latch_read();
+    void io_refresh(uint8_t mask, uint8_t value);
+
+    uint8_t palette_read(uint16_t addr) const;
+    void palette_write(uint16_t addr, uint8_t v);
+    uint8_t mem_read(uint16_t addr);
+    void mem_write(uint16_t addr, uint8_t v);
+
+    void inc_coarse_x();
+    void inc_y();
+    void inc_v_after_access();
+
+    void render_dot();
+    void bg_fetch();
+    void sprite_eval();
+    void sprite_fetch();
+    void output_pixel();
+
+    PpuBus& bus_;
+    PpuState st_;
+    uint16_t* out_ = nullptr;
+    bool render_ = true;
+};
+
+} // namespace playtendo::vega
