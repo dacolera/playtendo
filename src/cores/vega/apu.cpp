@@ -9,8 +9,6 @@ namespace {
 // Valores gravados no chip (contador de duracao, periodos NTSC em ciclos de CPU).
 constexpr uint8_t kLength[32] = {10, 254, 20, 2,  40, 4,  80, 6,  160, 8,  60, 10, 14, 12, 26, 14,
                                  12, 16,  24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30};
-constexpr uint16_t kNoisePeriod[16] = {4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068};
-constexpr uint16_t kDmcRate[16] = {428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54};
 constexpr uint8_t kDuty[4][8] = {
     {0, 1, 0, 0, 0, 0, 0, 0},
     {0, 1, 1, 0, 0, 0, 0, 0},
@@ -21,9 +19,17 @@ constexpr uint8_t kTriangle[32] = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 
                                    0,  1,  2,  3,  4,  5,  6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 
 // Frame counter NTSC (ciclos de CPU desde o reset do contador).
-constexpr uint32_t kStep1 = 7457, kStep2 = 14913, kStep3 = 22371;
-constexpr uint32_t kStep4a = 29828, kStep4b = 29829, kStep4c = 29830;
-constexpr uint32_t kStep5 = 37281, kStep5End = 37282;
+// Periodos por variante da APU. Dendy usa os periodos do NTSC.
+// Passos do frame counter em ciclos de CPU: 4 passos com IRQ nos 3 ciclos
+// em volta do ultimo, 5 passos sem IRQ.
+constexpr ApuTimingTable kNtscTable = {
+    {4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068},
+    {428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54},
+    7457, 14913, 22371, 29828, 29829, 29830, 37281, 37282};
+constexpr ApuTimingTable kPalTable = {
+    {4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778},
+    {398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50},
+    8313, 16627, 24939, 33252, 33253, 33254, 41565, 41566};
 
 uint8_t* length_of(ApuState& s, int ch) {
     switch (ch) {
@@ -52,11 +58,13 @@ bool enabled_of(const ApuState& s, int ch) {
 
 } // namespace
 
+void Apu::set_pal(bool pal) { tt_ = pal ? &kPalTable : &kNtscTable; }
+
 void Apu::power_on() {
     st_ = ApuState{};
     st_.noise.lfsr = 1;
-    st_.dmc.timer = kDmcRate[0] / 2 - 1;
-    st_.noise.timer = kNoisePeriod[0] - 1;
+    st_.dmc.timer = tt_->dmc[0] / 2 - 1;
+    st_.noise.timer = tt_->noise[0] - 1;
 }
 
 void Apu::reset() {
@@ -308,7 +316,7 @@ void Apu::clock_timers() {
     }
     ApuNoise& n = st_.noise;
     if (n.timer == 0) {
-        n.timer = uint16_t(kNoisePeriod[n.period_index] - 1);
+        n.timer = uint16_t(tt_->noise[n.period_index] - 1);
         const uint16_t fb = uint16_t((n.lfsr ^ (n.lfsr >> (n.mode ? 6 : 1))) & 1);
         n.lfsr = uint16_t((n.lfsr >> 1) | (fb << 14));
     } else {
@@ -319,7 +327,7 @@ void Apu::clock_timers() {
     ApuDmc& d = st_.dmc;
     if (st_.odd_cycle) {
         if (d.timer == 0) {
-            d.timer = uint16_t(kDmcRate[d.rate_index] / 2 - 1);
+            d.timer = uint16_t(tt_->dmc[d.rate_index] / 2 - 1);
             dmc_clock();
         } else {
             d.timer--;
@@ -388,15 +396,15 @@ void Apu::tick(double expansion) {
     } else {
         st_.fc_cycle++;
         const uint32_t c = st_.fc_cycle;
-        if (c == kStep1 || c == kStep3) q = true;
-        else if (c == kStep2) q = h = true;
+        if (c == tt_->step1 || c == tt_->step3) q = true;
+        else if (c == tt_->step2) q = h = true;
         else if (!st_.fc_mode5) {
-            if (c == kStep4a) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
-            else if (c == kStep4b) { q = h = true; if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
-            else if (c == kStep4c) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; st_.fc_cycle = 0; }
+            if (c == tt_->step4a) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
+            else if (c == tt_->step4b) { q = h = true; if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
+            else if (c == tt_->step4c) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; st_.fc_cycle = 0; }
         } else {
-            if (c == kStep5) q = h = true;
-            else if (c == kStep5End) st_.fc_cycle = 0;
+            if (c == tt_->step5) q = h = true;
+            else if (c == tt_->step5_end) st_.fc_cycle = 0;
         }
     }
 

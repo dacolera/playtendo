@@ -9,7 +9,8 @@ find "$R" -maxdepth 1 -iname '*.zip' -print0 | sort -z | xargs -0 -P "$J" -n 1 s
   unzip -q -o "$z" -d "$d" 2>/dev/null
   rom=$(find "$d" -iname "*.nes" | head -1)
   if [ -z "$rom" ]; then line="NOROM"; else
-    line=$(timeout 300 "$B/vega_run" "$rom" --frames 2400 --sweep --png "$O/png/$name.png" 2>/dev/null | grep "^SWEEP")
+    reg=ntsc; case "$name" in *"(E)"*|*"(Europe"*|*"(PAL)"*) reg=pal;; esac
+    line=$(timeout 300 "$B/vega_run" "$rom" --region $reg --frames 2400 --sweep --png "$O/png/$name.png" 2>/dev/null | grep "^SWEEP")
     [ -z "$line" ] && line="SWEEP status=crash"
   fi
   rm -rf "$d"

@@ -2,7 +2,6 @@
 
 namespace playtendo::vega {
 namespace {
-constexpr int kPreRender = 261;
 constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
 } // namespace
 
@@ -76,7 +75,7 @@ uint8_t Ppu::read_reg(uint16_t addr) {
     case 2: {
         uint8_t r = uint8_t((st_.status & 0xE0) | (io_latch_read() & 0x1F));
         // Leitura um dot antes do VBL: a flag nao liga neste quadro.
-        if (st_.scanline == 241 && st_.dot == 1) st_.suppress_vbl = 1;
+        if (st_.scanline == vbl_line_ && st_.dot == 1) st_.suppress_vbl = 1;
         st_.status &= 0x7F;
         st_.w = 0;
         io_refresh(0xE0, r);
@@ -86,9 +85,9 @@ uint8_t Ppu::read_reg(uint16_t addr) {
         uint8_t r;
         const bool visible = st_.scanline < 240;
         if (rendering() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
-        else if (rendering() && (visible || st_.scanline == kPreRender) && st_.dot >= 1) r = st_.oam_latch;
+        else if (rendering() && (visible || st_.scanline == pre_line_) && st_.dot >= 1) r = st_.oam_latch;
         else r = st_.oam[st_.oam_addr];
-        if ((st_.oam_addr & 3) == 2 && !(rendering() && (visible || st_.scanline == kPreRender)))
+        if ((st_.oam_addr & 3) == 2 && !(rendering() && (visible || st_.scanline == pre_line_)))
             r &= 0xE3;
         io_refresh(0xFF, r);
         return r;
@@ -129,7 +128,7 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
         st_.oam_addr = v;
         break;
     case 4:
-        if (rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)) {
+        if (rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)) {
             // Escrita durante a renderizacao nao grava; so avanca os 6 bits altos.
             st_.oam_addr = uint8_t(st_.oam_addr + 4);
         } else {
@@ -153,7 +152,7 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
         } else {
             st_.t = uint16_t((st_.t & 0xFF00) | v);
             st_.v = st_.t;
-            if (!(rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)))
+            if (!(rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)))
                 bus_.ppu_addr_bus(st_.v & 0x3FFF);
         }
         st_.w ^= 1;
@@ -168,7 +167,7 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
 }
 
 void Ppu::inc_v_after_access() {
-    if (rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)) {
+    if (rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)) {
         // Acesso a $2007 durante a renderizacao incrementa X grosso e Y juntos.
         inc_coarse_x();
         inc_y();
@@ -262,7 +261,7 @@ void Ppu::output_pixel() {
         color = palette_read(idx);
     }
     if (render_ && out_)
-        out_[st_.scanline * kWidth + px] = uint16_t(color | ((st_.mask & 0xE0) << 1));
+        out_[st_.scanline * kWidth + px] = uint16_t(color | (emphasis() << 6));
 }
 
 void Ppu::sprite_eval() {
@@ -352,7 +351,7 @@ void Ppu::sprite_fetch() {
     case 6: {
         const int h = (st_.ctrl & 0x20) ? 16 : 8;
         const uint8_t y = s[0], tile = s[1], attr = s[2];
-        int row = (st_.scanline == kPreRender) ? 0 : st_.scanline - y;
+        int row = (st_.scanline == pre_line_) ? 0 : st_.scanline - y;
         if (row < 0 || row >= h) row = 0;
         if (attr & 0x80) row = h - 1 - row;
         uint16_t a;
@@ -380,7 +379,7 @@ void Ppu::sprite_fetch() {
 
 void Ppu::render_dot() {
     const int d = st_.dot;
-    const bool pre = st_.scanline == kPreRender;
+    const bool pre = st_.scanline == pre_line_;
 
     if ((d >= 1 && d <= 257) || (d >= 321 && d <= 337)) bg_fetch();
     if (!pre && d >= 1 && d <= 256) output_pixel();
@@ -425,7 +424,7 @@ void Ppu::render_dot() {
 
 void Ppu::tick() {
     const int line = st_.scanline;
-    if (line < 240 || line == kPreRender) {
+    if (line < 240 || line == pre_line_) {
         if (rendering()) {
             render_dot();
         } else if (line < 240 && st_.dot >= 1 && st_.dot <= 256) {
@@ -433,12 +432,12 @@ void Ppu::tick() {
         }
     }
 
-    if (line == 241 && st_.dot == 1) {
+    if (line == vbl_line_ && st_.dot == 1) {
         if (!st_.suppress_vbl) st_.status |= 0x80;
         st_.suppress_vbl = 0;
         st_.frame_done = 1;
     }
-    if (line == kPreRender && st_.dot == 1) {
+    if (line == pre_line_ && st_.dot == 1) {
         st_.status &= 0x1F;
         st_.ready = 1;
     }
@@ -447,11 +446,11 @@ void Ppu::tick() {
 
     // Avanca o dot. Quadro impar com renderizacao pula o ultimo dot da pre.
     // A decisao sai dois dots antes do pulo: ligar o fundo depois disso nao pula.
-    if (line == kPreRender && st_.dot == 337) st_.skip_dot = st_.odd_frame && rendering();
-    if (line == kPreRender && st_.dot == 339 && st_.skip_dot) st_.dot = 340;
+    if (line == pre_line_ && st_.dot == 337) st_.skip_dot = odd_skip_ && st_.odd_frame && rendering();
+    if (line == pre_line_ && st_.dot == 339 && st_.skip_dot) st_.dot = 340;
     if (++st_.dot > 340) {
         st_.dot = 0;
-        if (++st_.scanline > kPreRender) {
+        if (++st_.scanline > pre_line_) {
             st_.scanline = 0;
             st_.frame++;
             st_.odd_frame ^= 1;

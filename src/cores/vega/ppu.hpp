@@ -19,7 +19,7 @@ public:
 };
 
 struct PpuState {
-    int16_t scanline = 0;   // 0-239 visiveis, 240 pos, 241-260 vblank, 261 pre
+    int16_t scanline = 0;   // 0-239 visiveis, 240 pos, vblank, pre-render (261 NTSC, 311 PAL/Dendy)
     int16_t dot = 0;        // 0-340
     uint32_t frame = 0;
 
@@ -55,13 +55,33 @@ struct PpuState {
     uint8_t palette[32] = {};
 };
 
+// Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.
+enum class PpuTiming : uint8_t { Ntsc, Pal, Dendy };
+
 class Ppu {
     bool warmup_ = false;
+    int pre_line_ = 261;   // linha de pre-render
+    int vbl_line_ = 241;   // linha em que o VBL liga
+    bool odd_skip_ = true; // pulo do dot no quadro impar (so o 2C02)
+    bool swap_emph_ = false; // 2C07: bits de enfase vermelho e verde trocados
+    uint8_t emphasis() const {
+        const uint8_t e = uint8_t(st_.mask >> 5);
+        return swap_emph_ ? uint8_t((e & 4) | ((e & 1) << 1) | ((e >> 1) & 1)) : e;
+    }
 
 public:
     static constexpr int kWidth = 256, kHeight = 240;
 
     explicit Ppu(PpuBus& bus) : bus_(bus) {}
+
+    // NTSC: 262 linhas, VBL na 241. PAL: 312 linhas, VBL na 241, sem pulo de
+    // dot. Dendy: 312 linhas, VBL so na 291 (51 linhas depois da imagem).
+    void set_timing(PpuTiming t) {
+        pre_line_ = t == PpuTiming::Ntsc ? 261 : 311;
+        vbl_line_ = t == PpuTiming::Dendy ? 291 : 241;
+        odd_skip_ = t == PpuTiming::Ntsc;
+        swap_emph_ = t == PpuTiming::Pal;
+    }
 
     void power_on();
     void reset();
