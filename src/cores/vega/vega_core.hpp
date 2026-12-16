@@ -6,6 +6,7 @@
 #include "apu.hpp"
 #include "cart.hpp"
 #include "core_interface/icore.hpp"
+#include "core_interface/imemory_map.hpp"
 #include "cpu.hpp"
 #include "ppu.hpp"
 
@@ -33,7 +34,7 @@ struct ProbeStats {
     uint32_t wram_writes = 0, wram_reads = 0;
 };
 
-class VegaCore final : public ICore, private CpuBus, private PpuBus, private ApuDmaBus {
+class VegaCore final : public ICore, public IMemoryMap, private CpuBus, private PpuBus, private ApuDmaBus {
 public:
     VegaCore();
     ~VegaCore() override;
@@ -52,6 +53,14 @@ public:
     std::span<uint8_t> battery_ram() override;
     const uint32_t* get_framebuffer(uint32_t& width, uint32_t& height) const override;
     std::span<const int16_t> get_audio_samples() const override;
+
+    // IMemoryMap: RAM interna em 0x0000-0x07FF (sem espelhos) e a RAM do
+    // cartucho em 0x6000, quando houver.
+    std::span<const MemoryRegion> memory_regions() const override {
+        return {regions_.data(), region_count_};
+    }
+    uint8_t mem_read(uint32_t address) const override;
+    void mem_write(uint32_t address, uint8_t value) override;
 
     // Ferramentas e testes: leitura sem efeito colateral.
     uint8_t peek(uint16_t addr);
@@ -108,6 +117,8 @@ private:
     uint64_t cpu_div_ = 12, ppu_div_ = 4, read_phase_ = 8, write_phase_ = 7;
     size_t audio_count_ = 0;
     uint64_t frames_ = 0;
+    std::array<MemoryRegion, 2> regions_{};
+    size_t region_count_ = 0;
 };
 
 } // namespace playtendo::vega

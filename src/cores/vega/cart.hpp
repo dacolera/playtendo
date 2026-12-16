@@ -76,6 +76,10 @@ public:
     void load(const uint8_t* in);
 
     std::span<uint8_t> battery_ram();
+    // RAM de trabalho em $6000 (com ou sem bateria), sem passar pelo
+    // controle de habilitacao do mapper. Para o mapa de memoria logico.
+    std::span<uint8_t> work_ram() { return prg_ram_; }
+    std::span<const uint8_t> work_ram() const { return prg_ram_; }
     const CartInfo& info() const { return info_; }
 
 protected:
