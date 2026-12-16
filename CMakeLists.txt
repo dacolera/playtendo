@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ps5_retro_engine LANGUAGES CXX)
+project(playtendo LANGUAGES CXX)
 
 # C++20 obrigatorio (std::span no contrato dos cores). Host: GCC 10+ ou Clang 14+.
 set(CMAKE_CXX_STANDARD 20)

@@ -1,4 +1,4 @@
-# ps5-retro-engine
+# playtendo
 
 Emulador unificado NES / SNES / N64 para PS5 (homebrew), com cores escritos do zero
 em C++20, pipeline Vulkan e perfis automáticos por hash de ROM. Especificação
@@ -33,3 +33,7 @@ A chave do banco é o SHA-1 da ROM normalizada:
 - **NES:** remove o header iNES/NES 2.0 (16 bytes) e o trainer (512 bytes), quando houver.
 - **SNES:** remove o header de copiadora (512 bytes) quando `tamanho % 1024 == 512`.
 - **N64:** converte `.v64` e `.n64` para big-endian (`.z64`) antes do hash.
+
+## Licença
+
+BSD 3-Clause, copyright dacolera. Ver [`LICENSE`](LICENSE).

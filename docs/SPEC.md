@@ -30,7 +30,7 @@ Desenvolver um emulador nativo, unificado e de altíssima precisão para **PlayS
 ## 3. Arquitetura do Sistema (Monolítica & Modular)
 
 ```text
-/ps5-retro-engine
+/playtendo
 ├── /src
 │   ├── /platform_ps5          # Camada de abstração do SO (Orbis/FreeBSD)
 │   │   ├── jit_allocator.cpp  # Gerenciamento de páginas RWX com elevação de privilégio
