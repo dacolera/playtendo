@@ -35,6 +35,7 @@ struct PpuState {
     uint8_t frame_done = 0;
     uint8_t skip_dot = 0;       // decisao do pulo do quadro impar
     uint8_t nmi_out = 0;        // linha de NMI vista pela CPU (atrasada 1 dot)
+    uint8_t pad0_[2] = {};
     uint32_t io_refresh[8] = {}; // quadro da ultima carga de cada bit do latch
 
     // Fundo
@@ -53,6 +54,7 @@ struct PpuState {
     uint8_t next_count = 0, next_zero = 0;
 
     uint8_t palette[32] = {};
+    uint8_t pad1_[3] = {};
 };
 
 // Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.

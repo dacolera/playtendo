@@ -114,7 +114,7 @@ struct Mmc3State {
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
     uint8_t a12 = 0;
     uint8_t outer = 0;  // 47: bloco de 128 KB
-    uint8_t pad_[2] = {};
+    uint8_t pad_[6] = {};
     uint64_t cycle = 0, a12_low_since = 0;
 };
 class Mmc3 final : public MapperWith<Mmc3State> {

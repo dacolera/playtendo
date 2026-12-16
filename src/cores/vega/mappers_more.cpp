@@ -72,7 +72,7 @@ public:
 
 // 67: Sunsoft-3. CHR em 4 bancos de 2 KB, PRG de 16 KB, contador de IRQ de 16
 // bits que desce a cada ciclo e dispara ao passar de $0000 para $FFFF.
-struct Sunsoft3State { uint16_t counter = 0; uint8_t enabled = 0, flag = 0, toggle = 0; };
+struct Sunsoft3State { uint16_t counter = 0; uint8_t enabled = 0, flag = 0, toggle = 0, pad_ = 0; };
 class Sunsoft3 final : public MapperWith<Sunsoft3State> {
 public:
     Sunsoft3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {

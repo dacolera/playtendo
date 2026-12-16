@@ -97,6 +97,12 @@ Versão 2 do contrato (16/12/2026). Em relação à versão original desta espec
 
 Continuam valendo: `load_rom`, `reset`, `run_frame(input, render_video)`, `state_size`, `serialize` e `unserialize` sem alocação durante o jogo.
 
+Determinismo do save state (obrigatório em todo core):
+
+* **Mesmos bytes:** o mesmo jogo, a partir do power-on e com as mesmas entradas, gera exatamente os mesmos bytes em `serialize`. Replays e ferramentas como o ReplayBaker do retrox comparam estados bit a bit.
+* **Sem padding:** estado serializado com `memcpy` não pode ter bytes de padding, que levariam lixo da pilha para o save state. No Vega, o padding é declarado explicitamente e conferido em tempo de compilação (`src/cores/vega/pod_state.hpp`).
+* **`reset(true)` é um power cycle:** ligar depois de jogar dá o mesmo estado de ligar do zero, inclusive registradores do mapper. Só a RAM com bateria sobrevive.
+
 ### Extensão opcional: mapa de memória (`imemory_map.hpp`)
 
 Ferramentas externas (conquistas, desafios, trapaças, depuração) leem e escrevem a RAM do jogo por uma interface separada, [`src/core_interface/imemory_map.hpp`](../src/core_interface/imemory_map.hpp). Ela **não faz parte do `ICore`**: o core implementa as duas interfaces, quem precisa descobre a extensão com `dynamic_cast<IMemoryMap*>`, e um core sem ela continua válido.

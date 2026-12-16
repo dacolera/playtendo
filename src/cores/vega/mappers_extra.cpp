@@ -1131,6 +1131,7 @@ private:
 struct Fme7State {
     uint8_t command = 0, chr[8] = {}, prg[4] = {}, mirroring = 0, irq_ctrl = 0, irq_flag = 0;
     uint16_t counter = 0;
+    uint16_t pad_ = 0;
     Sunsoft5bAudio audio;
 };
 class Fme7 final : public MapperWith<Fme7State> {
@@ -1202,7 +1203,7 @@ struct Rambo1State {
     uint8_t select = 0, regs[16] = {}, mirroring = 0;
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0, irq_cycle_mode = 0;
     uint8_t prescaler = 0, delay = 0;
-    uint8_t pad_[4] = {};
+    uint8_t pad_[6] = {};
     uint64_t cycle = 0;
     A12Watch a12;
 };

@@ -1,4 +1,5 @@
 #include "vega_core.hpp"
+#include "pod_state.hpp"
 #include "unif.hpp"
 
 #include <algorithm>
@@ -69,6 +70,9 @@ bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     if (const auto wram = mapper_->work_ram(); !wram.empty())
         regions_[region_count_++] = {"PRG-RAM", 0x6000, uint32_t(std::min<size_t>(wram.size(), 0x2000)),
                                      MemEndian::Little};
+    mapper_power_on_.resize(mapper_->state_size());
+    mapper_->save(mapper_power_on_.data());
+    battery_scratch_.resize(mapper_->battery_ram().size());
     reset(true);
     return true;
 }
@@ -96,6 +100,14 @@ void VegaCore::mem_write(uint32_t address, uint8_t value) {
 void VegaCore::reset(bool hard_reset) {
     if (!mapper_) return;
     if (hard_reset) {
+        // Power cycle: tudo volta ao estado de ligar, inclusive o cartucho
+        // (registradores de banco, contadores, CHR-RAM). So a RAM com bateria
+        // sobrevive. Assim ligar depois de jogar da o mesmo estado que ligar
+        // do zero, e um replay desde o power-on e reproduzivel.
+        const auto battery = mapper_->battery_ram();
+        std::copy(battery.begin(), battery.end(), battery_scratch_.begin());
+        mapper_->load(mapper_power_on_.data());
+        std::copy(battery_scratch_.begin(), battery_scratch_.end(), battery.begin());
         sys_ = SystemState{};
         std::memset(ram_, 0xFF, sizeof(ram_));
         ppu_.power_on();
@@ -340,6 +352,11 @@ size_t VegaCore::state_size() const {
     return sizeof(CpuState) + sizeof(PpuState) + sizeof(ApuState) + sizeof(SystemState) + sizeof(ram_) +
            mapper_->state_size();
 }
+
+static_assert(kPodStateOk<CpuState>, "CpuState com padding (pod_state.hpp)");
+static_assert(kPodStateOk<PpuState>, "PpuState com padding (pod_state.hpp)");
+static_assert(kPodStateOk<SystemState>, "SystemState com padding (pod_state.hpp)");
+static_assert(kPodStateOk<MapperBaseState>, "MapperBaseState com padding (pod_state.hpp)");
 
 bool VegaCore::serialize(std::span<uint8_t> buffer) const {
     if (!mapper_ || buffer.size() < state_size()) return false;
