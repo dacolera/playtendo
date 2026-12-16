@@ -1,0 +1,342 @@
+// Vega: mappers. Cada um descreve so o que muda em relacao a base.
+// Estado proprio de cada mapper fica numa struct POD (serializada com memcpy).
+#include <cstring>
+
+#include "cart.hpp"
+
+namespace playtendo::vega {
+namespace {
+
+template <class S>
+class MapperWith : public Mapper {
+public:
+    using Mapper::Mapper;
+
+protected:
+    size_t extra_size() const override { return sizeof(S); }
+    void save_extra(uint8_t* out) const override { std::memcpy(out, &s_, sizeof(S)); }
+    void load_extra(const uint8_t* in) override { std::memcpy(&s_, in, sizeof(S)); }
+    S s_{};
+};
+
+// ---------------------------------------------------------------- 0: NROM
+class Nrom final : public Mapper {
+public:
+    using Mapper::Mapper;
+};
+
+// ---------------------------------------------------------------- 1: MMC1 (SxROM)
+struct Mmc1State {
+    uint8_t shift = 0x10, control = 0x0C, chr0 = 0, chr1 = 0, prg = 0;
+    uint8_t pad_[3] = {};
+    uint64_t cycle = 0, last_write = ~0ull;
+};
+class Mmc1 final : public MapperWith<Mmc1State> {
+public:
+    Mmc1(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
+    void reset(bool) override {
+        s_.shift = 0x10;
+        s_.control |= 0x0C;
+        update();
+    }
+    void cpu_cycle() override { s_.cycle++; }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) {
+            Mapper::cpu_write(addr, v);
+            return;
+        }
+        // Escritas em ciclos consecutivos (instrucoes RMW) sao ignoradas.
+        const bool consecutive = s_.last_write + 1 == s_.cycle;
+        s_.last_write = s_.cycle;
+        if (consecutive) return;
+        if (v & 0x80) {
+            s_.shift = 0x10;
+            s_.control |= 0x0C;
+            update();
+            return;
+        }
+        const bool full = s_.shift & 1;
+        s_.shift = uint8_t((s_.shift >> 1) | ((v & 1) << 4));
+        if (!full) return;
+        const uint8_t value = s_.shift;
+        s_.shift = 0x10;
+        switch ((addr >> 13) & 3) {
+        case 0: s_.control = value; break;
+        case 1: s_.chr0 = value; break;
+        case 2: s_.chr1 = value; break;
+        case 3: s_.prg = value; break;
+        }
+        update();
+    }
+
+private:
+    void update() {
+        static constexpr Mirroring kMir[4] = {Mirroring::SingleA, Mirroring::SingleB, Mirroring::Vertical,
+                                              Mirroring::Horizontal};
+        set_mirroring(kMir[s_.control & 3]);
+        // SUROM/SXROM: bit 4 do registro de CHR escolhe a metade de 256 KB da PRG.
+        const int outer = (prg_rom_.size() > 262144) ? (s_.chr0 & 0x10) : 0;
+        const int bank = (s_.prg & 0x0F) | outer;
+        switch ((s_.control >> 2) & 3) {
+        case 0:
+        case 1: set_prg32(bank >> 1); break;
+        case 2: set_prg16(0, outer); set_prg16(1, bank); break;
+        case 3: set_prg16(0, bank); set_prg16(1, (outer | 0x0F)); break;
+        }
+        if (s_.control & 0x10) {
+            set_chr4(0, s_.chr0);
+            set_chr4(1, s_.chr1);
+        } else {
+            set_chr8(s_.chr0 >> 1);
+        }
+        base_.prg_ram_enabled = !(s_.prg & 0x10);
+    }
+};
+
+// ---------------------------------------------------------------- 2: UxROM
+class Uxrom final : public Mapper {
+public:
+    Uxrom(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_prg16(0, 0);
+        set_prg16(1, -1);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x8000) set_prg16(0, v);
+        else Mapper::cpu_write(addr, v);
+    }
+};
+
+// ---------------------------------------------------------------- 3: CNROM
+class Cnrom final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x8000) set_chr8(v);
+        else Mapper::cpu_write(addr, v);
+    }
+};
+
+// ---------------------------------------------------------------- 4: MMC3 (TxROM)
+struct Mmc3State {
+    uint8_t select = 0, regs[8] = {0, 2, 4, 5, 6, 7, 0, 1};
+    uint8_t mirroring = 0, ram_protect = 0x80;
+    uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
+    uint8_t a12 = 0;
+    uint8_t pad_[3] = {};
+    uint64_t cycle = 0, a12_low_since = 0;
+};
+class Mmc3 final : public MapperWith<Mmc3State> {
+public:
+    Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
+    void cpu_cycle() override { s_.cycle++; }
+    bool irq() const override { return s_.irq_flag; }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) {
+            Mapper::cpu_write(addr, v);
+            return;
+        }
+        const bool odd = addr & 1;
+        switch ((addr >> 13) & 3) {
+        case 0:
+            if (odd) s_.regs[s_.select & 7] = v;
+            else s_.select = v;
+            break;
+        case 1:
+            if (odd) s_.ram_protect = v;
+            else s_.mirroring = v & 1;
+            break;
+        case 2:
+            if (odd) { s_.irq_counter = 0; s_.irq_reload = 1; }
+            else s_.irq_latch = v;
+            break;
+        case 3:
+            if (odd) s_.irq_enabled = 1;
+            else { s_.irq_enabled = 0; s_.irq_flag = 0; }
+            break;
+        }
+        update();
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        watch_a12(addr);
+        return Mapper::ppu_read(addr);
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        watch_a12(addr);
+        Mapper::ppu_write(addr, v);
+    }
+    void ppu_addr(uint16_t addr) override { watch_a12(addr); }
+
+private:
+    void watch_a12(uint16_t addr) {
+        const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
+        if (a12 && !s_.a12) {
+            // Borda de subida conta so se A12 ficou baixo por alguns ciclos de M2.
+            if (s_.cycle - s_.a12_low_since >= 3) clock_irq();
+        } else if (!a12 && s_.a12) {
+            s_.a12_low_since = s_.cycle;
+        }
+        s_.a12 = a12;
+    }
+    void clock_irq() {
+        if (s_.irq_counter == 0 || s_.irq_reload) {
+            s_.irq_counter = s_.irq_latch;
+            s_.irq_reload = 0;
+        } else {
+            s_.irq_counter--;
+        }
+        if (s_.irq_counter == 0 && s_.irq_enabled) s_.irq_flag = 1;
+    }
+    void update() {
+        if (info_.mirroring != Mirroring::FourScreen)
+            set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
+        base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;
+        base_.prg_ram_writable = !(s_.ram_protect & 0x40);
+        if (s_.select & 0x40) {
+            set_prg8(0, -2);
+            set_prg8(2, s_.regs[6]);
+        } else {
+            set_prg8(0, s_.regs[6]);
+            set_prg8(2, -2);
+        }
+        set_prg8(1, s_.regs[7]);
+        set_prg8(3, -1);
+        const int inv = (s_.select & 0x80) ? 4 : 0;
+        set_chr1(0 ^ inv, s_.regs[0] & 0xFE);
+        set_chr1(1 ^ inv, s_.regs[0] | 0x01);
+        set_chr1(2 ^ inv, s_.regs[1] & 0xFE);
+        set_chr1(3 ^ inv, s_.regs[1] | 0x01);
+        set_chr1(4 ^ inv, s_.regs[2]);
+        set_chr1(5 ^ inv, s_.regs[3]);
+        set_chr1(6 ^ inv, s_.regs[4]);
+        set_chr1(7 ^ inv, s_.regs[5]);
+    }
+};
+
+// ---------------------------------------------------------------- 7: AxROM
+class Axrom final : public Mapper {
+public:
+    Axrom(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_mirroring(Mirroring::SingleA);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        set_prg32(v & 0x0F);
+        set_mirroring((v & 0x10) ? Mirroring::SingleB : Mirroring::SingleA);
+    }
+};
+
+// ---------------------------------------------------------------- 9 e 10: MMC2 / MMC4
+struct Mmc24State {
+    uint8_t chr[4] = {};  // 0: $0000 FD, 1: $0000 FE, 2: $1000 FD, 3: $1000 FE
+    uint8_t latch0 = 1, latch1 = 1;
+    uint8_t pad_[2] = {};
+};
+class Mmc24 final : public MapperWith<Mmc24State> {
+public:
+    Mmc24(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c, bool mmc4)
+        : MapperWith(i, p, c), mmc4_(mmc4) {
+        if (mmc4_) { set_prg16(0, 0); set_prg16(1, -1); }
+        else { set_prg8(0, 0); set_prg8(1, -3); set_prg8(2, -2); set_prg8(3, -1); }
+        update_chr();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0xA000) return Mapper::cpu_write(addr, v);
+        switch (addr >> 12) {
+        case 0xA:
+            if (mmc4_) set_prg16(0, v & 0x0F);
+            else set_prg8(0, v & 0x0F);
+            break;
+        case 0xB: s_.chr[0] = v & 0x1F; break;
+        case 0xC: s_.chr[1] = v & 0x1F; break;
+        case 0xD: s_.chr[2] = v & 0x1F; break;
+        case 0xE: s_.chr[3] = v & 0x1F; break;
+        case 0xF: set_mirroring((v & 1) ? Mirroring::Horizontal : Mirroring::Vertical); break;
+        }
+        update_chr();
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        const uint8_t v = Mapper::ppu_read(addr);
+        // A troca acontece depois da busca que tocou o endereco gatilho.
+        if (mmc4_ ? (addr >= 0x0FD8 && addr <= 0x0FDF) : addr == 0x0FD8) { s_.latch0 = 0; update_chr(); }
+        else if (mmc4_ ? (addr >= 0x0FE8 && addr <= 0x0FEF) : addr == 0x0FE8) { s_.latch0 = 1; update_chr(); }
+        else if (addr >= 0x1FD8 && addr <= 0x1FDF) { s_.latch1 = 0; update_chr(); }
+        else if (addr >= 0x1FE8 && addr <= 0x1FEF) { s_.latch1 = 1; update_chr(); }
+        return v;
+    }
+
+private:
+    void update_chr() {
+        set_chr4(0, s_.chr[s_.latch0]);
+        set_chr4(1, s_.chr[2 + s_.latch1]);
+    }
+    bool mmc4_;
+};
+
+// ---------------------------------------------------------------- 11: Color Dreams
+class ColorDreams final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        set_prg32(v & 3);
+        set_chr8(v >> 4);
+    }
+};
+
+// ---------------------------------------------------------------- 34: BNROM
+class Bnrom final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        set_prg32(v);
+    }
+};
+
+// ---------------------------------------------------------------- 66: GxROM
+class Gxrom final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        set_prg32((v >> 4) & 3);
+        set_chr8(v & 3);
+    }
+};
+
+// ---------------------------------------------------------------- 71: Camerica
+class Camerica final : public Mapper {
+public:
+    Camerica(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_prg16(0, 0);
+        set_prg16(1, -1);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0xC000) set_prg16(0, v);
+        else if (addr >= 0x9000 && addr < 0xA000) // Fire Hawk: tela unica
+            set_mirroring((v & 0x10) ? Mirroring::SingleB : Mirroring::SingleA);
+    }
+};
+
+} // namespace
+
+std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const uint8_t> prg,
+                                          std::span<const uint8_t> chr) {
+    switch (info.mapper) {
+    case 0: return std::make_unique<Nrom>(info, prg, chr);
+    case 1: return std::make_unique<Mmc1>(info, prg, chr);
+    case 2: return std::make_unique<Uxrom>(info, prg, chr);
+    case 3: return std::make_unique<Cnrom>(info, prg, chr);
+    case 4: return std::make_unique<Mmc3>(info, prg, chr);
+    case 7: return std::make_unique<Axrom>(info, prg, chr);
+    case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
+    case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
+    case 11: return std::make_unique<ColorDreams>(info, prg, chr);
+    case 34: return std::make_unique<Bnrom>(info, prg, chr);
+    case 66: return std::make_unique<Gxrom>(info, prg, chr);
+    case 71: return std::make_unique<Camerica>(info, prg, chr);
+    default: return nullptr;
+    }
+}
+
+} // namespace playtendo::vega

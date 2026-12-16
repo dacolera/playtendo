@@ -1,0 +1,125 @@
+// Executa o Vega sem janela (modo de controle basico).
+//
+// Uso: vega_run ROM [--frames N] [--png ARQ] [--blargg] [--hold BOTOES@QUADRO-QUADRO ...]
+//   --blargg  segue o protocolo das ROMs de teste ($6000 status, $6004 texto).
+//             Saida: 0 passou, 1 falhou, 2 tempo esgotado.
+//   --hold    ex.: --hold START@60-70 --hold A,RIGHT@100-400
+//   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "common/png.hpp"
+#include "cores/vega/vega_core.hpp"
+
+using namespace playtendo;
+
+namespace {
+struct Hold { uint32_t buttons; uint64_t from, to; };
+
+uint32_t parse_buttons(const std::string& s) {
+    static const struct { const char* name; uint32_t bit; } kMap[] = {
+        {"A", BTN_A}, {"B", BTN_B}, {"START", BTN_START}, {"SELECT", BTN_SELECT},
+        {"UP", BTN_UP}, {"DOWN", BTN_DOWN}, {"LEFT", BTN_LEFT}, {"RIGHT", BTN_RIGHT},
+    };
+    uint32_t out = 0;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t comma = s.find(',', pos);
+        const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        for (const auto& m : kMap) if (tok == m.name) out |= m.bit;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+std::string blargg_text(vega::VegaCore& core) {
+    std::string s;
+    for (uint16_t a = 0x6004; a < 0x7000; ++a) {
+        const char c = char(core.peek(a));
+        if (!c) break;
+        s.push_back(c);
+    }
+    return s;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--blargg] [--hold BOTOES@INI-FIM]\n", argv[0]);
+        return 64;
+    }
+    uint64_t frames = 600;
+    std::string png;
+    bool blargg = false;
+    bool hash = false;
+    std::vector<Hold> holds;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--png" && i + 1 < argc) png = argv[++i];
+        else if (a == "--blargg") blargg = true;
+        else if (a == "--hash") hash = true;
+        else if (a == "--hold" && i + 1 < argc) {
+            const std::string h = argv[++i];
+            const auto at = h.find('@'), dash = h.find('-', at);
+            holds.push_back({parse_buttons(h.substr(0, at)), std::strtoull(h.c_str() + at + 1, nullptr, 10),
+                             std::strtoull(h.c_str() + dash + 1, nullptr, 10)});
+        }
+    }
+
+    std::ifstream f(argv[1], std::ios::binary);
+    std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    vega::VegaCore core;
+    if (!core.load_rom(rom)) {
+        std::fprintf(stderr, "ROM invalida ou mapper sem suporte\n");
+        return 3;
+    }
+
+    int result = 2;
+    int reset_wait = -1;
+    bool reset_armed = true;
+    for (uint64_t fr = 0; fr < frames; ++fr) {
+        InputFrame in;
+        for (const auto& h : holds)
+            if (fr >= h.from && fr <= h.to) in.port[0].buttons |= h.buttons;
+        core.run_frame(in, true);
+
+        if (blargg) {
+            const bool sig = core.peek(0x6001) == 0xDE && core.peek(0x6002) == 0xB0 && core.peek(0x6003) == 0x61;
+            if (!sig) continue;
+            const uint8_t status = core.peek(0x6000);
+            // 0x81 pede reset (depois de ~100 ms). Depois do reset o valor fica
+            // em $6000 ate o teste regravar; so rearma quando ele mudar.
+            if (status != 0x81) reset_armed = true;
+            if (status == 0x81 && reset_armed && reset_wait < 0) reset_wait = 10;
+            if (reset_wait > 0 && --reset_wait == 0) {
+                core.reset(false);
+                reset_wait = -1;
+                reset_armed = false;
+                continue;
+            }
+            if (status < 0x80) {
+                result = status == 0 ? 0 : 1;
+                std::printf("%s", blargg_text(core).c_str());
+                std::printf("[status %u, quadro %llu]\n", status, (unsigned long long)fr);
+                break;
+            }
+        }
+    }
+    if (blargg && result == 2) std::printf("tempo esgotado; texto: %s\n", blargg_text(core).c_str());
+
+    uint32_t w, h;
+    const uint32_t* fb = core.get_framebuffer(w, h);
+    if (!png.empty()) tools::write_png(png, fb, w, h);
+    if (hash) {
+        const auto crc = db::crc32(reinterpret_cast<const uint8_t*>(fb), size_t(w) * h * 4);
+        std::printf("%08X\n", crc);
+    }
+    return blargg ? result : 0;
+}

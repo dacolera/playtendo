@@ -1,0 +1,454 @@
+#include "ppu.hpp"
+
+namespace playtendo::vega {
+namespace {
+constexpr int kPreRender = 261;
+constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
+} // namespace
+
+void Ppu::power_on() {
+    st_ = PpuState{};
+    st_.scanline = 0;
+    st_.dot = 0;
+}
+
+void Ppu::reset() {
+    st_.ctrl = st_.mask = 0;
+    st_.w = 0;
+    st_.read_buffer = 0;
+    st_.odd_frame = 0;
+    st_.ready = 0;
+    st_.t = 0;
+    st_.x = 0;
+}
+
+// ---------------------------------------------------------------- latch de E/S
+
+void Ppu::io_refresh(uint8_t mask, uint8_t value) {
+    st_.io_latch = uint8_t((st_.io_latch & ~mask) | (value & mask));
+    for (int b = 0; b < 8; ++b)
+        if (mask & (1u << b)) st_.io_refresh[b] = st_.frame;
+}
+
+uint8_t Ppu::io_latch_read() {
+    for (int b = 0; b < 8; ++b)
+        if (st_.frame - st_.io_refresh[b] > kIoDecayFrames) st_.io_latch &= uint8_t(~(1u << b));
+    return st_.io_latch;
+}
+
+// ---------------------------------------------------------------- memoria
+
+uint8_t Ppu::palette_read(uint16_t addr) const {
+    addr &= 0x1F;
+    if ((addr & 0x13) == 0x10) addr &= 0x0F;
+    uint8_t v = st_.palette[addr];
+    if (st_.mask & 0x01) v &= 0x30;
+    return v;
+}
+
+void Ppu::palette_write(uint16_t addr, uint8_t v) {
+    addr &= 0x1F;
+    if ((addr & 0x13) == 0x10) addr &= 0x0F;
+    st_.palette[addr] = v & 0x3F;
+}
+
+uint8_t Ppu::mem_read(uint16_t addr) {
+    addr &= 0x3FFF;
+    if (addr >= 0x3000) addr -= 0x1000; // 0x3000-0x3EFF espelha 0x2000
+    return bus_.ppu_read(addr);
+}
+
+void Ppu::mem_write(uint16_t addr, uint8_t v) {
+    addr &= 0x3FFF;
+    if (addr >= 0x3F00) {
+        palette_write(addr, v);
+        return;
+    }
+    if (addr >= 0x3000) addr -= 0x1000;
+    bus_.ppu_write(addr, v);
+}
+
+// ---------------------------------------------------------------- registradores
+
+uint8_t Ppu::read_reg(uint16_t addr) {
+    switch (addr & 7) {
+    case 2: {
+        uint8_t r = uint8_t((st_.status & 0xE0) | (io_latch_read() & 0x1F));
+        // Leitura um dot antes do VBL: a flag nao liga neste quadro.
+        if (st_.scanline == 241 && st_.dot == 1) st_.suppress_vbl = 1;
+        st_.status &= 0x7F;
+        st_.w = 0;
+        io_refresh(0xE0, r);
+        return r;
+    }
+    case 4: {
+        uint8_t r;
+        const bool visible = st_.scanline < 240;
+        if (rendering() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
+        else if (rendering() && (visible || st_.scanline == kPreRender) && st_.dot >= 1) r = st_.oam_latch;
+        else r = st_.oam[st_.oam_addr];
+        if ((st_.oam_addr & 3) == 2 && !(rendering() && (visible || st_.scanline == kPreRender)))
+            r &= 0xE3;
+        io_refresh(0xFF, r);
+        return r;
+    }
+    case 7: {
+        const uint16_t a = st_.v & 0x3FFF;
+        uint8_t r;
+        if (a >= 0x3F00) {
+            r = uint8_t((io_latch_read() & 0xC0) | palette_read(a));
+            st_.read_buffer = mem_read(uint16_t(a - 0x1000));
+            io_refresh(0x3F, r);
+        } else {
+            r = st_.read_buffer;
+            st_.read_buffer = mem_read(a);
+            io_refresh(0xFF, r);
+        }
+        inc_v_after_access();
+        return r;
+    }
+    default:
+        return io_latch_read();
+    }
+}
+
+void Ppu::write_reg(uint16_t addr, uint8_t v) {
+    io_refresh(0xFF, v);
+    switch (addr & 7) {
+    case 0:
+        if (!st_.ready) return;
+        st_.ctrl = v;
+        st_.t = uint16_t((st_.t & 0xF3FF) | ((v & 3) << 10));
+        break;
+    case 1:
+        if (!st_.ready) return;
+        st_.mask = v;
+        break;
+    case 3:
+        st_.oam_addr = v;
+        break;
+    case 4:
+        if (rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)) {
+            // Escrita durante a renderizacao nao grava; so avanca os 6 bits altos.
+            st_.oam_addr = uint8_t(st_.oam_addr + 4);
+        } else {
+            st_.oam[st_.oam_addr++] = v;
+        }
+        break;
+    case 5:
+        if (!st_.ready) return;
+        if (!st_.w) {
+            st_.t = uint16_t((st_.t & ~0x001F) | (v >> 3));
+            st_.x = v & 7;
+        } else {
+            st_.t = uint16_t((st_.t & 0x8C1F) | ((v & 7) << 12) | ((v & 0xF8) << 2));
+        }
+        st_.w ^= 1;
+        break;
+    case 6:
+        if (!st_.ready) return;
+        if (!st_.w) {
+            st_.t = uint16_t((st_.t & 0x00FF) | ((v & 0x3F) << 8));
+        } else {
+            st_.t = uint16_t((st_.t & 0xFF00) | v);
+            st_.v = st_.t;
+            if (!(rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)))
+                bus_.ppu_addr_bus(st_.v & 0x3FFF);
+        }
+        st_.w ^= 1;
+        break;
+    case 7:
+        mem_write(st_.v, v);
+        inc_v_after_access();
+        break;
+    default:
+        break;
+    }
+}
+
+void Ppu::inc_v_after_access() {
+    if (rendering() && (st_.scanline < 240 || st_.scanline == kPreRender)) {
+        // Acesso a $2007 durante a renderizacao incrementa X grosso e Y juntos.
+        inc_coarse_x();
+        inc_y();
+    } else {
+        st_.v = uint16_t((st_.v + ((st_.ctrl & 0x04) ? 32 : 1)) & 0x7FFF);
+        if (!rendering() || st_.scanline >= 240) bus_.ppu_addr_bus(st_.v & 0x3FFF);
+    }
+}
+
+// ---------------------------------------------------------------- incrementos de v
+
+void Ppu::inc_coarse_x() {
+    if ((st_.v & 0x001F) == 31) {
+        st_.v &= uint16_t(~0x001F);
+        st_.v ^= 0x0400;
+    } else {
+        st_.v++;
+    }
+}
+
+void Ppu::inc_y() {
+    if ((st_.v & 0x7000) != 0x7000) {
+        st_.v = uint16_t(st_.v + 0x1000);
+        return;
+    }
+    st_.v &= uint16_t(~0x7000);
+    unsigned y = (st_.v & 0x03E0) >> 5;
+    if (y == 29) {
+        y = 0;
+        st_.v ^= 0x0800;
+    } else if (y == 31) {
+        y = 0;
+    } else {
+        y++;
+    }
+    st_.v = uint16_t((st_.v & ~0x03E0) | (y << 5));
+}
+
+// ---------------------------------------------------------------- renderizacao
+
+void Ppu::bg_fetch() {
+    const int d = st_.dot;
+    // Deslocamento e recarga dos registradores.
+    if ((d >= 2 && d <= 257) || (d >= 322 && d <= 337)) {
+        st_.bg_lo <<= 1;
+        st_.bg_hi <<= 1;
+        st_.at_lo <<= 1;
+        st_.at_hi <<= 1;
+    }
+    if (((d >= 9 && d <= 257) || d == 329 || d == 337) && (d & 7) == 1) {
+        st_.bg_lo = uint16_t((st_.bg_lo & 0xFF00) | st_.pt_lo);
+        st_.bg_hi = uint16_t((st_.bg_hi & 0xFF00) | st_.pt_hi);
+        st_.at_lo = uint16_t((st_.at_lo & 0xFF00) | ((st_.at_byte & 1) ? 0xFF : 0x00));
+        st_.at_hi = uint16_t((st_.at_hi & 0xFF00) | ((st_.at_byte & 2) ? 0xFF : 0x00));
+    }
+}
+
+void Ppu::output_pixel() {
+    const int px = st_.dot - 1;
+    uint8_t color;
+    if (!rendering()) {
+        // Com a renderizacao desligada, se v aponta para a paleta, essa cor sai.
+        const uint16_t a = st_.v & 0x3FFF;
+        color = (a >= 0x3F00) ? palette_read(a) : palette_read(0);
+    } else {
+        uint8_t bg = 0;
+        if ((st_.mask & 0x08) && (px >= 8 || (st_.mask & 0x02))) {
+            const int bit = 15 - st_.x;
+            const uint8_t p = uint8_t(((st_.bg_lo >> bit) & 1) | (((st_.bg_hi >> bit) & 1) << 1));
+            if (p) bg = uint8_t(p | ((((st_.at_lo >> bit) & 1) | (((st_.at_hi >> bit) & 1) << 1)) << 2));
+        }
+        uint8_t sp = 0, sp_front = 0, sp_is_zero = 0;
+        if ((st_.mask & 0x10) && (px >= 8 || (st_.mask & 0x04))) {
+            for (int i = 0; i < st_.sp_count; ++i) {
+                const int off = px - st_.sp_x[i];
+                if (off < 0 || off > 7) continue;
+                const uint8_t p = uint8_t(((st_.sp_lo[i] >> (7 - off)) & 1) | (((st_.sp_hi[i] >> (7 - off)) & 1) << 1));
+                if (!p) continue;
+                sp = uint8_t(0x10 | ((st_.sp_attr[i] & 3) << 2) | p);
+                sp_front = !(st_.sp_attr[i] & 0x20);
+                sp_is_zero = (i == 0) && st_.sp_zero_line;
+                break;
+            }
+        }
+        if (sp_is_zero && bg && px != 255) st_.status |= 0x40;
+        uint8_t idx;
+        if (!bg && !sp) idx = 0;
+        else if (!sp) idx = bg;
+        else if (!bg) idx = sp;
+        else idx = sp_front ? sp : bg;
+        color = palette_read(idx);
+    }
+    if (render_ && out_)
+        out_[st_.scanline * kWidth + px] = uint16_t(color | ((st_.mask & 0xE0) << 1));
+}
+
+void Ppu::sprite_eval() {
+    const int d = st_.dot;
+    const int h = (st_.ctrl & 0x20) ? 16 : 8;
+    if (d >= 1 && d <= 64) {
+        if (d & 1) st_.oam_latch = 0xFF;
+        else st_.sec_oam[(d - 2) >> 1] = st_.oam_latch;
+        if (d == 64) {
+            st_.eval_n = uint8_t(st_.oam_addr >> 2);
+            st_.eval_m = uint8_t(st_.oam_addr & 3);
+            st_.eval_sec = 0;
+            st_.eval_count = 0;
+            st_.eval_done = 0;
+            st_.eval_sprite0 = 0;
+        }
+        return;
+    }
+    if (d >= 65 && d <= 256) {
+        if (d & 1) {
+            st_.oam_latch = st_.oam[uint8_t(st_.eval_n * 4 + st_.eval_m)];
+            return;
+        }
+        const uint8_t val = st_.oam_latch;
+        const int diff = st_.scanline - val;
+        const bool in_range = diff >= 0 && diff < h;
+        if (st_.eval_done) {
+            st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
+        } else if (st_.eval_count < 8) {
+            st_.sec_oam[st_.eval_sec & 31] = val;
+            if (st_.eval_m == 0) {
+                if (in_range) {
+                    if (st_.eval_n == 0 && d == 66) st_.eval_sprite0 = 1;
+                    st_.eval_m = 1;
+                    st_.eval_sec++;
+                } else {
+                    st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
+                    if (st_.eval_n == 0) st_.eval_done = 1;
+                }
+            } else {
+                st_.eval_sec++;
+                if (++st_.eval_m == 4) {
+                    st_.eval_m = 0;
+                    st_.eval_count++;
+                    st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
+                    if (st_.eval_n == 0) st_.eval_done = 1;
+                }
+            }
+        } else {
+            // Secundaria cheia: busca de overflow com o defeito do hardware
+            // (m avanca junto com n, sem vai-um).
+            if (in_range) {
+                st_.status |= 0x20;
+                st_.eval_done = 1;
+            } else {
+                st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
+                st_.eval_m = uint8_t((st_.eval_m + 1) & 3);
+                if (st_.eval_n == 0) st_.eval_done = 1;
+            }
+        }
+        if (d == 256) {
+            st_.next_count = st_.eval_count;
+            st_.next_zero = st_.eval_sprite0;
+        }
+    }
+}
+
+void Ppu::sprite_fetch() {
+    const int d = st_.dot;
+    st_.oam_addr = 0;
+    const int slot = (d - 257) >> 3;
+    const int sub = (d - 257) & 7;
+    const uint8_t* s = &st_.sec_oam[slot * 4];
+    switch (sub) {
+    case 0: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break; // NT descartada
+    case 1: mem_read(st_.fetch_addr); break;
+    case 2: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break; // AT descartada
+    case 3: mem_read(st_.fetch_addr); break;
+    case 4:
+    case 6: {
+        const int h = (st_.ctrl & 0x20) ? 16 : 8;
+        const uint8_t y = s[0], tile = s[1], attr = s[2];
+        int row = (st_.scanline == kPreRender) ? 0 : st_.scanline - y;
+        if (row < 0 || row >= h) row = 0;
+        if (attr & 0x80) row = h - 1 - row;
+        uint16_t a;
+        if (h == 16) a = uint16_t(((tile & 1) << 12) | ((tile & 0xFE) << 4) | ((row & 8) << 1) | (row & 7));
+        else a = uint16_t(((st_.ctrl & 0x08) << 9) | (tile << 4) | row);
+        st_.fetch_addr = uint16_t(a | (sub == 6 ? 8 : 0));
+        break;
+    }
+    case 5:
+    case 7: {
+        uint8_t p = mem_read(st_.fetch_addr);
+        const bool used = slot < st_.next_count;
+        if (!used) p = 0;
+        if (st_.sec_oam[slot * 4 + 2] & 0x40) {
+            p = uint8_t(((p * 0x0802u & 0x22110u) | (p * 0x8020u & 0x88440u)) * 0x10101u >> 16);
+        }
+        if (sub == 5) st_.sp_lo[slot] = p;
+        else st_.sp_hi[slot] = p;
+        st_.sp_attr[slot] = s[2];
+        st_.sp_x[slot] = s[3];
+        break;
+    }
+    }
+}
+
+void Ppu::render_dot() {
+    const int d = st_.dot;
+    const bool pre = st_.scanline == kPreRender;
+
+    if ((d >= 1 && d <= 257) || (d >= 321 && d <= 337)) bg_fetch();
+    if (!pre && d >= 1 && d <= 256) output_pixel();
+
+    if ((d >= 1 && d <= 256) || (d >= 321 && d <= 336)) {
+        switch (d & 7) {
+        case 1: st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF)); break;
+        case 2: st_.nt_byte = mem_read(st_.fetch_addr); break;
+        case 3:
+            st_.fetch_addr = uint16_t(0x23C0 | (st_.v & 0x0C00) | ((st_.v >> 4) & 0x38) | ((st_.v >> 2) & 0x07));
+            break;
+        case 4: {
+            const uint8_t at = mem_read(st_.fetch_addr);
+            const int shift = ((st_.v >> 4) & 4) | (st_.v & 2);
+            st_.at_byte = uint8_t((at >> shift) & 3);
+            break;
+        }
+        case 5:
+            st_.fetch_addr = uint16_t(((st_.ctrl & 0x10) << 8) | (st_.nt_byte << 4) | ((st_.v >> 12) & 7));
+            break;
+        case 6: st_.pt_lo = mem_read(st_.fetch_addr); break;
+        case 7: st_.fetch_addr = uint16_t(st_.fetch_addr + 8); break;
+        case 0:
+            st_.pt_hi = mem_read(st_.fetch_addr);
+            inc_coarse_x();
+            break;
+        }
+    }
+    if (d == 256) inc_y();
+    if (d == 257) st_.v = uint16_t((st_.v & ~0x041F) | (st_.t & 0x041F));
+    if (pre && d >= 280 && d <= 304) st_.v = uint16_t((st_.v & ~0x7BE0) | (st_.t & 0x7BE0));
+    if (d == 337 || d == 339) st_.fetch_addr = uint16_t(0x2000 | (st_.v & 0x0FFF));
+    if (d == 338 || d == 340) mem_read(st_.fetch_addr);
+
+    if (!pre && d >= 1 && d <= 256) sprite_eval();
+    if (d >= 257 && d <= 320) sprite_fetch();
+    if (d == 320) {
+        st_.sp_count = pre ? 0 : st_.next_count;
+        st_.sp_zero_line = pre ? 0 : st_.next_zero;
+    }
+}
+
+void Ppu::tick() {
+    const int line = st_.scanline;
+    if (line < 240 || line == kPreRender) {
+        if (rendering()) {
+            render_dot();
+        } else if (line < 240 && st_.dot >= 1 && st_.dot <= 256) {
+            output_pixel();
+        }
+    }
+
+    if (line == 241 && st_.dot == 1) {
+        if (!st_.suppress_vbl) st_.status |= 0x80;
+        st_.suppress_vbl = 0;
+        st_.frame_done = 1;
+    }
+    if (line == kPreRender && st_.dot == 1) {
+        st_.status &= 0x1F;
+        st_.ready = 1;
+    }
+
+    st_.nmi_out = (st_.status & 0x80) && (st_.ctrl & 0x80);
+
+    // Avanca o dot. Quadro impar com renderizacao pula o ultimo dot da pre.
+    // A decisao sai dois dots antes do pulo: ligar o fundo depois disso nao pula.
+    if (line == kPreRender && st_.dot == 337) st_.skip_dot = st_.odd_frame && rendering();
+    if (line == kPreRender && st_.dot == 339 && st_.skip_dot) st_.dot = 340;
+    if (++st_.dot > 340) {
+        st_.dot = 0;
+        if (++st_.scanline > kPreRender) {
+            st_.scanline = 0;
+            st_.frame++;
+            st_.odd_frame ^= 1;
+        }
+    }
+}
+
+} // namespace playtendo::vega

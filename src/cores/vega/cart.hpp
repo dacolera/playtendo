@@ -1,0 +1,96 @@
+#pragma once
+// Vega: cartucho (formato iNES / NES 2.0) e base dos mappers.
+//
+// Bancos sao guardados como deslocamentos, nao ponteiros, para o estado ser
+// copiado com memcpy (Run-Ahead e save states).
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace playtendo::vega {
+
+enum class Mirroring : uint8_t { Horizontal, Vertical, SingleA, SingleB, FourScreen };
+
+struct CartInfo {
+    uint16_t mapper = 0;
+    uint8_t submapper = 0;
+    size_t prg_rom_size = 0;
+    size_t chr_rom_size = 0;
+    size_t prg_ram_size = 0;   // RAM de trabalho em $6000 (com ou sem bateria)
+    size_t chr_ram_size = 0;
+    Mirroring mirroring = Mirroring::Horizontal;
+    bool battery = false;
+    bool nes2 = false;
+    uint8_t timing = 0;        // NES 2.0: 0 NTSC, 1 PAL, 2 multi, 3 Dendy
+};
+
+// Le o header; devolve false se o arquivo nao for iNES valido.
+bool parse_ines(std::span<const uint8_t> rom, CartInfo& info, size_t& prg_offset);
+
+struct MapperBaseState {
+    uint32_t prg_off[4] = {};   // janelas de 8 KB em $8000, $A000, $C000, $E000
+    uint32_t chr_off[8] = {};   // janelas de 1 KB em $0000-$1FFF
+    uint8_t nt_page[4] = {};    // pagina de 1 KB por nametable (0-1 CIRAM, 2-3 extra)
+    uint8_t prg_ram_enabled = 1;
+    uint8_t prg_ram_writable = 1;
+    uint8_t pad_[2] = {};
+};
+
+class Mapper {
+public:
+    Mapper(const CartInfo& info, std::span<const uint8_t> prg, std::span<const uint8_t> chr);
+    virtual ~Mapper() = default;
+
+    // $4020-$FFFF
+    virtual uint8_t cpu_read(uint16_t addr, uint8_t open_bus);
+    virtual void cpu_write(uint16_t addr, uint8_t value);
+    // Leitura sem efeito colateral (ferramentas e testes).
+    virtual uint8_t peek(uint16_t addr) { return cpu_read(addr, 0); }
+    // $0000-$2FFF da PPU
+    virtual uint8_t ppu_read(uint16_t addr);
+    virtual void ppu_write(uint16_t addr, uint8_t value);
+    virtual void ppu_addr(uint16_t /*addr*/) {}
+    virtual void cpu_cycle() {}
+    virtual bool irq() const { return false; }
+    virtual void reset(bool /*hard*/) {}
+
+    // Serializacao: base + memoria do cartucho + estado do mapper.
+    size_t state_size() const;
+    void save(uint8_t* out) const;
+    void load(const uint8_t* in);
+
+    std::span<uint8_t> battery_ram();
+    const CartInfo& info() const { return info_; }
+
+protected:
+    virtual size_t extra_size() const { return 0; }
+    virtual void save_extra(uint8_t*) const {}
+    virtual void load_extra(const uint8_t*) {}
+
+    // Utilitarios de banco. Tamanhos em KB; banco negativo conta do fim.
+    void set_prg8(int slot, int bank);
+    void set_prg16(int slot, int bank);  // slot 0 = $8000, 1 = $C000
+    void set_prg32(int bank);
+    void set_chr1(int slot, int bank);
+    void set_chr2(int slot, int bank);
+    void set_chr4(int slot, int bank);
+    void set_chr8(int bank);
+    void set_mirroring(Mirroring m);
+
+    uint8_t prg_ram_read(uint16_t addr, uint8_t open_bus) const;
+    void prg_ram_write(uint16_t addr, uint8_t v);
+
+    CartInfo info_;
+    std::vector<uint8_t> prg_rom_;
+    std::vector<uint8_t> chr_;      // CHR ROM ou CHR RAM
+    bool chr_is_ram_ = false;
+    std::vector<uint8_t> prg_ram_;
+    uint8_t ciram_[4096] = {};      // 2 KB do console + 2 KB extra (quatro telas)
+    MapperBaseState base_;
+};
+
+std::unique_ptr<Mapper> create_mapper(std::span<const uint8_t> rom_file);
+
+} // namespace playtendo::vega

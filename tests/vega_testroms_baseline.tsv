@@ -1,0 +1,22 @@
+# ROM	CRC32 da imagem final (conferida visualmente como PASSED)
+cpu_timing_test6/cpu_timing_test.nes	547D882C
+cpu_dummy_reads/cpu_dummy_reads.nes	CA6ED365
+branch_timing_tests/1.Branch_Basics.nes	D588F781
+branch_timing_tests/2.Backward_Branch.nes	55F9E054
+branch_timing_tests/3.Forward_Branch.nes	0E274BEF
+sprite_hit_tests_2005.10.05/01.basics.nes	CF148207
+sprite_hit_tests_2005.10.05/02.alignment.nes	58DCF8E8
+sprite_hit_tests_2005.10.05/03.corners.nes	A617A415
+sprite_hit_tests_2005.10.05/04.flip.nes	6829A942
+sprite_hit_tests_2005.10.05/05.left_clip.nes	F6FB36C9
+sprite_hit_tests_2005.10.05/06.right_edge.nes	212029F9
+sprite_hit_tests_2005.10.05/07.screen_bottom.nes	AD6D7565
+sprite_hit_tests_2005.10.05/08.double_height.nes	AD7DC69A
+sprite_hit_tests_2005.10.05/09.timing_basics.nes	85A66C21
+sprite_hit_tests_2005.10.05/10.timing_order.nes	88C7A886
+sprite_hit_tests_2005.10.05/11.edge_timing.nes	66711A83
+sprite_overflow_tests/1.Basics.nes	60E0E037
+sprite_overflow_tests/2.Details.nes	AB1FC44B
+sprite_overflow_tests/3.Timing.nes	5A393BF5
+sprite_overflow_tests/4.Obscure.nes	81C95C6D
+sprite_overflow_tests/5.Emulator.nes	D9D26B3C
