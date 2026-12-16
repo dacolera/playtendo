@@ -105,21 +105,33 @@ public:
 };
 
 // ---------------------------------------------------------------- 4: MMC3 (TxROM)
+// Variantes na mesma classe: 118 TxSROM (A10 da nametable vem do bit 7 do
+// banco de CHR), 119 TQROM (bit 6 do banco escolhe 8 KB de CHR RAM extra) e
+// 47 (multicart da Nintendo com bloco externo de 128 KB em $6000).
 struct Mmc3State {
     uint8_t select = 0, regs[8] = {0, 2, 4, 5, 6, 7, 0, 1};
     uint8_t mirroring = 0, ram_protect = 0x80;
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
     uint8_t a12 = 0;
-    uint8_t pad_[3] = {};
+    uint8_t outer = 0;  // 47: bloco de 128 KB
+    uint8_t pad_[2] = {};
     uint64_t cycle = 0, a12_low_since = 0;
 };
 class Mmc3 final : public MapperWith<Mmc3State> {
 public:
-    Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
+    Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        if (info_.mapper == 119) chr_ram_.assign(8192, 0);
+        update();
+    }
     void cpu_cycle() override { s_.cycle++; }
     bool irq() const override { return s_.irq_flag; }
     void cpu_write(uint16_t addr, uint8_t v) override {
         if (addr < 0x8000) {
+            if (info_.mapper == 47 && addr >= 0x6000 && base_.prg_ram_enabled && base_.prg_ram_writable) {
+                s_.outer = v & 1;
+                update();
+                return;
+            }
             Mapper::cpu_write(addr, v);
             return;
         }
@@ -146,15 +158,35 @@ public:
     }
     uint8_t ppu_read(uint16_t addr) override {
         watch_a12(addr);
+        if (addr < 0x2000 && ram_slot_[addr >> 10] >= 0) return chr_ram_[ram_slot_[addr >> 10] * 1024 + (addr & 0x3FF)];
         return Mapper::ppu_read(addr);
     }
     void ppu_write(uint16_t addr, uint8_t v) override {
         watch_a12(addr);
+        if (addr < 0x2000 && ram_slot_[addr >> 10] >= 0) {
+            chr_ram_[ram_slot_[addr >> 10] * 1024 + (addr & 0x3FF)] = v;
+            return;
+        }
         Mapper::ppu_write(addr, v);
     }
     void ppu_addr(uint16_t addr) override { watch_a12(addr); }
 
+protected:
+    size_t extra_size() const override { return sizeof(Mmc3State) + chr_ram_.size(); }
+    void save_extra(uint8_t* out) const override {
+        MapperWith::save_extra(out);
+        if (!chr_ram_.empty()) std::memcpy(out + sizeof(Mmc3State), chr_ram_.data(), chr_ram_.size());
+    }
+    void load_extra(const uint8_t* in) override {
+        MapperWith::load_extra(in);
+        if (!chr_ram_.empty()) std::memcpy(chr_ram_.data(), in + sizeof(Mmc3State), chr_ram_.size());
+        update();
+    }
+
 private:
+    std::vector<uint8_t> chr_ram_;  // 119: 8 KB extra
+    int8_t ram_slot_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+
     void watch_a12(uint16_t addr) {
         const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
         if (a12 && !s_.a12) {
@@ -179,24 +211,40 @@ private:
             set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
         base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;
         base_.prg_ram_writable = !(s_.ram_protect & 0x40);
+        const bool m47 = info_.mapper == 47;
+        const int prg_mask = m47 ? 0x0F : 0xFF, prg_or = m47 ? s_.outer << 4 : 0;
+        const int last = m47 ? (prg_or | 0x0F) : -1, second = m47 ? (prg_or | 0x0E) : -2;
         if (s_.select & 0x40) {
-            set_prg8(0, -2);
-            set_prg8(2, s_.regs[6]);
+            set_prg8(0, second);
+            set_prg8(2, (s_.regs[6] & prg_mask) | prg_or);
         } else {
-            set_prg8(0, s_.regs[6]);
-            set_prg8(2, -2);
+            set_prg8(0, (s_.regs[6] & prg_mask) | prg_or);
+            set_prg8(2, second);
         }
-        set_prg8(1, s_.regs[7]);
-        set_prg8(3, -1);
+        set_prg8(1, (s_.regs[7] & prg_mask) | prg_or);
+        set_prg8(3, last);
+        // Banco de 1 KB em cada janela de $0000-$1FFF.
         const int inv = (s_.select & 0x80) ? 4 : 0;
-        set_chr1(0 ^ inv, s_.regs[0] & 0xFE);
-        set_chr1(1 ^ inv, s_.regs[0] | 0x01);
-        set_chr1(2 ^ inv, s_.regs[1] & 0xFE);
-        set_chr1(3 ^ inv, s_.regs[1] | 0x01);
-        set_chr1(4 ^ inv, s_.regs[2]);
-        set_chr1(5 ^ inv, s_.regs[3]);
-        set_chr1(6 ^ inv, s_.regs[4]);
-        set_chr1(7 ^ inv, s_.regs[5]);
+        int bank[8];
+        bank[0 ^ inv] = s_.regs[0] & 0xFE;
+        bank[1 ^ inv] = s_.regs[0] | 0x01;
+        bank[2 ^ inv] = s_.regs[1] & 0xFE;
+        bank[3 ^ inv] = s_.regs[1] | 0x01;
+        for (int i = 0; i < 4; ++i) bank[(4 + i) ^ inv] = s_.regs[2 + i];
+        for (int slot = 0; slot < 8; ++slot) {
+            int b = bank[slot];
+            if (info_.mapper == 119 && (b & 0x40)) {
+                ram_slot_[slot] = int8_t(b & 7);
+                continue;
+            }
+            ram_slot_[slot] = -1;
+            if (m47) b = (b & 0x7F) | (s_.outer << 7);
+            set_chr1(slot, b);
+        }
+        // TxSROM: cada nametable usa o bit 7 do banco da janela correspondente
+        // em $0000-$0FFF.
+        if (info_.mapper == 118)
+            for (int n = 0; n < 4; ++n) base_.nt_page[n] = uint16_t((bank[n] >> 7) & 1);
     }
 };
 
@@ -315,7 +363,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 47: case 118: case 119: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
