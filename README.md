@@ -13,7 +13,15 @@ completa em [`docs/SPEC.md`](docs/SPEC.md).
 | `assets/db/schema.sql` | Schema da spec + índice por CRC32 |
 | `tools/romhash` | Gera CRC32/SHA-1 de dumps para alimentar o `games.db` |
 | `cmake/toolchains/ps5.cmake` | Placeholder, SDK ainda não definido |
-| `platform_ps5`, `gfx_vulkan`, `cores/*` | Vazios |
+| `platform_ps5`, `gfx_vulkan`, `cores/{vega,atlas,pandora}` | Vazios |
+
+## Cores
+
+| Console | Core | Pasta |
+| --- | --- | --- |
+| NES | Vega | `src/cores/vega` |
+| SNES | Atlas | `src/cores/atlas` |
+| Nintendo 64 | Pandora | `src/cores/pandora` |
 
 ## Build de host (Linux)
 
