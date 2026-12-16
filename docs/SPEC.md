@@ -1,0 +1,138 @@
+# PROJECT SPECIFICATION: Unified Retro Console Emulator for PS5 (NES / SNES / N64)
+
+## 1. Visão Geral do Produto
+Desenvolver um emulador nativo, unificado e de altíssima precisão para **PlayStation 5 (Jailbreak / FreeBSD-Orbis)** suportando **NES (8-bit)**, **SNES (16-bit)** e **Nintendo 64 (64-bit)**.
+
+### Filosofia Central: "Zero-Config / Console-Grade UX"
+* **Sem opções técnicas para o usuário:** O jogador não deve ver menus de cores, plugins, latência de áudio, sincronização de frames ou parâmetros de recompilação.
+* **Inteligência Interna:** O sistema identifica cada jogo pelo hash da ROM e aplica silenciosamente o perfil perfeito de hardware, controles, overclock seguro, correções e pipeline gráfico.
+* **Arquitetura Limpa e Proprietária:** Todos os três núcleos (cores) serão escritos **do zero** em C++ moderno (C++20/23), sem amarras com códigos legados (sem especificação de plugins Zilmar, sem abstrações pesadas estilo Libretro).
+
+---
+
+## 2. Premissas Técnicas Inegociáveis
+
+1. **Acurácia Total (Cycle-Accurate / Low-Level Emulation):**
+   * **NES & SNES:** Emulação estrita por ciclo/dot (nível *Mesen* / *bsnes*). Zero atalhos de renderização por scanline inteira para garantir suporte nativo a efeitos mid-scanline (ex.: *A.S.P.: Air Strike Patrol*). Suporte nativo aos chips de aprimoramento do SNES (Super FX, SA-1, S-DD1, DSP-1/2/3/4, CX4) e mappers complexos do NES.
+   * **Nintendo 64:** Arquitetura monolítica sem plugins. Sincronização precisa entre CPU (NEC VR4300), barramento RDRAM, RSP e RDP. Emulação de baixo nível (LLE) para microcódigos customizados (ex.: *Factor 5*, *Boss Game Studios*) e efeitos de framebuffer (ex.: *Rare*, *Pokémon Stadium 2*).
+2. **Run-Ahead Nativo (Zero Input Lag):**
+   * Como o PS5 possui 8 núcleos Zen 2, os cores de **NES** e **SNES** devem suportar serialização de estado ultrarrápida (Save State em memória RAM na casa dos microssegundos) para executar **1 a 2 frames de Run-Ahead** em paralelo, entregando tempo de resposta superior ao hardware original em TVs modernas.
+   * No **N64**, ativar Run-Ahead apenas quando o orçamento de frame permitir e a serialização de estado da RDRAM for determinística e rápida o suficiente para manter 60 FPS cravados.
+3. **Elevação JIT (Just-In-Time) no PS5:**
+   * Uso obrigatório de alocação de memória RWX (Read-Write-Execute) via syscalls/payload de elevação de privilégio do PS5 para o **Dynarec x86-64** do N64 (CPU MIPS VR4300 e vetores do RSP).
+4. **Pipeline Gráfico Unificado em Vulkan:**
+   * Todo o renderizador (UI + emulação) roda sobre **Vulkan** otimizado para a GPU RDNA 2 do PS5.
+   * **2D (NES/SNES):** Upscaling 4K com *Integer Scaling* perfeito + shaders de preservação de borda / CRT calibrados para OLED/4K.
+   * **3D (N64):** Emulação precisa do RDP via Vulkan Compute (estilo *paraLLEl-RDP*) combinada com upscaling interno de resolução (2x/4x) e remoção opcional do filtro bilinear de 3 pontos.
+
+---
+
+## 3. Arquitetura do Sistema (Monolítica & Modular)
+
+```text
+/ps5-retro-engine
+├── /src
+│   ├── /platform_ps5          # Camada de abstração do SO (Orbis/FreeBSD)
+│   │   ├── jit_allocator.cpp  # Gerenciamento de páginas RWX com elevação de privilégio
+│   │   ├── dualsense.cpp      # Leitura de inputs, giroscópio (Zapper/Mouse) e haptics
+│   │   ├── storage.cpp        # Leitura de ROMs via SSD interno (/data) e USB (/mnt/usb*)
+│   │   └── audio_out.cpp      # Saída de áudio de baixa latência (48kHz dinâmico)
+│   │
+│   ├── /gfx_vulkan            # Motor Gráfico Unificado em Vulkan
+│   │   ├── vk_context.cpp     # Inicialização Vulkan, Swapchain 4K e Command Buffers
+│   │   ├── pipeline_2d.cpp    # Shaders de upscaling 2D (Pixel Perfect / CRT-OLED)
+│   │   ├── pipeline_n64.cpp   # Compute Shaders RDP + Upscale 3D + Filtros VI
+│   │   └── ui_renderer.cpp    # Interface minimalista 60 FPS (Capas e Menu Rápido)
+│   │
+│   ├── /core_interface        # Interface C++ pura e determinística para os cores
+│   │   └── icore.hpp          # Contrato: reset(), run_frame(), serialize(), unserialize()
+│   │
+│   ├── /cores                 # Implementação 100% do zero (Zero Legado)
+│   │   ├── /nes               # CPU 6502 cycle-accurate, PPU dot-accurate, APU, Mappers
+│   │   ├── /snes              # CPU 65C816, PPU, SPC700, Coprocessadores (SA-1, SuperFX)
+│   │   └── /n64               # VR4300 Dynarec, Bus/RDRAM timing, RSP Dynarec, RDP
+│   │
+│   ├── /database              # Motor de Identificação e Perfis Automáticos
+│   │   ├── hash_scanner.cpp   # Cálculo rápido de CRC32 / SHA-1 (ignorando headers iNES/SMC)
+│   │   └── profile_loader.cpp # Leitura do banco SQLite/JSON embutido
+│   │
+│   └── main.cpp               # Loop principal, gerenciamento de Run-Ahead e Audio Sync
+│
+├── /assets
+│   ├── /db                    # Banco de dados de perfis (games.db)
+│   └── /shaders               # Shaders GLSL/HLSL pré-compilados para SPIR-V
+└── CMakeLists.txt             # Toolchain Clang/LLVM direcionado para x86_64-scei-ps5
+```
+
+---
+
+## 4. Contrato dos Cores (`icore.hpp`)
+Para que o sistema de **Run-Ahead** e o **Menu Rápido** funcionem de forma idêntica nos três consoles sem vazamento de memória ou dessincronização, todo core escrito do zero deve obedecer rigorosamente a esta interface:
+
+```cpp
+#pragma once
+#include <cstdint>
+#include <span>
+
+struct InputState {
+    uint32_t buttons;     // Bitmask padronizado
+    int16_t analog_x;
+    int16_t analog_y;
+    int16_t analog_rx;    // Usado para C-Buttons no N64
+    int16_t analog_ry;
+    float gyro_x, gyro_y; // Emulação de Zapper (NES) e SNES Mouse
+};
+
+class ICore {
+public:
+    virtual ~ICore() = default;
+
+    // Inicialização e carregamento
+    virtual bool load_rom(std::span<const uint8_t> rom_data) = 0;
+    virtual void reset(bool hard_reset) = 0;
+
+    // Execução determinística de exato 1 frame de vídeo
+    virtual void run_frame(const InputState& input, bool render_video) = 0;
+
+    // Serialização ultrarrápida em memória para Run-Ahead e Save States
+    // O buffer deve ser pré-alocado para evitar malloc/new durante o gameplay
+    virtual size_t state_size() const = 0;
+    virtual bool serialize(std::span<uint8_t> buffer) const = 0;
+    virtual bool unserialize(std::span<const uint8_t> buffer) = 0;
+
+    // Ponteiros diretos para o pipeline Vulkan e Áudio
+    virtual const void* get_framebuffer(uint32_t& width, uint32_t& height) const = 0;
+    virtual std::span<const int16_t> get_audio_samples() const = 0;
+};
+```
+
+> **Nota sobre `run_frame(input, render_video)`:** Quando `render_video == false` (durante os frames especulativos do *Run-Ahead*), o core pula a rasterização final de pixels na PPU/RDP, economizando ciclos de CPU/GPU enquanto atualiza toda a lógica de estado e áudio.
+
+---
+
+## 5. Estrutura do Banco de Dados de Perfis (`games.db`)
+O banco de dados (SQLite embutido em modo read-only na memória) mapeia o **SHA-1** da ROM pura (sem headers de dump como `.smc` ou `.nes`) para as configurações ideais testadas.
+
+Schema: ver [`assets/db/schema.sql`](../assets/db/schema.sql).
+
+### Exemplos de Perfis Pré-Configurados no Banco
+* **Super Mario World (SNES):** `run_ahead_frames = 2`, `cpu_overclock_pct = 100`, `input_profile = 'STANDARD'`.
+* **Star Fox (SNES):** `run_ahead_frames = 1`, `cpu_overclock_pct = 180` (elimina quedas de FPS do Super FX mantendo velocidade do áudio), `input_profile = 'STANDARD'`.
+* **A.S.P.: Air Strike Patrol (SNES):** `run_ahead_frames = 1`, renderização estrita por dot ativa para a sombra do avião.
+* **GoldenEye 007 (N64):** `run_ahead_frames = 0`, `cpu_overclock_pct = 150`, `input_profile = 'N64_FPS'` (mapeia movimento no analógico esquerdo e mira no direito), `n64_upscale_factor = 4`.
+* **Indiana Jones and the Infernal Machine (N64):** `run_ahead_frames = 0`, `n64_expansion_pak = 1`, `n64_upscale_factor = 2` (garante 100% de estabilidade no microcódigo customizado da Factor 5).
+
+---
+
+## 6. Experiência do Usuário (UX) e Controles no DualSense
+
+### Fluxo de Uso
+1. **Boot direto para a Biblioteca:** O app varre `/data/roms/` e `/mnt/usb0/roms/` automaticamente em background.
+2. **Seleção com 1 Clique:** Ao clicar no jogo, o hash é calculado (< 15ms), o perfil é carregado do SQLite e o jogo inicia imediatamente em tela cheia.
+3. **Menu Rápido (Overlay Translúcido via `L3 + R3` ou botão `Create`):**
+   * **Continuar Jogo**
+   * **Salvar Progresso** (3 slots visuais com screenshot)
+   * **Carregar Progresso**
+   * **Estilo de Imagem:** Alterna apenas entre *Nítido 4K (Moderno)* e *Tubo Clássico (CRT)*
+   * **Proporção de Tela:** Alterna entre *Original (4:3)* e *Tela Cheia (16:9)*
+   * **Reiniciar / Trocar de Jogo**
