@@ -29,6 +29,13 @@ add_library(playtendo_database STATIC
 )
 target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# ---------------------------------------------------------------- Vega (NES)
+add_library(playtendo_vega STATIC
+  src/cores/vega/cpu.cpp
+)
+target_include_directories(playtendo_vega PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(playtendo_vega PUBLIC playtendo_core_interface)
+
 # ---------------------------------------------------------------- ferramentas
 if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(romhash tools/romhash.cpp)
@@ -45,4 +52,10 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(test_icore_compiles tests/test_icore_compiles.cpp)
   target_link_libraries(test_icore_compiles PRIVATE playtendo_core_interface)
   add_test(NAME icore_compiles COMMAND test_icore_compiles)
+
+  # Testes com ROMs de teste publicas (fora do repositorio): PLAYTENDO_TESTROMS.
+  add_executable(test_vega_nestest tests/test_vega_nestest.cpp)
+  target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
+  add_test(NAME vega_nestest COMMAND test_vega_nestest)
+  set_tests_properties(vega_nestest PROPERTIES SKIP_RETURN_CODE 77)
 endif()
