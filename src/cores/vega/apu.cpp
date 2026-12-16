@@ -200,7 +200,7 @@ void Apu::write(uint16_t addr, uint8_t v) {
             st_.dmc.cur_addr = st_.dmc.sample_addr;
             st_.dmc.bytes_left = st_.dmc.sample_len;
             // Com o buffer vazio, a primeira busca sai depois de alguns ciclos.
-            if (!st_.dmc.buffer_full) st_.dmc.enable_delay = st_.odd_cycle ? 3 : 2;
+            if (!st_.dmc.buffer_full) st_.dmc.enable_delay = st_.odd_cycle ? 2 : 3;
         }
         break;
     case 0x4017:

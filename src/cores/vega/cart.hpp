@@ -54,6 +54,12 @@ public:
     virtual uint8_t peek(uint16_t addr) { return cpu_read(addr, 0); }
     // $0000-$2FFF da PPU
     virtual uint8_t ppu_read(uint16_t addr);
+    // Leitura de nametable sem efeito colateral (ferramentas de depuracao).
+    uint8_t nt_peek(uint16_t addr) const {
+        const uint16_t page = base_.nt_page[(addr >> 10) & 3];
+        if (page >= kNtChr) return chr_[size_t(page - kNtChr) * 1024 + (addr & 0x3FF)];
+        return ciram_[page * 1024 + (addr & 0x3FF)];
+    }
     virtual void ppu_write(uint16_t addr, uint8_t value);
     virtual void ppu_addr(uint16_t /*addr*/) {}
     // Escrita da CPU num registro do PPU ($2000-$2007): o MMC5 espia $2000 e $2001.
