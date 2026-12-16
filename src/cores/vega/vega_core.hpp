@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 
+#include "apu.hpp"
 #include "cart.hpp"
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
@@ -16,13 +17,16 @@ struct SystemState {
     uint64_t cpu_cycle = 0;
     uint8_t open_bus = 0;
     uint8_t oam_dma_pending = 0;
+    uint8_t dmc_dma_pending = 0;
+    uint8_t apu_ticked = 0;      // APU ja avancou no ciclo atual
+    uint64_t pad_last_read[2] = {~0ull, ~0ull};
     uint8_t oam_dma_page = 0;
     uint8_t pad_strobe = 0;
     uint8_t pad_shift[2] = {};
     uint8_t pad_latched[2] = {};
 };
 
-class VegaCore final : public ICore, private CpuBus, private PpuBus {
+class VegaCore final : public ICore, private CpuBus, private PpuBus, private ApuDmaBus {
 public:
     VegaCore();
     ~VegaCore() override;
@@ -44,6 +48,8 @@ public:
     // Ferramentas e testes: leitura sem efeito colateral.
     uint8_t peek(uint16_t addr);
     uint64_t frame_count() const { return frames_; }
+    const CpuState& cpu_state() const { return cpu_.state(); }
+    const ApuState& apu_state() const { return apu_.state(); }
 
 private:
     // CpuBus
@@ -55,17 +61,23 @@ private:
     uint8_t ppu_read(uint16_t addr) override { return mapper_->ppu_read(addr); }
     void ppu_write(uint16_t addr, uint8_t value) override { mapper_->ppu_write(addr, value); }
     void ppu_addr_bus(uint16_t addr) override { mapper_->ppu_addr(addr); }
+    // ApuDmaBus
+    void request_dmc_dma() override { sys_.dmc_dma_pending = 1; }
 
+    void apu_step();
     void begin_cycle(bool read);
     void end_cycle(bool read);
     void run_ppu_until(uint64_t clock);
     uint8_t bus_read(uint16_t addr);
     void bus_write(uint16_t addr, uint8_t value);
     void run_oam_dma(uint16_t halted_addr);
+    void run_dmc_dma(uint16_t halted_addr);
+    void dmc_get_cycle();
     void latch_pads();
 
     Cpu cpu_;
     Ppu ppu_;
+    Apu apu_;
     std::unique_ptr<Mapper> mapper_;
     SystemState sys_;
     uint8_t ram_[2048] = {};

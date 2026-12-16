@@ -118,10 +118,10 @@ void Cpu::interrupt(bool from_brk) {
     }
     push(uint8_t(st_.pc >> 8));
     push(uint8_t(st_.pc));
-    // O vetor e escolhido depois de empilhar P: um NMI que chega ate aqui
-    // sequestra BRK e IRQ.
-    push(uint8_t(st_.p | FLAG_U | (from_brk ? FLAG_B : 0)));
+    // Um NMI detectado ate o ciclo que empilha PCL sequestra BRK e IRQ: o
+    // vetor ja e o do NMI (P vai para a pilha com B do BRK).
     const bool nmi = st_.nmi_latched;
+    push(uint8_t(st_.p | FLAG_U | (from_brk ? FLAG_B : 0)));
     if (nmi) st_.nmi_latched = 0;
     st_.p |= FLAG_I;
     const uint16_t vec = nmi ? 0xFFFA : 0xFFFE;

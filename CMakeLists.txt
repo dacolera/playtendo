@@ -31,6 +31,7 @@ target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 
 # ---------------------------------------------------------------- Vega (NES)
 add_library(playtendo_vega STATIC
+  src/cores/vega/apu.cpp
   src/cores/vega/cart.cpp
   src/cores/vega/cpu.cpp
   src/cores/vega/mappers.cpp

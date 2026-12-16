@@ -12,11 +12,13 @@ constexpr uint64_t kPpuDivider = 4;
 // Ponto do ciclo de CPU em que o acesso ao barramento acontece.
 constexpr uint64_t kReadPhase = 8;
 constexpr uint64_t kWritePhase = 7;
+constexpr double kCpuHz = 21477272.0 / 12.0;
 } // namespace
 
-VegaCore::VegaCore() : cpu_(*this), ppu_(*this) {
+VegaCore::VegaCore() : cpu_(*this), ppu_(*this), apu_(*this) {
     palette_ = generate_ntsc_palette();
     ppu_.set_output(pixels_.data());
+    apu_.set_output(audio_.data(), audio_.size() / 2, kCpuHz, 48000.0);
 }
 
 VegaCore::~VegaCore() = default;
@@ -36,10 +38,12 @@ void VegaCore::reset(bool hard_reset) {
         sys_ = SystemState{};
         std::memset(ram_, 0, sizeof(ram_));
         ppu_.power_on();
+        apu_.power_on();
         mapper_->reset(true);
         cpu_.power_on();
     } else {
         ppu_.reset();
+        apu_.reset();
         mapper_->reset(false);
         cpu_.reset();
     }
@@ -64,7 +68,15 @@ void VegaCore::run_ppu_until(uint64_t clock) {
     }
 }
 
+void VegaCore::apu_step() {
+    if (!sys_.apu_ticked) {
+        apu_.tick();
+        sys_.apu_ticked = 1;
+    }
+}
+
 void VegaCore::begin_cycle(bool read) {
+    apu_step();
     sys_.master_clock += read ? kReadPhase : kWritePhase;
     run_ppu_until(sys_.master_clock);
 }
@@ -73,12 +85,16 @@ void VegaCore::end_cycle(bool read) {
     sys_.master_clock += kCpuDivider - (read ? kReadPhase : kWritePhase);
     run_ppu_until(sys_.master_clock);
     sys_.cpu_cycle++;
+    sys_.apu_ticked = 0;
     mapper_->cpu_cycle();
 }
 
 // ---------------------------------------------------------------- barramento da CPU
 
 uint8_t VegaCore::cpu_read(uint16_t addr) {
+    // A APU avanca antes: um pedido de DMA gerado neste ciclo ja para a CPU nele.
+    apu_step();
+    if (sys_.dmc_dma_pending && !sys_.oam_dma_pending) run_dmc_dma(addr);
     if (sys_.oam_dma_pending) run_oam_dma(addr);
     begin_cycle(true);
     const uint8_t v = bus_read(addr);
@@ -92,7 +108,7 @@ void VegaCore::cpu_write(uint16_t addr, uint8_t value) {
     end_cycle(false);
 }
 
-bool VegaCore::irq_line() const { return mapper_->irq(); }
+bool VegaCore::irq_line() const { return mapper_->irq() || apu_.irq(); }
 
 uint8_t VegaCore::bus_read(uint16_t addr) {
     uint8_t v = sys_.open_bus;
@@ -108,11 +124,17 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
                 bit = sys_.pad_latched[port] & 1;
             } else {
                 bit = sys_.pad_shift[port] & 1;
-                sys_.pad_shift[port] = uint8_t((sys_.pad_shift[port] >> 1) | 0x80);
+                // O registro anda na borda do /OE: leituras em ciclos seguidos
+                // (DMA repetindo a leitura) contam uma vez so.
+                if (sys_.pad_last_read[port] + 1 != sys_.cpu_cycle)
+                    sys_.pad_shift[port] = uint8_t((sys_.pad_shift[port] >> 1) | 0x80);
             }
+            sys_.pad_last_read[port] = sys_.cpu_cycle;
             v = uint8_t((sys_.open_bus & 0xE0) | bit);
         } else if (addr == 0x4015) {
-            v = uint8_t(sys_.open_bus & 0x20); // APU entra no proximo passo
+            v = apu_.read_status(sys_.open_bus);
+            sys_.open_bus = uint8_t((sys_.open_bus & 0x20) | (v & ~0x20)); // $4015 nao carrega o barramento
+            return v;
         }
     } else {
         v = mapper_->cpu_read(addr, sys_.open_bus);
@@ -155,6 +177,8 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
             const uint8_t strobe = value & 1;
             if (strobe || sys_.pad_strobe) latch_pads();
             sys_.pad_strobe = strobe;
+        } else if (addr <= 0x4013 || addr == 0x4015 || addr == 0x4017) {
+            apu_.write(addr, value);
         }
     } else {
         mapper_->cpu_write(addr, value);
@@ -175,6 +199,14 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
     }
     const uint16_t base = uint16_t(sys_.oam_dma_page << 8);
     for (int i = 0; i < 256; ++i) {
+        // Busca do DMC no meio da DMA de OAM: usa um ciclo de leitura e o
+        // seguinte realinha.
+        if (sys_.dmc_dma_pending) {
+            dmc_get_cycle();
+            begin_cycle(true);
+            bus_read(halted_addr);
+            end_cycle(true);
+        }
         begin_cycle(true);
         const uint8_t v = bus_read(uint16_t(base | i));
         end_cycle(true);
@@ -182,6 +214,31 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
         ppu_.write_oam_dma(v);
         end_cycle(false);
     }
+}
+
+void VegaCore::dmc_get_cycle() {
+    sys_.dmc_dma_pending = 0;
+    begin_cycle(true);
+    const uint8_t v = bus_read(apu_.dmc_dma_addr());
+    end_cycle(true);
+    apu_.dmc_dma_complete(v);
+}
+
+void VegaCore::run_dmc_dma(uint16_t halted_addr) {
+    // Parada + ciclo falso, ambos repetindo a leitura da CPU (efeito colateral
+    // em $4016 e $2007, como no console), alinhamento e a leitura da amostra.
+    begin_cycle(true);
+    bus_read(halted_addr);
+    end_cycle(true);
+    begin_cycle(true);
+    bus_read(halted_addr);
+    end_cycle(true);
+    if (sys_.cpu_cycle & 1) {
+        begin_cycle(true);
+        bus_read(halted_addr);
+        end_cycle(true);
+    }
+    dmc_get_cycle();
 }
 
 uint8_t VegaCore::peek(uint16_t addr) {
@@ -205,9 +262,7 @@ void VegaCore::run_frame(const InputFrame& input, bool render_video) {
     if (render_video) {
         for (size_t i = 0; i < pixels_.size(); ++i) rgb_[i] = palette_[pixels_[i] & 0x1FF];
     }
-    // Audio: silencio ate a APU existir (quantidade correta por quadro).
-    audio_count_ = 800;
-    std::memset(audio_.data(), 0, audio_count_ * 2 * sizeof(int16_t));
+    audio_count_ = apu_.take_samples();
     frames_++;
 }
 
@@ -215,7 +270,8 @@ void VegaCore::run_frame(const InputFrame& input, bool render_video) {
 
 size_t VegaCore::state_size() const {
     if (!mapper_) return 0;
-    return sizeof(CpuState) + sizeof(PpuState) + sizeof(SystemState) + sizeof(ram_) + mapper_->state_size();
+    return sizeof(CpuState) + sizeof(PpuState) + sizeof(ApuState) + sizeof(SystemState) + sizeof(ram_) +
+           mapper_->state_size();
 }
 
 bool VegaCore::serialize(std::span<uint8_t> buffer) const {
@@ -223,6 +279,7 @@ bool VegaCore::serialize(std::span<uint8_t> buffer) const {
     uint8_t* p = buffer.data();
     std::memcpy(p, &cpu_.state(), sizeof(CpuState)); p += sizeof(CpuState);
     std::memcpy(p, &ppu_.state(), sizeof(PpuState)); p += sizeof(PpuState);
+    std::memcpy(p, &apu_.state(), sizeof(ApuState)); p += sizeof(ApuState);
     std::memcpy(p, &sys_, sizeof(sys_)); p += sizeof(sys_);
     std::memcpy(p, ram_, sizeof(ram_)); p += sizeof(ram_);
     mapper_->save(p);
@@ -234,6 +291,7 @@ bool VegaCore::unserialize(std::span<const uint8_t> buffer) {
     const uint8_t* p = buffer.data();
     std::memcpy(&cpu_.state(), p, sizeof(CpuState)); p += sizeof(CpuState);
     std::memcpy(&ppu_.state(), p, sizeof(PpuState)); p += sizeof(PpuState);
+    std::memcpy(&apu_.state(), p, sizeof(ApuState)); p += sizeof(ApuState);
     std::memcpy(&sys_, p, sizeof(sys_)); p += sizeof(sys_);
     std::memcpy(ram_, p, sizeof(ram_)); p += sizeof(ram_);
     mapper_->load(p);
