@@ -11,6 +11,7 @@
 //   --hash    imprime o CRC32 da imagem final (testes que mostram o resultado na tela)
 //   --region  ntsc, pal, dendy ou auto (padrao: pela etiqueta do nome do arquivo,
 //             (E), (Europe) ou (PAL); o header NES 2.0 tem prioridade)
+//   --dump ADDR:LEN imprime a memoria da CPU no fim (hex), sem efeito colateral
 //   --text    imprime a nametable $2000 como texto (tile = codigo ASCII), linhas nao vazias
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
     bool blargg = false;
     bool hash = false;
     bool text = false;
+    std::vector<std::pair<unsigned, unsigned>> dumps;
     std::string region = "auto";
     bool regs = false;
     bool sweep = false;
@@ -83,6 +85,12 @@ int main(int argc, char** argv) {
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
         else if (a == "--text") text = true;
+        else if (a == "--dump" && i + 1 < argc) {
+            const std::string d = argv[++i];
+            const auto colon = d.find(':');
+            dumps.push_back({unsigned(std::strtoul(d.c_str(), nullptr, 16)),
+                             colon == std::string::npos ? 16u : unsigned(std::strtoul(d.c_str() + colon + 1, nullptr, 16))});
+        }
         else if (a == "--region" && i + 1 < argc) region = argv[++i];
         else if (a == "--regs") regs = true;
         else if (a == "--sweep") sweep = true;
@@ -210,6 +218,9 @@ int main(int argc, char** argv) {
         const auto& d = core.apu_state().dmc;
         std::printf("PC:%04X A:%02X X:%02X Y:%02X P:%02X S:%02X CYC:%llu | DMC left:%u full:%u irq:%u pend:%u\n", c.pc, c.a, c.x,
                     c.y, c.p, c.s, (unsigned long long)c.cycles, d.bytes_left, d.buffer_full, d.irq_flag, d.dma_pending);
+        const auto& p = core.ppu_state();
+        std::printf("PPU ctrl:%02X mask:%02X status:%02X v:%04X t:%04X linha:%d dot:%d\n", p.ctrl, p.mask, p.status, p.v, p.t,
+                    p.scanline, p.dot);
     }
     uint32_t w, h;
     const uint32_t* fb = core.get_framebuffer(w, h);
@@ -240,6 +251,13 @@ int main(int argc, char** argv) {
             std::fwrite("data", 1, 4, wf); u32(data);
             std::fwrite(audio.data(), 2, audio.size(), wf);
             std::fclose(wf);
+        }
+    }
+    for (const auto& [base, len] : dumps) {
+        for (unsigned off = 0; off < len; off += 16) {
+            std::printf("%04X:", (base + off) & 0xFFFF);
+            for (unsigned k = off; k < off + 16 && k < len; ++k) std::printf(" %02X", core.peek(uint16_t(base + k)));
+            std::printf("\n");
         }
     }
     if (text) {
