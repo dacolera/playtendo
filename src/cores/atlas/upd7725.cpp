@@ -1,9 +1,10 @@
 #include "upd7725.hpp"
 
+
 namespace playtendo::atlas {
 
 namespace {
-constexpr int64_t kChipHz = 7600000;  // cristal dos cartuchos DSP-n
+constexpr int64_t kChipHz = 7600000, kChipHz96050 = 11000000;
 constexpr uint32_t kJrqmSelf = 0x97C000;  // JRQM com BRCH 0BEh, sem o endereco
 }
 
@@ -13,28 +14,33 @@ constexpr uint32_t kJrqmSelf = 0x97C000;  // JRQM com BRCH 0BEh, sem o endereco
 bool Upd7725::load(std::span<const uint8_t> fw) {
     loaded_ = false;
     if (fw.size() < 2048 * 3 + 1024 * 2) return false;
+    big_ = fw.size() >= 16384 * 3 + 2048 * 2;
+    const unsigned nprog = big_ ? 16384 : 2048, ndata = big_ ? 2048 : 1024;
     bool big = false;
     for (unsigned i = 0; i < 4; ++i) {
         const uint32_t be = (uint32_t(fw[i * 3]) << 16) | (fw[i * 3 + 1] << 8) | fw[i * 3 + 2];
         if ((be & 0xFFC003) == kJrqmSelf && ((be >> 2) & 0x7FF) == i) big = true;
     }
-    for (unsigned i = 0; i < 2048; ++i) {
+    for (unsigned i = 0; i < nprog; ++i) {
         const uint8_t* p = &fw[i * 3];
         prog_[i] = big ? (uint32_t(p[0]) << 16) | (p[1] << 8) | p[2] : (uint32_t(p[2]) << 16) | (p[1] << 8) | p[0];
     }
-    for (unsigned i = 0; i < 1024; ++i) {
-        const uint8_t* p = &fw[2048 * 3 + i * 2];
+    for (unsigned i = 0; i < ndata; ++i) {
+        const uint8_t* p = &fw[nprog * 3 + i * 2];
         data_[i] = big ? uint16_t((p[0] << 8) | p[1]) : uint16_t(p[0] | (p[1] << 8));
     }
     loaded_ = true;
     return true;
 }
 
-void Upd7725::power() { s = Upd7725State{}; }
+void Upd7725::power() {
+    s = Upd7725State{};
+    s.rp = rp_mask();
+}
 
 void Upd7725::run(uint32_t master_delta, int64_t master_hz) {
     if (!loaded_) return;
-    s.debt += int64_t(master_delta) * kChipHz;
+    s.debt += int64_t(master_delta) * (big_ ? kChipHz96050 : kChipHz);
     while (s.debt >= master_hz) {
         s.debt -= master_hz;
         step();
@@ -88,8 +94,8 @@ void Upd7725::multiply() {
 }
 
 void Upd7725::step() {
-    const uint32_t op = prog_[s.pc & 0x7FF];
-    s.pc = uint16_t((s.pc + 1) & 0x7FF);
+    const uint32_t op = prog_[s.pc & pc_mask()];
+    s.pc = uint16_t((s.pc + 1) & pc_mask());
     switch (op >> 22) {
     case 0: case 1: exec_alu(op); break;
     case 2: exec_jp(op); break;
@@ -104,8 +110,8 @@ void Upd7725::store(unsigned dst, uint16_t v) {
     case 0x1: s.a = v; break;
     case 0x2: s.b = v; break;
     case 0x3: s.tr = v; break;
-    case 0x4: s.dp = uint16_t(v & 0xFF); break;
-    case 0x5: s.rp = uint16_t(v & 0x3FF); break;
+    case 0x4: s.dp = uint16_t(v & dp_mask()); break;
+    case 0x5: s.rp = uint16_t(v & rp_mask()); break;
     case 0x6:  // DR: dado pronto para o lado SNES
         s.dr = v;
         s.sr = uint16_t((s.sr | kRqm) & ~kDrs);
@@ -114,11 +120,11 @@ void Upd7725::store(unsigned dst, uint16_t v) {
     case 0x8: s.so = v; break;  // SOL/SOM: E/S serial sem ligacao no cartucho
     case 0x9: s.so = v; break;
     case 0xA: s.k = v; break;
-    case 0xB: s.k = v; s.l = data_[s.rp & 0x3FF]; break;       // KLR
-    case 0xC: s.l = v; s.k = s.ram[(s.dp | 0x40) & 0xFF]; break; // KLM
+    case 0xB: s.k = v; s.l = data_[s.rp & rp_mask()]; break;          // KLR
+    case 0xC: s.l = v; s.k = rd(s.dp | 0x40); break; // KLM
     case 0xD: s.l = v; break;
     case 0xE: s.trb = v; break;
-    case 0xF: s.ram[s.dp & 0xFF] = v; break;
+    case 0xF: wr(s.dp, v); break;
     }
 }
 
@@ -138,7 +144,7 @@ void Upd7725::exec_alu(uint32_t op) {
     case 0x3: idb = s.tr; break;
     case 0x4: idb = s.dp; break;
     case 0x5: idb = s.rp; break;
-    case 0x6: idb = data_[s.rp & 0x3FF]; break;
+    case 0x6: idb = data_[s.rp & rp_mask()]; break;
     case 0x7: idb = (s.flaga & kS1) ? 0x7FFF : 0x8000; break;  // SGN: saturacao
     case 0x8:  // DR: o chip consumiu o dado e pede o proximo
         idb = s.dr;
@@ -149,13 +155,13 @@ void Upd7725::exec_alu(uint32_t op) {
     case 0xB: case 0xC: idb = s.si; break;
     case 0xD: idb = s.k; break;
     case 0xE: idb = s.l; break;
-    case 0xF: idb = s.ram[s.dp & 0xFF]; break;
+    case 0xF: idb = rd(s.dp); break;
     }
 
     if (fn) {
         uint16_t p = 0;
         switch (psel) {
-        case 0: p = s.ram[s.dp & 0xFF]; break;
+        case 0: p = rd(s.dp); break;
         case 1: p = idb; break;
         case 2: p = s.m; break;
         case 3: p = s.n; break;
@@ -209,28 +215,41 @@ void Upd7725::exec_alu(uint32_t op) {
     store(dst, idb);
 
     switch (dpl) {
-    case 1: s.dp = uint16_t((s.dp & 0xF0) | ((s.dp + 1) & 0x0F)); break;
-    case 2: s.dp = uint16_t((s.dp & 0xF0) | ((s.dp - 1) & 0x0F)); break;
-    case 3: s.dp = uint16_t(s.dp & 0xF0); break;
+    case 1: s.dp = uint16_t((s.dp & ~0x0F) | ((s.dp + 1) & 0x0F)); break;
+    case 2: s.dp = uint16_t((s.dp & ~0x0F) | ((s.dp - 1) & 0x0F)); break;
+    case 3: s.dp = uint16_t(s.dp & ~0x0F); break;
     default: break;
     }
     s.dp = uint16_t(s.dp ^ (dph << 4));
-    if (rpdec) s.rp = uint16_t((s.rp - 1) & 0x3FF);
+    if (rpdec) s.rp = uint16_t((s.rp - 1) & rp_mask());
     if (op & 0x400000) {  // RT
-        s.sp = uint8_t((s.sp - 1) & 3);
+        s.sp = uint8_t((s.sp - 1) & (big_ ? 7 : 3));
         s.pc = s.stack[s.sp];
     }
 }
 
 void Upd7725::exec_jp(uint32_t op) {
     const unsigned brch = (op >> 13) & 0x1FF;
-    const uint16_t na = uint16_t((op >> 2) & 0x7FF);
+    // No uPD96050 os bits 1-0 da instrucao estendem o endereco (bits 12-11)
+    // e JMP/CALL 101h/141h vao para a metade de cima (bit 13). Desvios
+    // condicionais mantem o bit 13 do PC.
+    const uint16_t na = uint16_t(((op >> 2) & 0x7FF) | (big_ ? (op & 3) << 11 : 0));
+    uint16_t target = uint16_t((s.pc & 0x2000) | na);
     bool take = false;
     switch (brch) {
-    case 0x100: take = true; break;
-    case 0x140:
+    case 0x000:  // JMPSO, so no uPD96050
+        target = s.so;
+        take = big_;
+        break;
+    case 0x100: case 0x101:
+        target = uint16_t(na | ((brch & 1) ? 0x2000 : 0));
+        take = big_ || brch == 0x100;
+        break;
+    case 0x140: case 0x141:
+        if (!big_ && brch == 0x141) break;
         s.stack[s.sp] = s.pc;
-        s.sp = uint8_t((s.sp + 1) & 3);
+        s.sp = uint8_t((s.sp + 1) & (big_ ? 7 : 3));
+        target = uint16_t(na | ((brch & 1) ? 0x2000 : 0));
         take = true;
         break;
     case 0x080: take = !(s.flaga & kC); break;
@@ -270,7 +289,7 @@ void Upd7725::exec_jp(uint32_t op) {
     case 0x0BE: take = s.sr & kRqm; break;
     default: break;
     }
-    if (take) s.pc = na;
+    if (take) s.pc = uint16_t(target & pc_mask());
 }
 
 } // namespace playtendo::atlas

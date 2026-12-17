@@ -120,6 +120,13 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
             case 0xF:
                 // $FFBF identifica o chip customizado quando $FFD6 e $F3; $10 e o CX4.
                 if (info.chipset == 0xF3 && rom[b + 0x0F] == 0x10) info.coproc = Coproc::Cx4;
+                // $F6 com subtipo $01: ST010/ST011, um uPD96050 cuja RAM de
+                // dados (4 KB com bateria) faz o papel de SRAM.
+                else if (info.chipset == 0xF6 && rom[b + 0x0F] == 0x01) {
+                    info.coproc = Coproc::Dsp;
+                    info.sram_size = 0x1000;
+                    info.battery = true;
+                }
                 else if (low == 3 || low == 5 || low == 6 || low == 9) info.coproc = Coproc::Unsupported;
                 break;
             default: break;

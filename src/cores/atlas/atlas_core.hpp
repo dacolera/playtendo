@@ -148,10 +148,12 @@ private:
     Cx4 cx4_;
     bool cx4_on_ = false;
     bool sa1_on_ = false, gsu_on_ = false, obc1_on_ = false, dsp_on_ = false;
-    enum class DspMap : uint8_t { Lo1M, Lo2M, Hi, Lo20 } dsp_map_ = DspMap::Lo1M;
+    enum class DspMap : uint8_t { Lo1M, Lo2M, Hi, Lo20, St01x } dsp_map_ = DspMap::Lo1M;
     std::vector<uint8_t> firmware_[size_t(Firmware::Count)];
     void setup_dsp();
     bool dsp_hit(uint32_t addr, bool& sr) const;
+    bool st01x_area(uint32_t addr) const;
+    bool st01x_ram(uint32_t addr) const;
     uint8_t gsu_version() const;
     bool chip_on() const { return sa1_on_ || gsu_on_; }
     uint8_t chip_read(uint32_t addr) { return sa1_on_ ? sa1_.snes_read(addr, sys_.mdr) : gsu_.snes_read(addr, sys_.mdr); }
