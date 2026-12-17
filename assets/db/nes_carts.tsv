@@ -1,7 +1,12 @@
-# Placas de NES para dumps sem header iNES, por SHA-1 do arquivo cru (PRG + CHR).
-# source: probe = vega_probe (analise do codigo + emulacao) conferido por captura.
+# Placas de NES por SHA-1 do PRG + CHR (sem header nem trainer): dumps sem header
+# e dumps cujo header traz o mapper errado. Uma entrada aqui prevalece sobre o header.
+# source: probe = vega_probe (analise do codigo + emulacao) conferido por captura;
+#         header = mapper do header corrigido, conferido por captura.
 # sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source
 adfe24b8cfb6411ddea238058d027ec0458fa3c4	Adventures of Lolo (USA)	1	0	32	32	H	0	0	probe
 4f6f7340b707eb50f1bd989157a201fc98a29fed	Bases Loaded (USA)	1	0	256	64	H	0	0	probe
 a856db911542dc835db7ce67dad3e159bd7a637f	Boulder Dash (USA)	1	0	32	32	H	0	0	probe
 16682a20548d3be269f50b954b5a4f3c6e0dc05b	Caveman Games (USA)	1	0	128	128	H	0	0	probe
+d67ab33824df6873c5de174c522959caba799089	Bakushou!! Jinsei Gekijou 3 (J)	48	0	256	256	H	0	0	header
+91ceccfcac90e417e9aee80e8f7b560a20eb33cc	Ai Sensei no Oshiete - Watashi no Hoshi (J)	32	0	256	128	H	0	0	header
+f5c62a5ac771c42d0f64a46d4a70d283eeef58eb	King Neptune's Adventure (USA) (Unl)	11	0	64	32	V	0	0	header

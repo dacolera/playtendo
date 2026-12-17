@@ -3,6 +3,7 @@
 #include "unif.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -109,7 +110,7 @@ void VegaCore::reset(bool hard_reset) {
         mapper_->load(mapper_power_on_.data());
         std::copy(battery_scratch_.begin(), battery_scratch_.end(), battery.begin());
         sys_ = SystemState{};
-        std::memset(ram_, 0xFF, sizeof(ram_));
+        std::memset(ram_, ram_init_, sizeof(ram_));
         ppu_.power_on();
         apu_.power_on();
         mapper_->reset(true);
@@ -320,6 +321,15 @@ void VegaCore::run_dmc_dma(uint16_t halted_addr) {
     dmc_get_cycle();
 }
 
+void VegaCore::trace_line() {
+    const uint64_t n = trace_index_++;
+    if (n < trace_from_ || n >= trace_from_ + trace_count_) return;
+    const CpuState& c = cpu_.state();
+    const PpuState& p = ppu_.state();
+    std::fprintf(trace_out_, "%04X  %02X %02X %02X  A:%02X X:%02X Y:%02X P:%02X S:%02X  L:%d D:%d\n", c.pc, peek(c.pc),
+                 peek(uint16_t(c.pc + 1)), peek(uint16_t(c.pc + 2)), c.a, c.x, c.y, c.p, c.s, p.scanline, p.dot);
+}
+
 uint8_t VegaCore::peek(uint16_t addr) {
     if (addr < 0x2000) return ram_[addr & 0x7FF];
     if (addr >= 0x4020) return mapper_->peek(addr);
@@ -335,6 +345,7 @@ void VegaCore::run_frame(const InputFrame& input, bool render_video) {
     ppu_.set_render(render_video);
     // Limite de seguranca: um quadro NTSC tem ~29781 ciclos de CPU.
     for (int guard = 0; guard < 200000; ++guard) {
+        if (trace_out_) trace_line();
         cpu_.step();
         if (ppu_.take_frame_done()) break;
     }

@@ -77,7 +77,11 @@ private:
         } else {
             set_chr8(s_.chr0 >> 1);
         }
-        base_.prg_ram_enabled = !(s_.prg & 0x10);
+        // Bit 4 da PRG desliga a RAM so no MMC1B. O MMC1A (placas antigas, muitos
+        // jogos japoneses de 1987-88) nao tem esse bit e alguns jogos o deixam
+        // ligado. Sem tabela de revisao, so placas com bateria (onde o bit
+        // protege o save) respeitam o desligamento.
+        base_.prg_ram_enabled = info_.battery ? !(s_.prg & 0x10) : 1;
     }
 };
 
