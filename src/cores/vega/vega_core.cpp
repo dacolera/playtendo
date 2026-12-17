@@ -164,7 +164,7 @@ void VegaCore::begin_cycle(bool read) {
 void VegaCore::end_cycle(bool read) {
     sys_.master_clock += cpu_div_ - (read ? read_phase_ : write_phase_);
     run_ppu_until(sys_.master_clock);
-    // Fim de um ciclo put (os gets da DMA caem nos ciclos pares).
+    // OUT0 copia o latch de $4016 no fim de um ciclo get (pares, como os gets da DMA).
     if (!(sys_.cpu_cycle & 1) && (sys_.pad_out || sys_.pad_strobe)) {
         latch_pads();
         sys_.pad_strobe = sys_.pad_out;
@@ -262,7 +262,7 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
             sys_.oam_dma_page = value;
             sys_.oam_dma_pending = 1;
         } else if (addr == 0x4016) {
-            // A saida OUT0 so copia o registrador no fim de um ciclo put.
+            // A saida OUT0 so copia o registrador no fim de um ciclo get.
             sys_.pad_out = value & 1;
         } else if (addr <= 0x4013 || addr == 0x4015 || addr == 0x4017) {
             apu_.write(addr, value);
