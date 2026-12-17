@@ -39,7 +39,7 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), wram_(0x20000, 0) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0) {}
 AtlasCore::~AtlasCore() = default;
 
 void AtlasCore::set_firmware(Firmware, std::span<const uint8_t>) {}
@@ -81,7 +81,7 @@ AvInfo AtlasCore::av_info() const {
     AvInfo av;
     av.region = pal_ ? Region::PAL : Region::NTSC;
     av.fps = pal_ ? 21281370.0 / (1364.0 * 312.0) : 21477272.0 / (1364.0 * 262.0 - 2.0);
-    av.sample_rate = 32040;
+    av.sample_rate = 32000;  // 1,024 MHz do SMP / 32
     av.max_width = 512;
     av.max_height = 478;
     return av;
@@ -602,8 +602,10 @@ void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
     input_ = input;
     audio_.clear();
     sys_.frame_done = 0;
+    dsp_.out.clear();
     while (!sys_.frame_done) cpu_.step();
     sync_apu();
+    audio_.assign(dsp_.out.begin(), dsp_.out.end());
 }
 
 // ---------------------------------------------------------------- estado
