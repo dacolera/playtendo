@@ -107,12 +107,23 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
         const bool has_ram = low == 1 || low == 2 || low == 4 || low == 5;
         info.sram_size = (has_ram && sz > 0 && sz <= 8) ? (1024u << sz) : 0;
         info.battery = info.sram_size && (low == 2 || low == 5);
+        // Coprocessador pelo byte de chipset. Familias que nenhum cartucho
+        // usa (prototipos com header ruim, como $FF, $AA e $A8) ficam sem
+        // coprocessador.
         if (low >= 3) {
-            const uint8_t family = info.chipset >> 4;
-            info.coproc = family == 3 ? Coproc::Sa1 : family == 1 ? Coproc::Gsu : family == 0 ? Coproc::Dsp : Coproc::Unsupported;
-            if (info.chipset == 0x25) info.coproc = Coproc::Obc1;
-            // $FFBF identifica o chip customizado quando $FFD6 e $F3; $10 e o CX4.
-            if (info.chipset == 0xF3 && rom[b + 0x0F] == 0x10) info.coproc = Coproc::Cx4;
+            switch (info.chipset >> 4) {
+            case 0x0: if (low <= 5) info.coproc = Coproc::Dsp; break;
+            case 0x1: info.coproc = Coproc::Gsu; break;
+            case 0x2: if (info.chipset == 0x25) info.coproc = Coproc::Obc1; break;
+            case 0x3: info.coproc = Coproc::Sa1; break;
+            case 0x4: case 0x5: case 0xE: info.coproc = Coproc::Unsupported; break;  // S-DD1, S-RTC, SGB/BS-X
+            case 0xF:
+                // $FFBF identifica o chip customizado quando $FFD6 e $F3; $10 e o CX4.
+                if (info.chipset == 0xF3 && rom[b + 0x0F] == 0x10) info.coproc = Coproc::Cx4;
+                else if (low == 3 || low == 5 || low == 6 || low == 9) info.coproc = Coproc::Unsupported;
+                break;
+            default: break;
+            }
         }
         if (info.coproc == Coproc::Gsu) {
             // A RAM da GSU vem do header estendido ($FFBD); Star Fox nao tem
