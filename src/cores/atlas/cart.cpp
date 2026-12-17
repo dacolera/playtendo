@@ -107,7 +107,17 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
         const bool has_ram = low == 1 || low == 2 || low == 4 || low == 5;
         info.sram_size = (has_ram && sz > 0 && sz <= 8) ? (1024u << sz) : 0;
         info.battery = info.sram_size && (low == 2 || low == 5);
-        if (low >= 3) info.coproc = (info.chipset >> 4) == 3 ? Coproc::Sa1 : Coproc::Unsupported;
+        if (low >= 3) {
+            const uint8_t family = info.chipset >> 4;
+            info.coproc = family == 3 ? Coproc::Sa1 : family == 1 ? Coproc::Gsu : Coproc::Unsupported;
+        }
+        if (info.coproc == Coproc::Gsu) {
+            // A RAM da GSU vem do header estendido ($FFBD); Star Fox nao tem
+            // header estendido e usa 32 KB.
+            const uint8_t ext = rom[b + 0x0D];
+            info.sram_size = (ext >= 1 && ext <= 7) ? (1024u << ext) : 0x8000;
+            info.battery = low == 5 || low == 0x0A;
+        }
         const uint8_t region = rom[b + kRegion];
         info.pal = (region >= 0x02 && region <= 0x0C) || region == 0x11;
         for (uint32_t i = 0; i < 21; ++i) {
