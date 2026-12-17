@@ -47,7 +47,7 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_), obc1_(sram_) {}
 AtlasCore::~AtlasCore() = default;
 
 // Versao do chip lida em VCR: a GSU2 (cartuchos acima de 1 MB) responde 4,
@@ -60,6 +60,7 @@ bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
     if (!parse_cart(rom_data, cart_, rom_)) return false;
     sa1_on_ = cart_.coproc == Coproc::Sa1;
     gsu_on_ = cart_.coproc == Coproc::Gsu;
+    obc1_on_ = cart_.coproc == Coproc::Obc1;
     // A BW-RAM do SA-1 e a RAM do cartucho; sem tamanho no header, 2 KB.
     if (sa1_on_ && !cart_.sram_size) cart_.sram_size = 0x800;
     sram_.assign(cart_.sram_size, 0xFF);
@@ -287,6 +288,7 @@ uint8_t AtlasCore::peek(uint32_t addr) {
     if ((bank & 0xFE) == 0x7E) return wram_[((bank & 1) << 16) | a];
     if (chip_on() && ((bank & 0x40) || (a >= 0x2200 && (a < 0x4000 || a >= 0x6000))))
         return sa1_on_ ? sa1_.snes_peek(addr, sys_.mdr) : gsu_.snes_peek(addr, sys_.mdr);
+    if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.read(uint16_t(a));
     if (!(bank & 0x40) && a < 0x8000 && !(a >= 0x6000)) return sys_.mdr;
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
@@ -322,6 +324,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
         return wram_[((bank & 1) << 16) | a];
     }
     if (chip_on()) return chip_read(addr);
+    if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.read(uint16_t(a));
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
     case CartTarget::Rom: return rom_[off];
@@ -361,6 +364,7 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
         return;
     }
     if (chip_on()) return chip_write(addr, value);
+    if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.write(uint16_t(a), value);
     uint32_t off = 0;
     if (map_cart(cart_, addr, off) == CartTarget::Sram) sram_[off] = value;
 }
