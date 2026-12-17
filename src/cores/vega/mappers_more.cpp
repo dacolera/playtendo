@@ -208,7 +208,7 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 67: return std::make_unique<Sunsoft3>(info, prg, chr);
     case 73: return std::make_unique<Vrc3>(info, prg, chr);
     case 228: return std::make_unique<Active228>(info, prg, chr);
-    default: return nullptr;
+    default: return create_mapper_jy(info, prg, chr);
     }
 }
 
