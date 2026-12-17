@@ -73,6 +73,7 @@ add_library(playtendo_atlas STATIC
   src/cores/atlas/ppu_render.cpp
   src/cores/atlas/sa1.cpp
   src/cores/atlas/smp.cpp
+  src/cores/atlas/upd7725.cpp
   src/cores/atlas/dsp.cpp
 )
 target_include_directories(playtendo_atlas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

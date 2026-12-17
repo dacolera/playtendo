@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 
 namespace playtendo::atlas {
 
@@ -54,13 +55,71 @@ AtlasCore::~AtlasCore() = default;
 // a GSU1 responde 1.
 uint8_t AtlasCore::gsu_version() const { return cart_.rom_size > 0x100000 ? 4 : 1; }
 
-void AtlasCore::set_firmware(Firmware, std::span<const uint8_t>) {}
+void AtlasCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
+    if (id < Firmware::Count) firmware_[size_t(id)].assign(data.begin(), data.end());
+}
+
+bool AtlasCore::coproc_ready() const {
+    switch (cart_.coproc) {
+    case Coproc::Dsp: return dsp_on_;
+    case Coproc::Unsupported: return false;
+    default: return true;
+    }
+}
+
+// DSP-n: o header nao diz qual firmware o cartucho usa nem onde o chip fica,
+// entao o firmware sai do titulo e o mapa do tipo de cartucho. Pilotwings
+// precisa do DSP-1 original (a demo sai de sincronia com o DSP-1B); os
+// demais DSP-1 usam o DSP-1B, que corrige um comando, e caem no outro se so
+// ele estiver disponivel.
+void AtlasCore::setup_dsp() {
+    dsp_on_ = false;
+    const std::string& t = cart_.title;
+    auto has = [&](const char* s) { return t.find(s) != std::string::npos; };
+    Firmware first = Firmware::SnesDsp1B, second = Firmware::SnesDsp1;
+    dsp_map_ = cart_.map == MapMode::HiRom ? DspMap::Hi : cart_.rom_size > 0x100000 ? DspMap::Lo2M : DspMap::Lo1M;
+    if (has("DUNGEON MASTER")) {
+        first = second = Firmware::SnesDsp2;
+        dsp_map_ = DspMap::Lo20;
+    } else if (has("SD GUNDAM GX")) {
+        first = second = Firmware::SnesDsp3;
+        dsp_map_ = DspMap::Lo20;
+    } else if (has("TOP GEAR 3000")) {
+        first = second = Firmware::SnesDsp4;
+    } else if (has("PILOTWINGS")) {
+        first = Firmware::SnesDsp1;
+        second = Firmware::SnesDsp1B;
+    }
+    for (Firmware id : {first, second}) {
+        if (upd_.load(firmware_[size_t(id)])) {
+            dsp_on_ = true;
+            break;
+        }
+    }
+}
+
+// Onde o DR e o SR aparecem: LoROM de 1 MB em 30-3F:8000-FFFF, LoROM maior
+// em 60-6F:0000-7FFF, HiROM em 00-1F:6000-7FFF e DSP-2/DSP-3 em
+// 20-3F:8000-FFFF, com espelho em 80-FF. O SR fica na metade alta (A14, ou
+// A12 no HiROM).
+bool AtlasCore::dsp_hit(uint32_t addr, bool& sr) const {
+    const uint32_t b = (addr >> 16) & 0x7F, a = addr & 0xFFFF;
+    switch (dsp_map_) {
+    case DspMap::Lo1M: if (b >= 0x30 && b < 0x40 && a >= 0x8000) { sr = a & 0x4000; return true; } break;
+    case DspMap::Lo20: if (b >= 0x20 && b < 0x40 && a >= 0x8000) { sr = a & 0x4000; return true; } break;
+    case DspMap::Lo2M: if (b >= 0x60 && b < 0x70 && a < 0x8000) { sr = a & 0x4000; return true; } break;
+    case DspMap::Hi: if (b < 0x20 && a >= 0x6000 && a < 0x8000) { sr = a & 0x1000; return true; } break;
+    }
+    return false;
+}
 
 bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
     if (!parse_cart(rom_data, cart_, rom_)) return false;
     sa1_on_ = cart_.coproc == Coproc::Sa1;
     gsu_on_ = cart_.coproc == Coproc::Gsu;
     obc1_on_ = cart_.coproc == Coproc::Obc1;
+    if (cart_.coproc == Coproc::Dsp) setup_dsp();
+    else dsp_on_ = false;
     // A BW-RAM do SA-1 e a RAM do cartucho; sem tamanho no header, 2 KB.
     if (sa1_on_ && !cart_.sram_size) cart_.sram_size = 0x800;
     sram_.assign(cart_.sram_size, 0xFF);
@@ -81,6 +140,7 @@ void AtlasCore::reset(bool hard_reset) {
         dsp_.power();
         if (sa1_on_) sa1_.power(pal_);
         if (gsu_on_) gsu_.power(gsu_version());
+        if (dsp_on_) upd_.power();
     } else {
         sys_.nmitimen = 0;
         sys_.hdmaen = 0;
@@ -101,6 +161,7 @@ void AtlasCore::reset(bool hard_reset) {
             gsu_.power(gsu_version());
             gsu_.s.clock = clock;
         }
+        if (dsp_on_) upd_.power();
     }
     sys_.frame_done = 0;
     cpu_.reset();
@@ -176,6 +237,7 @@ void AtlasCore::advance(unsigned clocks) {
         const int64_t mhz = pal_ ? kMasterHzPal : kMasterHzNtsc;
         sys_.apu_debt += sys_.apu_accum / mhz;
         sys_.apu_accum %= mhz;
+        if (dsp_on_) upd_.run(step, mhz);
         clocks -= step;
         if (sys_.autojoy_left) sys_.autojoy_left = uint16_t(sys_.autojoy_left > step ? sys_.autojoy_left - step : 0);
 
@@ -324,6 +386,10 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
         return wram_[((bank & 1) << 16) | a];
     }
     if (chip_on()) return chip_read(addr);
+    if (dsp_on_) {
+        bool sr = false;
+        if (dsp_hit(addr, sr)) return upd_.read(sr);
+    }
     if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.read(uint16_t(a));
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
@@ -364,6 +430,10 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
         return;
     }
     if (chip_on()) return chip_write(addr, value);
+    if (dsp_on_) {
+        bool sr = false;
+        if (dsp_hit(addr, sr)) return upd_.write(sr, value);
+    }
     if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.write(uint16_t(a), value);
     uint32_t off = 0;
     if (map_cart(cart_, addr, off) == CartTarget::Sram) sram_[off] = value;
@@ -667,7 +737,7 @@ size_t AtlasCore::state_size() const {
     return sizeof(CpuState) + sizeof(SystemState) + sizeof(dma_) + sizeof(PpuRegs) + sizeof(PpuMem) + wram_.size() +
            sram_.size() + sizeof(SmpState) + sizeof(smp_.ram) + sizeof(DspState) +
            (sa1_on_ ? sizeof(CpuState) + sizeof(Sa1State) + sizeof(sa1_.iram) : 0) +
-           (gsu_on_ ? sizeof(GsuState) + sizeof(gsu_.cache) : 0);
+           (gsu_on_ ? sizeof(GsuState) + sizeof(gsu_.cache) : 0) + (dsp_on_ ? sizeof(Upd7725State) : 0);
 }
 
 bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
@@ -696,6 +766,7 @@ bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
         put(&gsu_.s, sizeof(GsuState));
         put(gsu_.cache, sizeof(gsu_.cache));
     }
+    if (dsp_on_) put(&upd_.s, sizeof(Upd7725State));
     return true;
 }
 
@@ -725,6 +796,7 @@ bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
         get(&gsu_.s, sizeof(GsuState));
         get(gsu_.cache, sizeof(gsu_.cache));
     }
+    if (dsp_on_) get(&upd_.s, sizeof(Upd7725State));
     ppu_.vdisp_end = (ppu_.r.setini & 0x04) ? 240 : 225;
     return true;
 }

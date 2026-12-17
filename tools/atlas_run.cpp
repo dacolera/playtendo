@@ -9,6 +9,7 @@
 //   --ppu             imprime os registradores da PPU no fim
 //   --sweep           aperta Start/A em ciclos e classifica: ok, black, frozen,
 //                     copro (cartucho com coprocessador ainda sem suporte)
+//                     nofw (coprocessador que precisa de firmware ausente)
 //   --hold BOTOES@INI-FIM  ex.: --hold START@60-70 --hold P2:A,RIGHT@100-400
 //   --regs            imprime registradores da CPU e contadores no fim
 //   --dump ADDR:LEN   imprime memoria da CPU (hex, enderecos de 24 bits) sem efeito colateral
@@ -126,6 +127,20 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     atlas::AtlasCore core;
     if (ram_init >= 0) core.set_ram_init(uint8_t(ram_init));
+    // Firmwares dos coprocessadores (nao distribuiveis): lidos da pasta em
+    // PLAYTENDO_FIRMWARE, com nomes fixos.
+    if (const char* dir = std::getenv("PLAYTENDO_FIRMWARE")) {
+        const std::pair<Firmware, const char*> names[] = {
+            {Firmware::SnesDsp1, "dsp1.rom"}, {Firmware::SnesDsp1B, "dsp1b.rom"}, {Firmware::SnesDsp2, "dsp2.rom"},
+            {Firmware::SnesDsp3, "dsp3.rom"}, {Firmware::SnesDsp4, "dsp4.rom"},   {Firmware::SnesSt010, "st010.rom"},
+            {Firmware::SnesSt011, "st011.rom"}, {Firmware::SnesSt018, "st018.rom"}, {Firmware::SnesCx4, "cx4.rom"}};
+        for (const auto& [id, name] : names) {
+            std::ifstream ff(std::string(dir) + "/" + name, std::ios::binary);
+            if (!ff) continue;
+            std::vector<uint8_t> fw((std::istreambuf_iterator<char>(ff)), std::istreambuf_iterator<char>());
+            core.set_firmware(id, fw);
+        }
+    }
     if (!core.load_rom(rom)) {
         std::fprintf(stderr, "ROM invalida\n");
         return 65;
@@ -193,7 +208,8 @@ int main(int argc, char** argv) {
         }
         const uint8_t chip = core.cart().chipset;
         const char* status = "ok";
-        if (core.cart().coproc == playtendo::atlas::Coproc::Unsupported) status = "copro";
+        if (core.cart().coproc == atlas::Coproc::Unsupported) status = "copro";
+        else if (!core.coproc_ready()) status = "nofw";
         else if (ncolors == 1 && still >= 600) status = "black";
         else if (still >= 1800) status = "frozen";
         std::printf("SWEEP status=%s still=%llu colors=%d chip=%02X\n", status, (unsigned long long)still, ncolors, chip);

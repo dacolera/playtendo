@@ -61,7 +61,7 @@ struct AvInfo {
 // decide se ha alternativa (HLE) ou se o jogo nao roda.
 enum class Firmware : uint8_t {
     FdsBios,     // Vega: Famicom Disk System
-    SnesDsp1, SnesDsp2, SnesDsp3, SnesDsp4,
+    SnesDsp1, SnesDsp1B, SnesDsp2, SnesDsp3, SnesDsp4,
     SnesSt010, SnesSt011, SnesSt018, SnesCx4,
     N64Pif,      // Pandora: boot pela ROM do PIF
     Count
