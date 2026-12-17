@@ -48,7 +48,7 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_), obc1_(sram_), cx4_(rom_) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_), obc1_(sram_), cx4_(rom_) { upd_.attach_ram(&sram_); }
 AtlasCore::~AtlasCore() = default;
 
 // Versao do chip lida em VCR: a GSU2 (cartuchos acima de 1 MB) responde 4,
@@ -79,7 +79,11 @@ void AtlasCore::setup_dsp() {
     auto has = [&](const char* s) { return t.find(s) != std::string::npos; };
     Firmware first = Firmware::SnesDsp1B, second = Firmware::SnesDsp1;
     dsp_map_ = cart_.map == MapMode::HiRom ? DspMap::Hi : cart_.rom_size > 0x100000 ? DspMap::Lo2M : DspMap::Lo1M;
-    if (has("DUNGEON MASTER")) {
+    if (cart_.chipset == 0xF6) {
+        // ST010 (F1-ROC II, 1 MB) ou ST011 (shogi, 512 KB).
+        first = second = cart_.rom_size > 0x80000 ? Firmware::SnesSt010 : Firmware::SnesSt011;
+        dsp_map_ = DspMap::St01x;
+    } else if (has("DUNGEON MASTER")) {
         first = second = Firmware::SnesDsp2;
         dsp_map_ = DspMap::Lo20;
     } else if (has("SD GUNDAM GX")) {
@@ -110,8 +114,22 @@ bool AtlasCore::dsp_hit(uint32_t addr, bool& sr) const {
     case DspMap::Lo20: if (b >= 0x20 && b < 0x40 && a >= 0x8000) { sr = a & 0x4000; return true; } break;
     case DspMap::Lo2M: if (b >= 0x60 && b < 0x70 && a < 0x8000) { sr = a & 0x4000; return true; } break;
     case DspMap::Hi: if (b < 0x20 && a >= 0x6000 && a < 0x8000) { sr = a & 0x1000; return true; } break;
+    case DspMap::St01x: if (b >= 0x60 && b < 0x68 && a < 0x1000) { sr = a & 1; return true; } break;
     }
     return false;
+}
+
+// ST010/ST011: 60-67 sao as portas do chip, 68-6F:0000-0FFF a RAM com
+// bateria dele, e o resto de 60-7D:0000-7FFF fica em barramento aberto
+// (o cartucho nao tem SRAM externa).
+bool AtlasCore::st01x_area(uint32_t addr) const {
+    const uint8_t b = uint8_t((addr >> 16) & 0x7F);
+    return dsp_map_ == DspMap::St01x && b >= 0x60 && b < 0x7E && (addr & 0xFFFF) < 0x8000;
+}
+
+bool AtlasCore::st01x_ram(uint32_t addr) const {
+    const uint8_t b = uint8_t((addr >> 16) & 0x7F);
+    return b >= 0x68 && b < 0x70 && (addr & 0xFFFF) < 0x1000;
 }
 
 bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
@@ -396,6 +414,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
     if (dsp_on_) {
         bool sr = false;
         if (dsp_hit(addr, sr)) return upd_.read(sr);
+        if (st01x_area(addr)) return st01x_ram(addr) ? sram_[addr & 0xFFF] : sys_.mdr;
     }
     if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.read(uint16_t(a));
     uint32_t off = 0;
@@ -441,6 +460,10 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
     if (dsp_on_) {
         bool sr = false;
         if (dsp_hit(addr, sr)) return upd_.write(sr, value);
+        if (st01x_area(addr)) {
+            if (st01x_ram(addr)) sram_[addr & 0xFFF] = value;
+            return;
+        }
     }
     if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.write(uint16_t(a), value);
     uint32_t off = 0;
