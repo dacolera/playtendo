@@ -109,7 +109,7 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
         info.battery = info.sram_size && (low == 2 || low == 5);
         if (low >= 3) {
             const uint8_t family = info.chipset >> 4;
-            info.coproc = family == 3 ? Coproc::Sa1 : family == 1 ? Coproc::Gsu : Coproc::Unsupported;
+            info.coproc = family == 3 ? Coproc::Sa1 : family == 1 ? Coproc::Gsu : family == 0 ? Coproc::Dsp : Coproc::Unsupported;
             if (info.chipset == 0x25) info.coproc = Coproc::Obc1;
         }
         if (info.coproc == Coproc::Gsu) {
