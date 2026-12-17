@@ -612,6 +612,11 @@ public:
 
 std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const uint8_t> prg,
                                           std::span<const uint8_t> chr) {
+    if (info.mapper == 248) {  // numero errado dado a jogos da placa 115
+        CartInfo fixed = info;
+        fixed.mapper = 115;
+        return create_mapper_for(fixed, prg, chr);
+    }
     switch (info.mapper) {
     case 0: return std::make_unique<Nrom>(info, prg, chr);
     case 1: case 105: return std::make_unique<Mmc1>(info, prg, chr);

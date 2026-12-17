@@ -1036,6 +1036,54 @@ private:
     }
 };
 
+
+// ---------------------------------------------------------------- 96: Oeka Kids
+// $8000-$FFFF (com conflito de barramento): bits 1-0 = 32 KB de PRG, bit 2 =
+// metade de 16 KB da CHR RAM. A metade interna de 4 KB em $0000 vem de PPU
+// A9-A8, capturados quando o endereco da PPU entra em $2000-$2FFF (A13 = 1,
+// A12 = 0) vindo de qualquer outra regiao; $1000 fica no banco 3 da metade.
+struct M96State {
+    uint8_t outer = 0, inner = 0, in_nt = 0;
+    uint8_t pad_[5] = {};
+};
+class M96 final : public MapperWith<M96State> {
+public:
+    M96(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        if (chr_is_ram_ && chr_.size() < 32768) chr_.assign(32768, 0);
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        s_.outer = uint8_t(v & Mapper::cpu_read(addr, 0xFF));
+        update();
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        watch(addr);
+        return Mapper::ppu_read(addr);
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        watch(addr);
+        Mapper::ppu_write(addr, v);
+    }
+    void ppu_addr(uint16_t addr) override { watch(addr); }
+
+private:
+    void watch(uint16_t addr) {
+        const uint8_t nt = (addr & 0x3000) == 0x2000;
+        if (nt && !s_.in_nt) {
+            s_.inner = uint8_t((addr >> 8) & 3);
+            update();
+        }
+        s_.in_nt = nt;
+    }
+    void update() {
+        set_prg32(s_.outer & 3);
+        const int half = (s_.outer & 4) ? 4 : 0;
+        set_chr4(0, half | s_.inner);
+        set_chr4(1, half | 3);
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -1067,6 +1115,7 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 83: return std::make_unique<M83>(info, prg, chr);
     case 91: return std::make_unique<M91>(info, prg, chr);
     case 164: return std::make_unique<M164>(info, prg, chr);
+    case 96: return std::make_unique<M96>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }
