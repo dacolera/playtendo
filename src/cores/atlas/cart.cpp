@@ -77,7 +77,7 @@ uint32_t mirror_address(uint32_t addr, uint32_t size) {
 
 bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8_t>& rom) {
     size_t skip = (file.size() % 1024 == 512) ? 512 : 0;  // header de copiadora
-    if (file.size() <= skip + 0x8000) return false;
+    if (file.size() < skip + 0x8000) return false;
     rom.assign(file.begin() + long(skip), file.end());
 
     struct Cand { uint32_t base; MapMode mode; };

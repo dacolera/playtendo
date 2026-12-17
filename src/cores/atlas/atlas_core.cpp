@@ -14,6 +14,7 @@ constexpr uint8_t kDmaOff[8][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0,
 
 constexpr unsigned kRefreshAt = 536, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
 constexpr unsigned kAutoJoyLen = 4224;
+constexpr int kPpuLead = 16;
 constexpr int64_t kSmpHz = 1024000, kMasterHzNtsc = 21477272, kMasterHzPal = 21281370;
 
 // Botoes do contrato para a palavra serial do controle: B Y Select Start
@@ -159,7 +160,15 @@ void AtlasCore::advance(unsigned clocks) {
     }
 }
 
+// A PPU busca os tiles alguns pixels antes de exibi-los: uma escrita no
+// ciclo H afeta a partir do pixel H/4 - 22 + kPpuLead. Com isso o HDMA
+// (H=1104) ja cai depois do fim da linha, como no console.
+void AtlasCore::ppu_catch_up() {
+    ppu_.render_to(sys_.vcounter, int(sys_.hclock / 4) - 22 + kPpuLead);
+}
+
 void AtlasCore::new_line() {
+    ppu_.render_to(sys_.vcounter, 256);
     sys_.hclock = 0;
     sys_.vcounter++;
     if (sys_.vcounter >= line_count()) {
@@ -169,8 +178,11 @@ void AtlasCore::new_line() {
         sys_.rdnmi = 0;
         update_nmi_line();
         sys_.frame_done = 1;
+        ppu_.frame_start();
     }
+    ppu_.render_to(sys_.vcounter, 0);  // avaliacao de sprites no inicio da linha
     if (sys_.vcounter == ppu_.vdisp_end) {
+        ppu_.frame_end();
         ppu_.vblank_start();
         sys_.rdnmi = 1;
         update_nmi_line();
@@ -326,7 +338,10 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
 }
 
 void AtlasCore::bbus_write(uint8_t reg, uint8_t value) {
-    if (reg < 0x40) return ppu_.write(reg, value, sys_.hclock, sys_.vcounter);
+    if (reg < 0x40) {
+        ppu_catch_up();
+        return ppu_.write(reg, value, sys_.hclock, sys_.vcounter);
+    }
     if (reg < 0x80) {
         sync_apu();
         smp_.s.port_in[reg & 3] = value;
@@ -589,7 +604,6 @@ void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
     sys_.frame_done = 0;
     while (!sys_.frame_done) cpu_.step();
     sync_apu();
-    if (framebuffer_.size() != size_t(fb_width_) * fb_height_) framebuffer_.assign(size_t(fb_width_) * fb_height_, 0);
 }
 
 // ---------------------------------------------------------------- estado
@@ -646,9 +660,7 @@ std::span<uint8_t> AtlasCore::battery_ram() {
 }
 
 const uint32_t* AtlasCore::get_framebuffer(uint32_t& width, uint32_t& height) const {
-    width = fb_width_;
-    height = fb_height_;
-    return framebuffer_.data();
+    return ppu_.frame(width, height);
 }
 
 std::span<const int16_t> AtlasCore::get_audio_samples() const { return {audio_.data(), audio_.size()}; }
