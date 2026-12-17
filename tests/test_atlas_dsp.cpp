@@ -26,9 +26,11 @@ struct Rig {
         // Diretorio em $0200: amostra 0 comeca e faz loop em $0300.
         ram[0x200] = 0x00; ram[0x201] = 0x03; ram[0x202] = 0x00; ram[0x203] = 0x03;
         // Um bloco com loop: 8 amostras altas e 8 baixas (filtro 0, shift 12).
+        // As baixas sao -7 e nao -8: tres amostras -8 seguidas estouram a
+        // soma gaussiana (ver test_gauss_overflow).
         ram[0x300] = 0xC3;
         for (int i = 0; i < 4; ++i) ram[0x301 + i] = 0x77;
-        for (int i = 0; i < 4; ++i) ram[0x305 + i] = 0x88;
+        for (int i = 0; i < 4; ++i) ram[0x305 + i] = 0x99;
         w(0x5D, 0x02);  // DIR
         w(0x6C, 0x20);  // FLG: tira reset e mudo, eco sem escrita
         w(0x0C, 127); w(0x1C, 127);
@@ -47,6 +49,26 @@ int crossings(const std::vector<int16_t>& out, size_t from) {
     for (size_t i = from * 2 + 2; i < out.size(); i += 2)
         if ((out[i] >= 0) != (out[i - 2] >= 0)) ++n;
     return n;
+}
+
+// Documentado no hardware: os pesos de cada grupo da tabela gaussiana somam
+// ate $801, entao uma sequencia de amostras -$4000 (nibble -8, shift 12)
+// estoura a soma e parte da saida sai positiva (+$3FF8) em vez de -$4000.
+void test_gauss_overflow() {
+    Rig r;
+    for (int i = 0; i < 8; ++i) r.ram[0x301 + i] = 0x88;
+    r.w(0x02, 0x00); r.w(0x03, 0x01);  // pitch baixo: passa por todos os indices
+    r.w(0x07, 0x7F);
+    r.w(0x05, 0x00);
+    r.w(0x4C, 0x01);
+    r.run(64);
+    r.dsp.out.clear();
+    r.run(2000);
+    int pos = 0, neg = 0;
+    for (size_t i = 0; i < r.dsp.out.size(); i += 2) (r.dsp.out[i] > 0 ? pos : neg)++;
+    char what[80];
+    std::snprintf(what, sizeof what, "estouro gaussiano com -$4000: %d positivas, %d negativas", pos, neg);
+    check(pos > 0 && neg > pos, what);
 }
 
 void test_pitch() {
@@ -129,6 +151,7 @@ void test_echo() {
 
 int main() {
     test_pitch();
+    test_gauss_overflow();
     test_envelope();
     test_echo();
     return failures ? 1 : 0;
