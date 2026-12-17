@@ -117,7 +117,7 @@ struct Mmc3State {
     uint8_t mirroring = 0, ram_protect = 0x80;
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
     uint8_t a12 = 0;
-    uint8_t outer = 0;  // 47: bloco de 128 KB
+    uint8_t outer = 0;  // 47: bloco de 128 KB; 37: registro Q de 3 bits
     uint8_t pad_[6] = {};
     uint64_t cycle = 0, a12_low_since = 0;
 };
@@ -130,10 +130,33 @@ public:
     }
     void cpu_cycle() override { s_.cycle++; }
     bool irq() const override { return s_.irq_flag; }
+    // MMC6 (StarTropics): 1 KB de RAM interna espelhada em $7000-$7FFF, em
+    // duas metades de 512 bytes com leitura e escrita habilitadas em $A001
+    // (bits 5/4 a de baixo, 7/6 a de cima), tudo sob o bit 5 de $8000.
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (!mmc6() || addr >= 0x8000 || addr < 0x6000) return Mapper::cpu_read(addr, open_bus);
+        if (addr < 0x7000 || !(s_.select & 0x20) || prg_ram_.empty()) return open_bus;
+        const bool hi = addr & 0x200;
+        const bool rd_lo = s_.ram_protect & 0x20, rd_hi = s_.ram_protect & 0x80;
+        if (!rd_lo && !rd_hi) return open_bus;
+        if (hi ? !rd_hi : !rd_lo) return 0;  // so a outra metade le: esta devolve 0
+        return prg_ram_[addr & 0x3FF & (prg_ram_.size() - 1)];
+    }
+    uint8_t peek(uint16_t addr) override { return cpu_read(addr, 0); }
     void cpu_write(uint16_t addr, uint8_t v) override {
+        if (mmc6() && addr >= 0x6000 && addr < 0x8000) {
+            if (addr < 0x7000 || !(s_.select & 0x20) || prg_ram_.empty()) return;
+            const bool hi = addr & 0x200;
+            const bool rd = s_.ram_protect & (hi ? 0x80 : 0x20), wr = s_.ram_protect & (hi ? 0x40 : 0x10);
+            if (rd && wr) prg_ram_[addr & 0x3FF & (prg_ram_.size() - 1)] = v;
+            return;
+        }
+        // MMC6: $A001 so aceita escrita com a RAM ligada em $8000.
+        if (mmc6() && (addr & 0xE001) == 0xA001 && !(s_.select & 0x20)) return;
         if (addr < 0x8000) {
-            if (info_.mapper == 47 && addr >= 0x6000 && base_.prg_ram_enabled && base_.prg_ram_writable) {
-                s_.outer = v & 1;
+            if ((info_.mapper == 47 || info_.mapper == 37) && addr >= 0x6000 && base_.prg_ram_enabled &&
+                base_.prg_ram_writable) {
+                s_.outer = info_.mapper == 47 ? (v & 1) : (v & 7);
                 update();
                 return;
             }
@@ -175,6 +198,7 @@ public:
         Mapper::ppu_write(addr, v);
     }
     void ppu_addr(uint16_t addr) override { watch_a12(addr); }
+    bool mmc6() const { return info_.mapper == 4 && info_.submapper == 1; }
 
 protected:
     size_t extra_size() const override { return sizeof(Mmc3State) + chr_ram_.size(); }
@@ -214,13 +238,19 @@ private:
     void update() {
         if (info_.mirroring != Mirroring::FourScreen)
             set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
-        base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;
+        base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;  // MMC6 usa cpu_read/cpu_write proprios
         base_.prg_ram_writable = !(s_.ram_protect & 0x40);
         // Bloco externo de PRG: 47 (128 KB via $6000), 245 (256 KB pelo bit 1 de R0).
         const bool m47 = info_.mapper == 47;
         int prg_mask = 0xFF, prg_or = 0, last = -1, second = -2;
         if (m47) prg_mask = 0x0F, prg_or = s_.outer << 4;
         if (info_.mapper == 245) prg_mask = 0x1F, prg_or = (s_.regs[0] & 2) << 4;
+        // 37 (ZZ): Q2 escolhe a metade alta (128 KB); com Q2 = 0 o bloco e de
+        // 64 KB e A16 vem de Q0 & Q1.
+        if (info_.mapper == 37) {
+            if (s_.outer & 4) prg_mask = 0x0F, prg_or = 0x10;
+            else prg_mask = 0x07, prg_or = ((s_.outer & 3) == 3) ? 0x08 : 0;
+        }
         if (prg_mask != 0xFF) last = prg_or | (prg_mask & 0xFF), second = prg_or | (prg_mask - 1);
         if (s_.select & 0x40) {
             set_prg8(0, second);
@@ -252,6 +282,7 @@ private:
             }
             ram_slot_[slot] = -1;
             if (m47) b = (b & 0x7F) | (s_.outer << 7);
+            if (info_.mapper == 37) b = (b & 0x7F) | ((s_.outer & 4) << 5);
             set_chr1(slot, b);
         }
         // TxSROM: cada nametable usa o bit 7 do banco da janela correspondente
@@ -376,7 +407,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 47: case 74: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);

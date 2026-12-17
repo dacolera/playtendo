@@ -59,6 +59,9 @@ bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     }
     probe_ = ProbeStats{};
     if (!mapper_) return false;
+    // SRAM e WRAM reais ligam com ruido, nunca zeradas; jogos que conferem a
+    // assinatura do save (Famicom Jump II) aceitam zeros como save valido.
+    mapper_->fill_prg_ram(ram_init_);
     // Regiao: o header NES 2.0 manda; sem ele, a dica da plataforma.
     switch (mapper_->info().timing) {
     case 1: region_ = Region::PAL; break;

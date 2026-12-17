@@ -3,6 +3,7 @@
 //
 // Bancos sao guardados como deslocamentos, nao ponteiros, para o estado ser
 // copiado com memcpy (Run-Ahead e save states).
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -76,6 +77,8 @@ public:
     void load(const uint8_t* in);
 
     std::span<uint8_t> battery_ram();
+    // RAM do cartucho ao ligar (antes de a plataforma carregar o save).
+    void fill_prg_ram(uint8_t value) { std::fill(prg_ram_.begin(), prg_ram_.end(), value); }
     // RAM de trabalho em $6000 (com ou sem bateria), sem passar pelo
     // controle de habilitacao do mapper. Para o mapa de memoria logico.
     std::span<uint8_t> work_ram() { return prg_ram_; }

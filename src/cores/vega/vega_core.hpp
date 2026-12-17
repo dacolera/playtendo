@@ -46,8 +46,9 @@ public:
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
     bool load_rom(std::span<const uint8_t> rom_data) override;
     void set_region(Region region) override { region_hint_ = region; }
-    // Valor da RAM interna ao ligar (o console real liga com lixo; $FF e o
-    // padrao porque e o que mais jogos esperam). Vale no proximo reset frio.
+    // Valor da RAM interna e da RAM do cartucho ao ligar (o hardware liga com
+    // lixo; $FF e o padrao porque e o que mais jogos esperam). Chamar antes de
+    // load_rom para valer tambem na RAM do cartucho.
     void set_ram_init(uint8_t value) { ram_init_ = value; }
     // Depuracao: imprime as instrucoes de numero from a from + count - 1.
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
