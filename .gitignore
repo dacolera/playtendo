@@ -18,3 +18,4 @@ compile_commands.json
 *.n64
 *.srm
 *.state
+__pycache__/
