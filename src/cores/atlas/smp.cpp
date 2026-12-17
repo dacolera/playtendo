@@ -1,6 +1,9 @@
 #include "smp.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <memory>
 
 namespace playtendo::atlas {
 
@@ -104,7 +107,10 @@ uint8_t Smp::io_read(uint16_t addr) {
     case 0xF0: case 0xF1: case 0xFA: case 0xFB: case 0xFC: return 0;  // so de escrita
     case 0xF2: return s.dsp_addr;
     case 0xF3: return bus_.dsp_read(s.dsp_addr & 0x7F);
-    case 0xF4: case 0xF5: case 0xF6: case 0xF7: return s.port_in[addr - 0xF4];
+    case 0xF4: case 0xF5: case 0xF6: case 0xF7: {
+        const unsigned i = addr - 0xF4;
+        return int32_t(s.port_in_time[i] - uint32_t(s.cycles)) > 0 ? s.port_in_old[i] : s.port_in[i];
+    }
     case 0xF8: case 0xF9: return s.aux[addr - 0xF8];
     case 0xFD: case 0xFE: case 0xFF: {
         const uint8_t v = s.timer_out[addr - 0xFD];
@@ -125,8 +131,9 @@ void Smp::io_write(uint16_t addr, uint8_t v) {
                 s.timer_out[t] = 0;
             }
         }
-        if (v & 0x10) s.port_in[0] = s.port_in[1] = 0;
-        if (v & 0x20) s.port_in[2] = s.port_in[3] = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (v & (0x10 << (i >> 1))) s.port_in[i] = s.port_in_old[i] = 0;
+        }
         s.control = v;
         break;
     case 0xF2: s.dsp_addr = v; break;
@@ -211,6 +218,52 @@ void Smp::branch(bool cond) {
 }
 
 // ---------------------------------------------------------------- execucao
+
+void Smp::cpu_write_port(unsigned i, uint8_t v, uint32_t now) {
+    // Se o SMP ja passou da escrita anterior, o valor atual vira o antigo;
+    // senao o antigo continua o de antes (duas escritas sem leitura no meio).
+    if (int32_t(s.port_in_time[i] - uint32_t(s.cycles)) <= 0) s.port_in_old[i] = s.port_in[i];
+    s.port_in[i] = v;
+    s.port_in_time[i] = now;
+}
+
+namespace {
+
+class NullBus final : public SmpBus {
+public:
+    uint8_t dsp_read(uint8_t) override { return 0; }
+    void dsp_write(uint8_t, uint8_t) override {}
+    void dsp_clock() override {}
+};
+
+// Ciclos maximos por opcode, medidos no proprio nucleo: cada opcode roda com
+// memoria, flags, A e Y em valores que tomam e nao tomam cada desvio.
+std::array<uint8_t, 256> measure_max_cycles() {
+    std::array<uint8_t, 256> m{};
+    NullBus bus;
+    auto p = std::make_unique<Smp>(bus);
+    for (unsigned op = 0; op < 256; ++op) {
+        for (unsigned v = 0; v < 16; ++v) {
+            p->power();
+            std::memset(p->ram, (v & 1) ? 0xFF : 0x00, sizeof p->ram);
+            p->s.control = 0;
+            p->s.pc = 0x0200;
+            p->ram[0x0200] = uint8_t(op);
+            p->s.psw = (v & 2) ? 0xFF : 0x00;
+            p->s.y = (v & 4) ? 2 : 1;
+            p->s.a = (v & 8) ? 0xFF : 0x00;
+            m[op] = uint8_t(std::max<unsigned>(m[op], p->step()));
+        }
+    }
+    return m;
+}
+
+} // namespace
+
+unsigned Smp::max_cycles() const {
+    static const std::array<uint8_t, 256> table = measure_max_cycles();
+    return s.halted ? 1 : table[peek(s.pc)];
+}
 
 unsigned Smp::step() {
     step_cycles_ = 0;

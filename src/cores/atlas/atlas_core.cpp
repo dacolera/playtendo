@@ -12,12 +12,14 @@ constexpr uint8_t kDmaLen[8] = {1, 2, 2, 4, 4, 4, 2, 4};
 constexpr uint8_t kDmaOff[8][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0, 0, 1, 1},
                                    {0, 1, 2, 3}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0, 0, 1, 1}};
 
-// Inicio do vblank visto pela CPU (flag de $4210 e linha de NMI), em clocks
-// mestre depois do inicio da linha. A documentacao so diz "no inicio do
-// vblank"; o valor foi calibrado pela corrida do Football Fury, que espera
-// o bit 7 de $4210 com o NMI ligado e so funciona se o LDA $4210 do laco
-// enxergar o flag antes de o NMI ser atendido (janela de 5 a 9 clocks).
-constexpr unsigned kNmiAt = 7;
+// Inicio do vblank, em clocks mestre depois do inicio da linha. O flag de
+// $4210 sobe em H=0.5 (2 clocks); a CPU so enxerga o pedido de NMI depois
+// de kNmiDelay. A documentacao nao da esse atraso: ele foi calibrado por
+// jogos que esperam o bit 7 de $4210 com o NMI ligado (Football Fury,
+// Lagoon). Sem atraso, o NMI pode ser atendido entre o LDA e o BPL do laco,
+// o handler le $4210 e limpa o flag, e o laco nunca sai. Com 16 clocks ou
+// mais, os dois funcionam em qualquer fase do laco.
+constexpr unsigned kNmiAt = 2, kNmiDelay = 16, kNmiLineAt = kNmiAt + kNmiDelay;
 constexpr unsigned kRefreshAt = 536, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
 constexpr unsigned kAutoJoyLen = 4224;
 constexpr int kPpuLead = 16;
@@ -143,7 +145,7 @@ void AtlasCore::advance(unsigned clocks) {
         consider(kRefreshAt);
         consider(kHdmaAt);
         if (sys_.vcounter == 0) consider(kHdmaInitAt);
-        if (sys_.vcounter == ppu_.vdisp_end) consider(kNmiAt);
+        if (sys_.vcounter == ppu_.vdisp_end) { consider(kNmiAt); consider(kNmiLineAt); }
         const uint8_t irq_mode = (sys_.nmitimen >> 4) & 3;
         if (irq_mode) consider(irq_position());
         const unsigned step = std::min<unsigned>(clocks, unsigned(next - sys_.hclock));
@@ -159,9 +161,11 @@ void AtlasCore::advance(unsigned clocks) {
         if (sys_.hclock == kRefreshAt) clocks += kRefreshLen;  // CPU parada durante o refresh da DRAM
         if (sys_.hclock == kHdmaAt && sys_.vcounter < ppu_.vdisp_end) hdma_run();
         if (sys_.hclock == kHdmaInitAt && sys_.vcounter == 0) hdma_init();
-        if (sys_.hclock == kNmiAt && sys_.vcounter == ppu_.vdisp_end) {
-            sys_.rdnmi = 1;
-            update_nmi_line();
+        if (sys_.hclock == kNmiAt && sys_.vcounter == ppu_.vdisp_end) sys_.rdnmi = 1;
+        if (sys_.hclock == kNmiLineAt && sys_.vcounter == ppu_.vdisp_end) {
+            const uint8_t line = (sys_.nmitimen & 0x80) ? 1 : 0;
+            if (line && !sys_.nmi_line) sys_.nmi_pending = 1;
+            sys_.nmi_line = line;
         }
         if (irq_mode && sys_.hclock == irq_position()) {
             const bool fire = irq_mode == 1 || sys_.vcounter == sys_.vtime;
@@ -336,8 +340,8 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
     if (reg < 0x40) return ppu_.read(reg, sys_.mdr, sys_.hclock, sys_.vcounter);
     if (reg < 0x80) {
         sync_apu();
-        // O SMP roda instrucoes inteiras e pode ter passado um pouco do
-        // instante atual: uma escrita dele que ainda esta no futuro nao e vista.
+        // O SMP roda instrucoes inteiras: uma escrita dele que ainda esta no
+        // futuro (instrucao maior que o previsto) nao e vista.
         const unsigned i = reg & 3;
         const uint32_t now = uint32_t(int64_t(smp_.s.cycles) + sys_.apu_debt);
         if (int32_t(smp_.s.port_time[i] - now) > 0) return smp_.s.port_old[i];
@@ -358,7 +362,7 @@ void AtlasCore::bbus_write(uint8_t reg, uint8_t value) {
     }
     if (reg < 0x80) {
         sync_apu();
-        smp_.s.port_in[reg & 3] = value;
+        smp_.cpu_write_port(reg & 3u, value, uint32_t(int64_t(smp_.s.cycles) + sys_.apu_debt));
         return;
     }
     switch (reg) {
@@ -604,10 +608,12 @@ void AtlasCore::hdma_run() {
 // ---------------------------------------------------------------- APU
 
 // O SMP anda atras da CPU e so e posto em dia quando a CPU toca nas portas
-// (ou no fim do quadro): entre dois acessos as portas nao mudam do lado da
-// CPU, entao o resultado e o mesmo de rodar os dois em passo fino.
+// (ou no fim do quadro). Ele so executa uma instrucao que termina ate o
+// instante atual, entao nunca le uma porta antes de uma escrita da CPU que
+// veio antes; as escritas da CPU levam o ciclo em que aconteceram, e uma
+// leitura do SMP anterior a elas ainda ve o valor antigo (smp.cpp).
 void AtlasCore::sync_apu() {
-    while (sys_.apu_debt > 0) sys_.apu_debt -= int64_t(smp_.step());
+    while (sys_.apu_debt >= int64_t(smp_.max_cycles())) sys_.apu_debt -= int64_t(smp_.step());
 }
 
 // ---------------------------------------------------------------- quadro

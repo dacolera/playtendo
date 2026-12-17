@@ -15,11 +15,12 @@ struct SmpState {
     uint8_t port_in[4] = {};    // escritos pela CPU ($2140-$2143), lidos em $F4-$F7
     uint8_t port_out[4] = {};   // escritos pelo SMP, lidos pela CPU
     uint8_t port_old[4] = {};   // valor anterior de cada porta de saida
+    uint8_t port_in_old[4] = {};  // valor anterior de cada porta de entrada
     uint8_t aux[2] = {};        // $F8/$F9
     uint8_t halted = 0, pad8_[4] = {};
     uint32_t divider = 0;       // divisor dos timers (8 kHz e 64 kHz)
     uint32_t port_time[4] = {}; // ciclo (32 bits baixos) em que cada porta de saida mudou
-    uint32_t pad32_ = 0;
+    uint32_t port_in_time[4] = {};  // ciclo do SMP em que a CPU escreveu cada porta de entrada
     uint64_t cycles = 0;
 };
 static_assert(std::has_unique_object_representations_v<SmpState>);
@@ -40,6 +41,11 @@ public:
     void power();
     void reset();
     unsigned step();   // uma instrucao; devolve os ciclos gastos
+    // Maximo de ciclos que a proxima instrucao pode gastar (desvio tomado).
+    unsigned max_cycles() const;
+    // Escrita da CPU numa porta de entrada no ciclo `now` do SMP. O SMP anda
+    // atras da CPU: uma leitura dele anterior a `now` ainda ve o valor antigo.
+    void cpu_write_port(unsigned i, uint8_t v, uint32_t now);
 
     SmpState s;
     uint8_t ram[0x10000];
