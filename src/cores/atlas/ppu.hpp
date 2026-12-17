@@ -1,0 +1,66 @@
+#pragma once
+// Atlas: PPU do SNES (5C77 + 5C78). Este arquivo cuida dos registradores
+// $2100-$213F, das memorias (VRAM, CGRAM, OAM) e dos contadores; o desenho
+// por dot fica em ppu_render.cpp.
+#include <cstdint>
+#include <type_traits>
+
+namespace playtendo::atlas {
+
+struct PpuRegs {
+    // $2100-$2133
+    uint8_t inidisp = 0x80, obsel = 0, bgmode = 0, mosaic = 0;
+    uint8_t bgsc[4] = {}, bgnba[2] = {};
+    uint8_t vmain = 0, m7sel = 0, cgadd_hi = 0, w12sel = 0, w34sel = 0, wobjsel = 0;
+    uint8_t wh[4] = {}, wbglog = 0, wobjlog = 0, tm = 0, ts = 0, tmw = 0, tsw = 0;
+    uint8_t cgwsel = 0, cgadsub = 0, setini = 0, pad0_ = 0;
+    uint16_t bghofs[4] = {}, bgvofs[4] = {};
+    uint16_t m7[6] = {};            // A B C D X Y
+    uint16_t m7hofs = 0, m7vofs = 0;
+    uint16_t vaddr = 0, vlatch = 0;  // endereco de palavra e buffer de leitura
+    uint16_t oamadd = 0, oamaddr = 0;  // recarga ($2102/03) e endereco interno (bytes)
+    uint16_t cgaddr = 0;             // endereco de byte na CGRAM
+    uint16_t coldata = 0;            // cor fixa BGR555
+    uint16_t hcount = 0, vcount = 0; // contadores travados ($213C/$213D)
+    uint8_t scroll_prev = 0, pad2_ = 0, m7_latch = 0, oam_latch = 0;
+    uint8_t cg_latch = 0, cg_flip = 0, h_flip = 0, v_flip = 0;
+    uint8_t ppu1_mdr = 0, ppu2_mdr = 0, counter_latched = 0, field = 0;
+    uint8_t time_over = 0, range_over = 0, pad1_[2] = {};
+};
+static_assert(std::is_trivially_copyable_v<PpuRegs> && std::has_unique_object_representations_v<PpuRegs>);
+
+struct PpuMem {
+    uint16_t vram[0x8000];
+    uint16_t cgram[256];
+    uint8_t oam[544];
+};
+
+class Ppu {
+public:
+    void power();
+    void reset();
+
+    // h e v: posicao atual do feixe (h em ciclos do relogio mestre).
+    uint8_t read(uint16_t reg, uint8_t cpu_mdr, uint16_t h, uint16_t v);
+    void write(uint16_t reg, uint8_t value, uint16_t h, uint16_t v);
+
+    void latch_counters(uint16_t h, uint16_t v);  // $2137 ou borda de WRIO
+    void vblank_start();                           // recarga do endereco da OAM
+    void set_pal(bool pal) { pal_ = pal; }
+    bool overscan() const { return r.setini & 0x04; }
+    bool interlace() const { return r.setini & 0x01; }
+    bool forced_blank() const { return r.inidisp & 0x80; }
+
+    PpuRegs r;
+    PpuMem m;
+    uint16_t vdisp_end = 225;  // primeira linha do vblank (225 ou 240)
+
+private:
+    uint16_t vram_translate(uint16_t a) const;
+    bool vram_access(uint16_t v) const { return forced_blank() || v >= vdisp_end; }
+    void vram_prefetch() { r.vlatch = m.vram[vram_translate(r.vaddr) & 0x7FFF]; }
+    uint16_t vram_step() const;
+    bool pal_ = false;
+};
+
+} // namespace playtendo::atlas
