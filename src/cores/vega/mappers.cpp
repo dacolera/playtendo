@@ -16,7 +16,9 @@ public:
 // ---------------------------------------------------------------- 1: MMC1 (SxROM)
 struct Mmc1State {
     uint8_t shift = 0x10, control = 0x0C, chr0 = 0, chr1 = 0, prg = 0;
-    uint8_t pad_[3] = {};
+    uint8_t nwc_stage = 0, irq_flag = 0;  // 105: inicializacao do timer e IRQ
+    uint8_t pad_[1] = {};
+    uint32_t counter = 0, pad2_ = 0;      // 105: contador de 30 bits
     uint64_t cycle = 0, last_write = ~0ull;
 };
 class Mmc1 final : public MapperWith<Mmc1State> {
@@ -25,9 +27,18 @@ public:
     void reset(bool) override {
         s_.shift = 0x10;
         s_.control |= 0x0C;
+        s_.nwc_stage = 0;  // 105: o primeiro bloco de 32 KB volta ate religar o timer
         update();
     }
-    void cpu_cycle() override { s_.cycle++; }
+    void cpu_cycle() override {
+        s_.cycle++;
+        // 105 (NES-EVENT): com I = 0 o contador sobe a cada ciclo e a IRQ fica
+        // ativa quando chega a 1D CBA0 0000... (chaves DIP em 0: $20000000).
+        if (info_.mapper == 105 && s_.nwc_stage == 2 && !(s_.chr0 & 0x10)) {
+            if (++s_.counter >= kNwcTarget) s_.irq_flag = 1;
+        }
+    }
+    bool irq() const override { return s_.irq_flag; }
     void cpu_write(uint16_t addr, uint8_t v) override {
         if (addr < 0x8000) {
             Mapper::cpu_write(addr, v);
@@ -50,7 +61,20 @@ public:
         s_.shift = 0x10;
         switch ((addr >> 13) & 3) {
         case 0: s_.control = value; break;
-        case 1: s_.chr0 = value; break;
+        case 1:
+            s_.chr0 = value;
+            if (info_.mapper == 105) {
+                // Timer: escrever I = 0 e depois I = 1 tira o cartucho do
+                // bloco inicial; I = 1 zera o contador e reconhece a IRQ.
+                if (value & 0x10) {
+                    if (s_.nwc_stage == 1) s_.nwc_stage = 2;
+                    s_.counter = 0;
+                    s_.irq_flag = 0;
+                } else if (s_.nwc_stage == 0) {
+                    s_.nwc_stage = 1;
+                }
+            }
+            break;
         case 2: s_.chr1 = value; break;
         case 3: s_.prg = value; break;
         }
@@ -62,6 +86,7 @@ private:
         static constexpr Mirroring kMir[4] = {Mirroring::SingleA, Mirroring::SingleB, Mirroring::Vertical,
                                               Mirroring::Horizontal};
         set_mirroring(kMir[s_.control & 3]);
+        if (info_.mapper == 105) return update_nwc();
         // SUROM/SXROM: bit 4 do registro de CHR escolhe a metade de 256 KB da PRG.
         const int outer = (prg_rom_.size() > 262144) ? (s_.chr0 & 0x10) : 0;
         const int bank = (s_.prg & 0x0F) | outer;
@@ -82,6 +107,21 @@ private:
         // ligado. Sem tabela de revisao, so placas com bateria (onde o bit
         // protege o save) respeitam o desligamento.
         base_.prg_ram_enabled = info_.battery ? !(s_.prg & 0x10) : 1;
+    }
+    // 105: dois chips de 128 KB. O = 0 escolhe 32 KB do primeiro pelo $A000;
+    // O = 1 usa o MMC1 normal no segundo. CHR RAM de 8 KB sem banco.
+    static constexpr uint32_t kNwcTarget = 0x20000000;
+    void update_nwc() {
+        set_chr8(0);
+        base_.prg_ram_enabled = !(s_.prg & 0x10);
+        if (s_.nwc_stage < 2) return set_prg32(0);
+        if (!(s_.chr0 & 0x08)) return set_prg32((s_.chr0 >> 1) & 3);
+        const int bank = 8 | (s_.prg & 7);
+        switch ((s_.control >> 2) & 3) {
+        case 0: case 1: set_prg32(bank >> 1); break;
+        case 2: set_prg16(0, 8); set_prg16(1, bank); break;
+        case 3: set_prg16(0, bank); set_prg16(1, 15); break;
+        }
     }
 };
 
@@ -574,7 +614,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
                                           std::span<const uint8_t> chr) {
     switch (info.mapper) {
     case 0: return std::make_unique<Nrom>(info, prg, chr);
-    case 1: return std::make_unique<Mmc1>(info, prg, chr);
+    case 1: case 105: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
     case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);

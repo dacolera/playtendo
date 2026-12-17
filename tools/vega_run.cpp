@@ -3,7 +3,8 @@
 // Uso: vega_run ROM [--frames N] [--png ARQ] [--blargg] [--hold BOTOES@QUADRO-QUADRO ...]
 //   --blargg  segue o protocolo das ROMs de teste ($6000 status, $6004 texto).
 //             Saida: 0 passou, 1 falhou, 2 tempo esgotado.
-//   --hold    ex.: --hold START@60-70 --hold A,RIGHT@100-400
+//   --hold    ex.: --hold START@60-70 --hold A,RIGHT@100-400 --hold P2:START@90-95
+//   --reset-at N  aperta o Reset no quadro N (pode repetir)
 //   --regs    imprime registradores da CPU e estado do DMC no fim
 //   --wav ARQ grava o audio (estereo, 16 bits, 48 kHz)
 //   --sweep   aperta Start/A em ciclos e classifica: ok, black, frozen, jam
@@ -33,7 +34,7 @@
 using namespace playtendo;
 
 namespace {
-struct Hold { uint32_t buttons; uint64_t from, to; };
+struct Hold { uint32_t buttons; uint64_t from, to; int port = 0; };
 
 uint32_t parse_buttons(const std::string& s) {
     static const struct { const char* name; uint32_t bit; } kMap[] = {
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
     bool sweep = false;
     bool state_check = false;
     std::vector<Hold> holds;
+    std::vector<uint64_t> resets;  // --reset-at N: botao Reset no quadro N
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -114,11 +116,14 @@ int main(int argc, char** argv) {
         else if (a == "--regs") regs = true;
         else if (a == "--sweep") sweep = true;
         else if (a == "--state-check") state_check = true;
+        else if (a == "--reset-at" && i + 1 < argc) resets.push_back(std::strtoull(argv[++i], nullptr, 10));
         else if (a == "--hold" && i + 1 < argc) {
-            const std::string h = argv[++i];
+            std::string h = argv[++i];
+            int port = 0;
+            if (h.rfind("P2:", 0) == 0) { port = 1; h = h.substr(3); }  // controle 2
             const auto at = h.find('@'), dash = h.find('-', at);
             holds.push_back({parse_buttons(h.substr(0, at)), std::strtoull(h.c_str() + at + 1, nullptr, 10),
-                             std::strtoull(h.c_str() + dash + 1, nullptr, 10)});
+                             std::strtoull(h.c_str() + dash + 1, nullptr, 10), port});
         }
     }
 
@@ -162,7 +167,7 @@ int main(int argc, char** argv) {
     auto input_for = [&](uint64_t fr) {
         InputFrame in;
         for (const auto& h : holds)
-            if (fr >= h.from && fr <= h.to) in.port[0].buttons |= h.buttons;
+            if (fr >= h.from && fr <= h.to) in.port[h.port].buttons |= h.buttons;
         if (sweep && fr >= 300 && fr % 300 < 6) in.port[0].buttons |= ((fr / 300) & 1) ? BTN_START : BTN_A;
         return in;
     };
@@ -170,6 +175,8 @@ int main(int argc, char** argv) {
     const uint64_t mid_frame = frames / 2;
     for (uint64_t fr = 0; fr < frames; ++fr) {
         if (state_check && fr == mid_frame) core.serialize(mid_state);
+        for (uint64_t r : resets)
+            if (r == fr) core.reset(false);
         core.run_frame(input_for(fr), true);
         if (sweep) {
             uint32_t sw, sh;
