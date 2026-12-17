@@ -68,6 +68,7 @@ add_library(playtendo_atlas STATIC
   src/cores/atlas/cart.cpp
   src/cores/atlas/cpu.cpp
   src/cores/atlas/gsu.cpp
+  src/cores/atlas/obc1.cpp
   src/cores/atlas/ppu.cpp
   src/cores/atlas/ppu_render.cpp
   src/cores/atlas/sa1.cpp

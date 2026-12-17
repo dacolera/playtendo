@@ -110,6 +110,7 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
         if (low >= 3) {
             const uint8_t family = info.chipset >> 4;
             info.coproc = family == 3 ? Coproc::Sa1 : family == 1 ? Coproc::Gsu : Coproc::Unsupported;
+            if (info.chipset == 0x25) info.coproc = Coproc::Obc1;
         }
         if (info.coproc == Coproc::Gsu) {
             // A RAM da GSU vem do header estendido ($FFBD); Star Fox nao tem

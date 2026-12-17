@@ -9,6 +9,7 @@
 #include "cpu.hpp"
 #include "dsp.hpp"
 #include "gsu.hpp"
+#include "obc1.hpp"
 #include "sa1.hpp"
 #include "smp.hpp"
 #include "ppu.hpp"
@@ -138,7 +139,8 @@ private:
     CartInfo cart_;
     Sa1 sa1_;
     Gsu gsu_;
-    bool sa1_on_ = false, gsu_on_ = false;
+    Obc1 obc1_;
+    bool sa1_on_ = false, gsu_on_ = false, obc1_on_ = false;
     uint8_t gsu_version() const;
     bool chip_on() const { return sa1_on_ || gsu_on_; }
     uint8_t chip_read(uint32_t addr) { return sa1_on_ ? sa1_.snes_read(addr, sys_.mdr) : gsu_.snes_read(addr, sys_.mdr); }
