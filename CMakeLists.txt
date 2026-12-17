@@ -62,6 +62,16 @@ add_library(playtendo_vega STATIC
 target_include_directories(playtendo_vega PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_vega PUBLIC playtendo_core_interface)
 
+# ---------------------------------------------------------------- Atlas (SNES)
+add_library(playtendo_atlas STATIC
+  src/cores/atlas/atlas_core.cpp
+  src/cores/atlas/cart.cpp
+  src/cores/atlas/cpu.cpp
+  src/cores/atlas/ppu.cpp
+)
+target_include_directories(playtendo_atlas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(playtendo_atlas PUBLIC playtendo_core_interface)
+
 # ---------------------------------------------------------------- ferramentas
 if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(romhash tools/romhash.cpp)
@@ -70,6 +80,9 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(vega_run tools/vega_run.cpp)
   target_include_directories(vega_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_link_libraries(vega_run PRIVATE playtendo_vega playtendo_database playtendo_nes_fixup)
+  add_executable(atlas_run tools/atlas_run.cpp)
+  target_include_directories(atlas_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_link_libraries(atlas_run PRIVATE playtendo_atlas playtendo_database)
   add_executable(vega_probe tools/vega_probe.cpp)
   target_include_directories(vega_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(vega_probe PRIVATE playtendo_vega playtendo_database)
@@ -91,6 +104,11 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
   add_test(NAME vega_nestest COMMAND test_vega_nestest)
   set_tests_properties(vega_nestest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_atlas_cputest tests/test_atlas_cputest.cpp)
+  target_link_libraries(test_atlas_cputest PRIVATE playtendo_atlas)
+  add_test(NAME atlas_cputest COMMAND test_atlas_cputest)
+  set_tests_properties(atlas_cputest PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(test_vega_unif tests/test_vega_unif.cpp)
   target_link_libraries(test_vega_unif PRIVATE playtendo_vega playtendo_database)
