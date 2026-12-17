@@ -70,10 +70,12 @@ public:
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
     uint8_t debug_read(uint32_t addr) { return peek(addr); }
     const CpuState& cpu_state() const { return cpu_.s; }
+    uint64_t instructions() const { return cpu_.instructions(); }
     const SystemState& sys_state() const { return sys_; }
     const Ppu& ppu() const { return ppu_; }
     const CartInfo& cart() const { return cart_; }
     const Smp& smp() const { return smp_; }
+    const Dsp& dsp() const { return dsp_; }
 
 private:
     // CpuBus
@@ -85,6 +87,7 @@ private:
     bool irq_sampled() const override { return sys_.irq_sampled; }
     void nmi_taken() override { sys_.nmi_pending = 0; sys_.nmi_sampled = 0; }
     bool wake_line() const override { return sys_.nmi_pending || sys_.timeup; }
+    uint32_t beam() const override { return (uint32_t(sys_.vcounter) << 16) | (sys_.hclock >> 2); }
 
     // SmpBus
     uint8_t dsp_read(uint8_t addr) override { return dsp_.read(addr); }

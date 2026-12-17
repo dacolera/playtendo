@@ -21,6 +21,8 @@ public:
     virtual void nmi_taken() = 0;
     // Algum pedido ativo agora (o WAI acorda com IRQ mesmo com I = 1).
     virtual bool wake_line() const = 0;
+    // Posicao do feixe para o trace: V nos 16 bits altos, H (dots) nos baixos.
+    virtual uint32_t beam() const { return 0; }
 
 protected:
     ~CpuBus() = default;

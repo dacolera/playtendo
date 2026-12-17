@@ -12,6 +12,12 @@ constexpr uint8_t kDmaLen[8] = {1, 2, 2, 4, 4, 4, 2, 4};
 constexpr uint8_t kDmaOff[8][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0, 0, 1, 1},
                                    {0, 1, 2, 3}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0, 0, 1, 1}};
 
+// Inicio do vblank visto pela CPU (flag de $4210 e linha de NMI), em clocks
+// mestre depois do inicio da linha. A documentacao so diz "no inicio do
+// vblank"; o valor foi calibrado pela corrida do Football Fury, que espera
+// o bit 7 de $4210 com o NMI ligado e so funciona se o LDA $4210 do laco
+// enxergar o flag antes de o NMI ser atendido (janela de 5 a 9 clocks).
+constexpr unsigned kNmiAt = 7;
 constexpr unsigned kRefreshAt = 536, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
 constexpr unsigned kAutoJoyLen = 4224;
 constexpr int kPpuLead = 16;
@@ -137,6 +143,7 @@ void AtlasCore::advance(unsigned clocks) {
         consider(kRefreshAt);
         consider(kHdmaAt);
         if (sys_.vcounter == 0) consider(kHdmaInitAt);
+        if (sys_.vcounter == ppu_.vdisp_end) consider(kNmiAt);
         const uint8_t irq_mode = (sys_.nmitimen >> 4) & 3;
         if (irq_mode) consider(irq_position());
         const unsigned step = std::min<unsigned>(clocks, unsigned(next - sys_.hclock));
@@ -152,6 +159,10 @@ void AtlasCore::advance(unsigned clocks) {
         if (sys_.hclock == kRefreshAt) clocks += kRefreshLen;  // CPU parada durante o refresh da DRAM
         if (sys_.hclock == kHdmaAt && sys_.vcounter < ppu_.vdisp_end) hdma_run();
         if (sys_.hclock == kHdmaInitAt && sys_.vcounter == 0) hdma_init();
+        if (sys_.hclock == kNmiAt && sys_.vcounter == ppu_.vdisp_end) {
+            sys_.rdnmi = 1;
+            update_nmi_line();
+        }
         if (irq_mode && sys_.hclock == irq_position()) {
             const bool fire = irq_mode == 1 || sys_.vcounter == sys_.vtime;
             if (fire) sys_.timeup = 1;
@@ -184,8 +195,6 @@ void AtlasCore::new_line() {
     if (sys_.vcounter == ppu_.vdisp_end) {
         ppu_.frame_end();
         ppu_.vblank_start();
-        sys_.rdnmi = 1;
-        update_nmi_line();
         if (sys_.nmitimen & 1) {
             autojoy_latch();
             sys_.autojoy_left = kAutoJoyLen;
@@ -327,7 +336,12 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
     if (reg < 0x40) return ppu_.read(reg, sys_.mdr, sys_.hclock, sys_.vcounter);
     if (reg < 0x80) {
         sync_apu();
-        return smp_.s.port_out[reg & 3];
+        // O SMP roda instrucoes inteiras e pode ter passado um pouco do
+        // instante atual: uma escrita dele que ainda esta no futuro nao e vista.
+        const unsigned i = reg & 3;
+        const uint32_t now = uint32_t(int64_t(smp_.s.cycles) + sys_.apu_debt);
+        if (int32_t(smp_.s.port_time[i] - now) > 0) return smp_.s.port_old[i];
+        return smp_.s.port_out[i];
     }
     if (reg == 0x80) {
         const uint8_t v = wram_[sys_.wram_addr];

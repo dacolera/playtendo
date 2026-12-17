@@ -131,7 +131,11 @@ void Smp::io_write(uint16_t addr, uint8_t v) {
         break;
     case 0xF2: s.dsp_addr = v; break;
     case 0xF3: if (!(s.dsp_addr & 0x80)) bus_.dsp_write(s.dsp_addr, v); break;
-    case 0xF4: case 0xF5: case 0xF6: case 0xF7: s.port_out[addr - 0xF4] = v; break;
+    case 0xF4: case 0xF5: case 0xF6: case 0xF7:
+        s.port_old[addr - 0xF4] = s.port_out[addr - 0xF4];
+        s.port_out[addr - 0xF4] = v;
+        s.port_time[addr - 0xF4] = uint32_t(s.cycles);
+        break;
     case 0xF8: case 0xF9: s.aux[addr - 0xF8] = v; break;
     case 0xFA: case 0xFB: case 0xFC: s.timer_target[addr - 0xFA] = v; break;
     default: break;

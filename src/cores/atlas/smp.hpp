@@ -14,9 +14,12 @@ struct SmpState {
     uint8_t timer_target[3] = {}, timer_stage2[3] = {}, timer_out[3] = {};
     uint8_t port_in[4] = {};    // escritos pela CPU ($2140-$2143), lidos em $F4-$F7
     uint8_t port_out[4] = {};   // escritos pelo SMP, lidos pela CPU
+    uint8_t port_old[4] = {};   // valor anterior de cada porta de saida
     uint8_t aux[2] = {};        // $F8/$F9
-    uint8_t halted = 0;
-    uint32_t divider = 0, pad_ = 0;  // divisor dos timers (8 kHz e 64 kHz)
+    uint8_t halted = 0, pad8_[4] = {};
+    uint32_t divider = 0;       // divisor dos timers (8 kHz e 64 kHz)
+    uint32_t port_time[4] = {}; // ciclo (32 bits baixos) em que cada porta de saida mudou
+    uint32_t pad32_ = 0;
     uint64_t cycles = 0;
 };
 static_assert(std::has_unique_object_representations_v<SmpState>);
