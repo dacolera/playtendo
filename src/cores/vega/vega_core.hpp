@@ -116,7 +116,8 @@ private:
     void bus_write(uint16_t addr, uint8_t value);
     void run_oam_dma(uint16_t halted_addr);
     void run_dmc_dma(uint16_t halted_addr);
-    void dmc_get_cycle();
+    void dmc_get_cycle(uint16_t halted_addr);
+    uint8_t dma_read(uint16_t addr, uint16_t halted_addr, bool oam);
     void latch_pads();
 
     Cpu cpu_;

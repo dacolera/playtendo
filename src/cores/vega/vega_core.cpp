@@ -273,6 +273,27 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
     }
 }
 
+// Leitura feita por uma DMA. Os registradores do 2A03 decodificam A15-A5 da
+// CPU (parada no endereco que ia ler) e A4-A0 da DMA: so com a CPU em
+// $4000-$401F eles respondem, e entao em qualquer endereco da DMA cujos bits
+// baixos apontem para eles. Num controle o conflito poe no barramento os bits
+// 7-5 da memoria e os baixos da porta. $4015 e interno ao chip: o barramento
+// externo fica com a memoria, mas o registrador da DMA de OAM pega o status
+// (e o devolve ao barramento na escrita em $2004).
+uint8_t VegaCore::dma_read(uint16_t addr, uint16_t halted_addr, bool oam) {
+    const bool active = (halted_addr & 0xFFE0) == 0x4000;
+    const bool in_regs = (addr & 0xFFE0) == 0x4000;
+    if (!active) return in_regs ? sys_.open_bus : bus_read(addr);
+    const uint16_t reg = uint16_t(0x4000 | (addr & 0x1F));
+    if (reg != 0x4015 && reg != 0x4016 && reg != 0x4017) return in_regs ? sys_.open_bus : bus_read(addr);
+    const uint8_t r = bus_read(reg);
+    if (in_regs) return r;
+    const uint8_t m = bus_read(addr);
+    if (reg == 0x4015) return oam ? r : m;
+    sys_.open_bus = uint8_t((m & 0xE0) | (r & 0x1F));
+    return sys_.open_bus;
+}
+
 void VegaCore::run_oam_dma(uint16_t halted_addr) {
     dma_count_++;
     sys_.oam_dma_pending = 0;
@@ -291,7 +312,7 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
         const bool get = !(sys_.cpu_cycle & 1);
         const bool dmc_new = sys_.dmc_dma_pending && dmc == 0;
         if (dmc == 2 && get) {
-            dmc_get_cycle();
+            dmc_get_cycle(halted_addr);
             dmc = 0;
             continue;
         }
@@ -299,6 +320,7 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
         if (!oam_left && dmc == 0 && !dmc_new) break;
         if (halted && oam_left && !get && have) {
             begin_cycle(false);
+            sys_.open_bus = v;  // a escrita em $2004 dirige o barramento
             ppu_.write_oam_dma(v);
             end_cycle(false);
             have = false;
@@ -306,7 +328,7 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
         } else {
             begin_cycle(true);
             if (halted && oam_left && get && !have) {
-                v = bus_read(uint16_t(base | i));
+                v = dma_read(uint16_t(base | i), halted_addr, true);
                 have = true;
             } else {
                 bus_read(halted_addr);  // parada, alinhamento ou ciclo do DMC
@@ -319,14 +341,15 @@ void VegaCore::run_oam_dma(uint16_t halted_addr) {
     }
 }
 
-void VegaCore::dmc_get_cycle() {
+void VegaCore::dmc_get_cycle(uint16_t halted_addr) {
     sys_.dmc_dma_pending = 0;
     if (apu_.dmc_dma_aborted()) {
         apu_.dmc_dma_cancel();
         return;
     }
+    const uint16_t addr = apu_.dmc_dma_addr();
     begin_cycle(true);
-    const uint8_t v = bus_read(apu_.dmc_dma_addr());
+    const uint8_t v = dma_read(addr, halted_addr, false);
     end_cycle(true);
     apu_.dmc_dma_complete(v);
 }
@@ -355,7 +378,7 @@ void VegaCore::run_dmc_dma(uint16_t halted_addr) {
         bus_read(halted_addr);
         end_cycle(true);
     }
-    dmc_get_cycle();
+    dmc_get_cycle(halted_addr);
 }
 
 void VegaCore::trace_line() {
