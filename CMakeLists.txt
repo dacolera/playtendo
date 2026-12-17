@@ -67,7 +67,9 @@ add_library(playtendo_atlas STATIC
   src/cores/atlas/atlas_core.cpp
   src/cores/atlas/cart.cpp
   src/cores/atlas/cpu.cpp
+  src/cores/atlas/arm.cpp
   src/cores/atlas/cx4.cpp
+  src/cores/atlas/st018.cpp
   src/cores/atlas/sdd1.cpp
   src/cores/atlas/gsu.cpp
   src/cores/atlas/obc1.cpp
@@ -118,6 +120,11 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_atlas_cputest PRIVATE playtendo_atlas)
   add_test(NAME atlas_cputest COMMAND test_atlas_cputest)
   set_tests_properties(atlas_cputest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_atlas_st018 tests/test_atlas_st018.cpp)
+  target_link_libraries(test_atlas_st018 PRIVATE playtendo_atlas)
+  add_test(NAME atlas_st018 COMMAND test_atlas_st018)
+  set_tests_properties(atlas_st018 PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test_atlas_dsp tests/test_atlas_dsp.cpp)
   target_link_libraries(test_atlas_dsp PRIVATE playtendo_atlas)
   add_test(NAME atlas_dsp COMMAND test_atlas_dsp)

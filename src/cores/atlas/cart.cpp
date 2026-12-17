@@ -128,6 +128,8 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
                     info.sram_size = 0x1000;
                     info.battery = true;
                 }
+                // Subtipo $02: ST018 (ARM).
+                else if (rom[b + 0x0F] == 0x02 && (low == 5 || low == 6 || low == 9)) info.coproc = Coproc::St018;
                 else if (low == 3 || low == 5 || low == 6 || low == 9) info.coproc = Coproc::Unsupported;
                 break;
             default: break;
