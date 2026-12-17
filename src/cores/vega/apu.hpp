@@ -55,7 +55,8 @@ struct ApuState {
     // Mudancas feitas no mesmo ciclo de um clock de meio quadro (ver write).
     uint8_t len_reload_pending[4] = {}, len_reload_value[4] = {};
     uint8_t halt_pending[4] = {}, halt_value[4] = {};
-    uint8_t pad1_[5] = {};
+    uint8_t fc_irq_clear = 0;     // leitura de $4015: limpa o flag no proximo ciclo get
+    uint8_t pad1_[4] = {};
     // Saida: media por amostra + filtros do circuito de saida do console.
     double acc = 0.0;
     uint32_t acc_count = 0;
@@ -99,7 +100,7 @@ public:
     void write(uint16_t addr, uint8_t v);
     uint8_t read_status(uint8_t open_bus);  // $4015
     uint8_t peek_status() const;
-    bool irq() const { return st_.fc_irq || st_.dmc.irq_flag; }
+    bool irq() const { return (st_.fc_irq && !st_.fc_irq_inhibit) || st_.dmc.irq_flag; }
 
     // DMA do DMC: endereco a buscar e entrega do byte lido.
     uint16_t dmc_dma_addr() const { return st_.dmc.cur_addr; }

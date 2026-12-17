@@ -249,8 +249,10 @@ void Cpu::branch(bool cond) {
 
 void Cpu::store_unstable(uint16_t base, uint8_t idx, uint8_t value) {
     const uint16_t eff = uint16_t(base + idx);
+    const uint32_t dmas = bus_.dma_count();
     read(uint16_t((base & 0xFF00) | (eff & 0x00FF)));
-    const uint8_t v = uint8_t(value & ((base >> 8) + 1));
+    // Com uma DMA parando a CPU antes da escrita, o byte alto nao entra no AND.
+    const uint8_t v = bus_.dma_count() != dmas ? value : uint8_t(value & ((base >> 8) + 1));
     uint16_t addr = eff;
     if ((base ^ eff) & 0xFF00) addr = uint16_t((v << 8) | (eff & 0x00FF));
     write(addr, v);

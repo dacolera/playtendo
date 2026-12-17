@@ -238,7 +238,7 @@ uint8_t Apu::peek_status() const {
 
 uint8_t Apu::read_status(uint8_t open_bus) {
     const uint8_t r = uint8_t(peek_status() | (open_bus & 0x20));
-    st_.fc_irq = 0;
+    st_.fc_irq_clear = 1;
     return r;
 }
 
@@ -388,6 +388,11 @@ void Apu::dmc_dma_complete(uint8_t value) {
 void Apu::tick(double expansion) {
     // Frame counter.
     bool q = false, h = false;
+    // O flag lido em $4015 so cai na passagem de put para get.
+    if (st_.fc_irq_clear && !st_.odd_cycle) {
+        st_.fc_irq_clear = 0;
+        st_.fc_irq = 0;
+    }
     if (st_.fc_pending && --st_.fc_pending_delay == 0) {
         st_.fc_pending = 0;
         st_.fc_mode5 = st_.fc_pending_value >> 7;
@@ -399,9 +404,12 @@ void Apu::tick(double expansion) {
         if (c == tt_->step1 || c == tt_->step3) q = true;
         else if (c == tt_->step2) q = h = true;
         else if (!st_.fc_mode5) {
-            if (c == tt_->step4a) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
-            else if (c == tt_->step4b) { q = h = true; if (!st_.fc_irq_inhibit) st_.fc_irq = 1; }
-            else if (c == tt_->step4c) { if (!st_.fc_irq_inhibit) st_.fc_irq = 1; st_.fc_cycle = 0; }
+            // O sequenciador liga o flag nos dois primeiros ciclos mesmo com a
+            // supressao ativa (ela so o derruba no terceiro); a linha de IRQ
+            // respeita a supressao.
+            if (c == tt_->step4a) st_.fc_irq = 1;
+            else if (c == tt_->step4b) { q = h = true; st_.fc_irq = 1; }
+            else if (c == tt_->step4c) { st_.fc_irq = !st_.fc_irq_inhibit; st_.fc_cycle = 0; }
         } else {
             if (c == tt_->step5) q = h = true;
             else if (c == tt_->step5_end) st_.fc_cycle = 0;

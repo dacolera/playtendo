@@ -22,13 +22,15 @@ struct SystemState {
     uint8_t oam_dma_pending = 0;
     uint8_t dmc_dma_pending = 0;
     uint8_t apu_ticked = 0;      // APU ja avancou no ciclo atual
-    uint8_t pad0_[4] = {};
+    uint8_t pad_last_bit[2] = {}; // bit devolvido na ultima leitura de cada porta
+    uint8_t pad0_[2] = {};
     uint64_t pad_last_read[2] = {~0ull, ~0ull};
     uint8_t oam_dma_page = 0;
     uint8_t pad_strobe = 0;
     uint8_t pad_shift[2] = {};
     uint8_t pad_latched[2] = {};
-    uint8_t pad1_[2] = {};
+    uint8_t pad_out = 0;         // bit 0 escrito em $4016, ainda nao visto na saida OUT0
+    uint8_t pad1_ = 0;
 };
 
 // Contadores para ferramentas (deteccao de placa em dumps sem header).
@@ -92,6 +94,7 @@ private:
     void cpu_write(uint16_t addr, uint8_t value) override;
     bool nmi_line() const override { return ppu_.nmi_line(); }
     bool irq_line() const override;
+    uint32_t dma_count() const override { return dma_count_; }
     // PpuBus
     uint8_t ppu_read(uint16_t addr) override { return mapper_->ppu_read(addr); }
     void ppu_write(uint16_t addr, uint8_t value) override {
@@ -103,6 +106,7 @@ private:
     void request_dmc_dma() override { sys_.dmc_dma_pending = 1; }
 
     ProbeStats probe_;
+    uint32_t dma_count_ = 0; // fora do estado: so compara dentro de uma instrucao
 
     void apu_step();
     void begin_cycle(bool read);

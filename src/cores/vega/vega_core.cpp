@@ -164,6 +164,11 @@ void VegaCore::begin_cycle(bool read) {
 void VegaCore::end_cycle(bool read) {
     sys_.master_clock += cpu_div_ - (read ? read_phase_ : write_phase_);
     run_ppu_until(sys_.master_clock);
+    // Fim de um ciclo put (os gets da DMA caem nos ciclos pares).
+    if (!(sys_.cpu_cycle & 1) && (sys_.pad_out || sys_.pad_strobe)) {
+        latch_pads();
+        sys_.pad_strobe = sys_.pad_out;
+    }
     sys_.cpu_cycle++;
     sys_.apu_ticked = 0;
     mapper_->cpu_cycle();
@@ -202,19 +207,20 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
             uint8_t bit;
             if (sys_.pad_strobe) {
                 bit = sys_.pad_latched[port] & 1;
+            } else if (sys_.pad_last_read[port] + 1 == sys_.cpu_cycle) {
+                // O /OE fica baixo em leituras de ciclos seguidos (DMA ou
+                // instrucao que le duas vezes): uma borda so, o mesmo bit.
+                bit = sys_.pad_last_bit[port];
             } else {
                 bit = sys_.pad_shift[port] & 1;
-                // O registro anda na borda do /OE: leituras em ciclos seguidos
-                // (DMA repetindo a leitura) contam uma vez so.
-                if (sys_.pad_last_read[port] + 1 != sys_.cpu_cycle)
-                    sys_.pad_shift[port] = uint8_t((sys_.pad_shift[port] >> 1) | 0x80);
+                sys_.pad_shift[port] = uint8_t((sys_.pad_shift[port] >> 1) | 0x80);
             }
+            sys_.pad_last_bit[port] = bit;
             sys_.pad_last_read[port] = sys_.cpu_cycle;
             v = uint8_t((sys_.open_bus & 0xE0) | bit);
         } else if (addr == 0x4015) {
-            v = apu_.read_status(sys_.open_bus);
-            sys_.open_bus = uint8_t((sys_.open_bus & 0x20) | (v & ~0x20)); // $4015 nao carrega o barramento
-            return v;
+            // $4015 e interno ao 2A03: o valor nao passa pelo barramento externo.
+            return apu_.read_status(sys_.open_bus);
         }
     } else {
         if (addr >= 0x6000 && addr < 0x8000) probe_.wram_reads++;
@@ -256,9 +262,8 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
             sys_.oam_dma_page = value;
             sys_.oam_dma_pending = 1;
         } else if (addr == 0x4016) {
-            const uint8_t strobe = value & 1;
-            if (strobe || sys_.pad_strobe) latch_pads();
-            sys_.pad_strobe = strobe;
+            // A saida OUT0 so copia o registrador no fim de um ciclo put.
+            sys_.pad_out = value & 1;
         } else if (addr <= 0x4013 || addr == 0x4015 || addr == 0x4017) {
             apu_.write(addr, value);
         }
@@ -269,6 +274,7 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
 }
 
 void VegaCore::run_oam_dma(uint16_t halted_addr) {
+    dma_count_++;
     sys_.oam_dma_pending = 0;
     // Ciclo de parada: a CPU repete a leitura que ia fazer.
     begin_cycle(true);
@@ -308,6 +314,7 @@ void VegaCore::dmc_get_cycle() {
 }
 
 void VegaCore::run_dmc_dma(uint16_t halted_addr) {
+    dma_count_++;
     // Parada + ciclo falso, ambos repetindo a leitura da CPU (efeito colateral
     // em $4016 e $2007, como no console), alinhamento e a leitura da amostra.
     begin_cycle(true);
