@@ -4,6 +4,11 @@
 //   --frames N        quadros a executar (padrao 600)
 //   --png ARQ         grava a imagem final
 //   --wav ARQ         grava o audio (estereo, 16 bits, 32 kHz)
+//   --aram ADDR:LEN   despeja a RAM do SMP (hex)
+//   --dsp             imprime os 128 registradores do DSP no fim
+//   --ppu             imprime os registradores da PPU no fim
+//   --sweep           aperta Start/A em ciclos e classifica: ok, black, frozen,
+//                     copro (cartucho com coprocessador ainda sem suporte)
 //   --hold BOTOES@INI-FIM  ex.: --hold START@60-70 --hold P2:A,RIGHT@100-400
 //   --regs            imprime registradores da CPU e contadores no fim
 //   --dump ADDR:LEN   imprime memoria da CPU (hex, enderecos de 24 bits) sem efeito colateral
@@ -64,17 +69,21 @@ int main(int argc, char** argv) {
     }
     uint64_t frames = 600;
     std::string png, wav;
+    bool sweep = false, ppu_regs = false, dsp_regs = false;
     std::vector<int16_t> audio;
     bool text = false, regs = false, info = false, state_check = false;
     int ram_init = -1;
     uint64_t trace_from = 0, trace_count = 0;
-    std::vector<std::pair<unsigned, unsigned>> dumps;
+    std::vector<std::pair<unsigned, unsigned>> dumps, aram_dumps;
     std::vector<Hold> holds;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--png" && i + 1 < argc) png = argv[++i];
         else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
+        else if (a == "--sweep") sweep = true;
+        else if (a == "--ppu") ppu_regs = true;
+        else if (a == "--dsp") dsp_regs = true;
         else if (a == "--text") text = true;
         else if (a == "--regs") regs = true;
         else if (a == "--info") info = true;
@@ -90,6 +99,11 @@ int main(int argc, char** argv) {
             const auto colon = d.find(':');
             dumps.push_back({unsigned(std::strtoul(d.c_str(), nullptr, 16)),
                              colon == std::string::npos ? 16u : unsigned(std::strtoul(d.c_str() + colon + 1, nullptr, 16))});
+        } else if (a == "--aram" && i + 1 < argc) {
+            const std::string d = argv[++i];
+            const auto colon = d.find(':');
+            aram_dumps.push_back({unsigned(std::strtoul(d.c_str(), nullptr, 16)),
+                                  colon == std::string::npos ? 16u : unsigned(std::strtoul(d.c_str() + colon + 1, nullptr, 16))});
         } else if (a == "--hold" && i + 1 < argc) {
             std::string h = argv[++i];
             int port = 0;
@@ -120,13 +134,24 @@ int main(int argc, char** argv) {
         InputFrame in;
         for (const auto& h : holds)
             if (fr >= h.from && fr <= h.to) in.port[size_t(h.port)].buttons |= h.buttons;
+        if (sweep && fr >= 300 && fr % 300 < 6) in.port[0].buttons |= ((fr / 300) & 1) ? BTN_START : BTN_A;
         return in;
     };
     std::vector<uint8_t> mid(state_check ? core.state_size() : 0), end_a, end_b;
+    uint64_t still = 0;
+    uint32_t last_crc = 0;
     const uint64_t mid_frame = frames / 2;
     for (uint64_t fr = 0; fr < frames; ++fr) {
         if (state_check && fr == mid_frame) core.serialize(mid);
         core.run_frame(input_for(fr), true);
+        if (sweep) {
+            uint32_t w, h;
+            const uint32_t* fb = core.get_framebuffer(w, h);
+            uint32_t crc = 2166136261u;
+            for (size_t i = 0; i < size_t(w) * h; ++i) crc = (crc ^ fb[i]) * 16777619u;
+            still = (crc == last_crc) ? still + 1 : 0;
+            last_crc = crc;
+        }
         if (!wav.empty()) {
             const auto s2 = core.get_audio_samples();
             audio.insert(audio.end(), s2.begin(), s2.end());
@@ -147,6 +172,23 @@ int main(int argc, char** argv) {
             std::fclose(wf);
         }
     }
+    if (sweep) {
+        uint32_t w, h;
+        const uint32_t* fb = core.get_framebuffer(w, h);
+        uint32_t colors[3] = {fb[0], 0, 0};
+        int ncolors = 1;
+        for (size_t i = 0; i < size_t(w) * h && ncolors < 3; ++i) {
+            bool seen = false;
+            for (int k = 0; k < ncolors; ++k) seen |= colors[k] == fb[i];
+            if (!seen) colors[ncolors++] = fb[i];
+        }
+        const uint8_t chip = core.cart().chipset;
+        const char* status = "ok";
+        if ((chip & 0x0F) >= 3) status = "copro";
+        else if (ncolors == 1 && still >= 600) status = "black";
+        else if (still >= 1800) status = "frozen";
+        std::printf("SWEEP status=%s still=%llu colors=%d chip=%02X\n", status, (unsigned long long)still, ncolors, chip);
+    }
     if (state_check) {
         end_a.resize(core.state_size());
         core.serialize(end_a);
@@ -157,12 +199,42 @@ int main(int argc, char** argv) {
         std::printf("STATECHECK %s\n", end_a == end_b ? "ok" : "DIFERENTE");
     }
 
+    if (dsp_regs) {
+        for (int row = 0; row < 8; ++row) {
+            std::printf("DSP %X0:", row);
+            for (int k = 0; k < 16; ++k) std::printf(" %02X", core.dsp().read(uint8_t(row * 16 + k)));
+            std::printf("\n");
+        }
+    }
+    if (ppu_regs) {
+        const auto& r = core.ppu().r;
+        std::printf("INIDISP:%02X BGMODE:%02X MOSAIC:%02X TM:%02X TS:%02X TMW:%02X TSW:%02X SETINI:%02X OBSEL:%02X\n",
+                    r.inidisp, r.bgmode, r.mosaic, r.tm, r.ts, r.tmw, r.tsw, r.setini, r.obsel);
+        std::printf("BGSC:%02X %02X %02X %02X NBA:%02X %02X CGWSEL:%02X CGADSUB:%02X COLDATA:%04X\n", r.bgsc[0],
+                    r.bgsc[1], r.bgsc[2], r.bgsc[3], r.bgnba[0], r.bgnba[1], r.cgwsel, r.cgadsub, r.coldata);
+        std::printf("W12SEL:%02X W34SEL:%02X WOBJSEL:%02X WH:%02X %02X %02X %02X WBGLOG:%02X WOBJLOG:%02X\n", r.w12sel,
+                    r.w34sel, r.wobjsel, r.wh[0], r.wh[1], r.wh[2], r.wh[3], r.wbglog, r.wobjlog);
+        std::printf("HOFS:%03X %03X %03X %03X VOFS:%03X %03X %03X %03X CGRAM0:%04X\n", r.bghofs[0], r.bghofs[1],
+                    r.bghofs[2], r.bghofs[3], r.bgvofs[0], r.bgvofs[1], r.bgvofs[2], r.bgvofs[3], core.ppu().m.cgram[0]);
+    }
     if (regs) {
         const auto& s = core.cpu_state();
         const auto& y = core.sys_state();
-        std::printf("PC:%02X:%04X A:%04X X:%04X Y:%04X S:%04X D:%04X DB:%02X P:%02X E:%d | V:%u H:%u ciclos:%llu\n",
+        std::printf("PC:%02X:%04X A:%04X X:%04X Y:%04X S:%04X D:%04X DB:%02X P:%02X E:%d | V:%u H:%u ciclos:%llu instrucoes:%llu\n",
                     s.pbr, s.pc, s.a, s.x, s.y, s.s, s.d, s.dbr, s.p, s.e, y.vcounter, y.hclock,
-                    static_cast<unsigned long long>(y.cpu_cycles));
+                    static_cast<unsigned long long>(y.cpu_cycles),
+                    static_cast<unsigned long long>(core.instructions()));
+        const auto& m = core.smp().s;
+        std::printf("SMP PC:%04X A:%02X X:%02X Y:%02X SP:%02X PSW:%02X in:%02X %02X %02X %02X out:%02X %02X %02X %02X ctrl:%02X\n",
+                    m.pc, m.a, m.x, m.y, m.sp, m.psw, m.port_in[0], m.port_in[1], m.port_in[2], m.port_in[3],
+                    m.port_out[0], m.port_out[1], m.port_out[2], m.port_out[3], m.control);
+    }
+    for (const auto& d : aram_dumps) {
+        for (unsigned off = 0; off < d.second; off += 16) {
+            std::printf("A%04X:", (d.first + off) & 0xFFFF);
+            for (unsigned k = off; k < d.second && k < off + 16; ++k) std::printf(" %02X", core.smp().ram[(d.first + k) & 0xFFFF]);
+            std::printf("\n");
+        }
     }
     for (const auto& d : dumps) {
         for (unsigned off = 0; off < d.second; off += 16) {

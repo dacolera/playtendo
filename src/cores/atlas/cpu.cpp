@@ -444,10 +444,11 @@ void Cpu::step() {
 
 void Cpu::trace() {
     const uint32_t pc = (uint32_t(s.pbr) << 16) | s.pc;
-    std::fprintf(trace_out_, "%02X:%04X  %02X %02X %02X %02X  A:%04X X:%04X Y:%04X S:%04X D:%04X DB:%02X P:%02X%s\n",
+    const uint32_t b = bus_.beam();
+    std::fprintf(trace_out_, "%02X:%04X  %02X %02X %02X %02X  A:%04X X:%04X Y:%04X S:%04X D:%04X DB:%02X P:%02X V:%03u H:%03u%s\n",
                  s.pbr, s.pc, bus_.peek(pc), bus_.peek((pc & 0xFF0000) | ((pc + 1) & 0xFFFF)),
                  bus_.peek((pc & 0xFF0000) | ((pc + 2) & 0xFFFF)), bus_.peek((pc & 0xFF0000) | ((pc + 3) & 0xFFFF)),
-                 s.a, s.x, s.y, s.s, s.d, s.dbr, s.p, s.e ? " E" : "");
+                 s.a, s.x, s.y, s.s, s.d, s.dbr, s.p, b >> 16, b & 0xFFFF, s.e ? " E" : "");
 }
 
 void Cpu::exec(uint8_t op) {
