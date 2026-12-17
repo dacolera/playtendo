@@ -3,6 +3,7 @@
 // Uso: atlas_run ROM [opcoes]
 //   --frames N        quadros a executar (padrao 600)
 //   --png ARQ         grava a imagem final
+//   --wav ARQ         grava o audio (estereo, 16 bits, 32 kHz)
 //   --hold BOTOES@INI-FIM  ex.: --hold START@60-70 --hold P2:A,RIGHT@100-400
 //   --regs            imprime registradores da CPU e contadores no fim
 //   --dump ADDR:LEN   imprime memoria da CPU (hex, enderecos de 24 bits) sem efeito colateral
@@ -62,7 +63,8 @@ int main(int argc, char** argv) {
         return 64;
     }
     uint64_t frames = 600;
-    std::string png;
+    std::string png, wav;
+    std::vector<int16_t> audio;
     bool text = false, regs = false, info = false, state_check = false;
     int ram_init = -1;
     uint64_t trace_from = 0, trace_count = 0;
@@ -72,6 +74,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--png" && i + 1 < argc) png = argv[++i];
+        else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
         else if (a == "--text") text = true;
         else if (a == "--regs") regs = true;
         else if (a == "--info") info = true;
@@ -124,6 +127,25 @@ int main(int argc, char** argv) {
     for (uint64_t fr = 0; fr < frames; ++fr) {
         if (state_check && fr == mid_frame) core.serialize(mid);
         core.run_frame(input_for(fr), true);
+        if (!wav.empty()) {
+            const auto s2 = core.get_audio_samples();
+            audio.insert(audio.end(), s2.begin(), s2.end());
+        }
+    }
+    if (!wav.empty()) {
+        if (FILE* wf = std::fopen(wav.c_str(), "wb")) {
+            const uint32_t data = uint32_t(audio.size() * 2), rate = 32000;
+            auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, wf); };
+            auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, wf); };
+            std::fwrite("RIFF", 1, 4, wf);
+            u32(36 + data);
+            std::fwrite("WAVEfmt ", 1, 8, wf);
+            u32(16); u16(1); u16(2); u32(rate); u32(rate * 4); u16(4); u16(16);
+            std::fwrite("data", 1, 4, wf);
+            u32(data);
+            std::fwrite(audio.data(), 2, audio.size(), wf);
+            std::fclose(wf);
+        }
     }
     if (state_check) {
         end_a.resize(core.state_size());
