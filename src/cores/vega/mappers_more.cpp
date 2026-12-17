@@ -757,6 +757,151 @@ public:
     }
 };
 
+
+// ---------------------------------------------------------------- 83: Cony/Yoko
+// Base de PRG em $8000, modo em $8100 (C D 6 PP . NN), contador de IRQ de
+// 16 bits em $8200/$8201, quatro bancos de 8 KB em $8300-$8303 ($6000 pelo
+// quarto), oito de CHR em $8310-$8317 e a fonte da IRQ em $8318. O 83.1
+// (CHR de 512 KB) usa so os registros 0, 1, 6 e 7 como bancos de 2 KB.
+struct M83State {
+    uint8_t base = 0, mode = 0, src = 0, irq_enabled = 0, irq_flag = 0, a12 = 0;
+    uint8_t prg[4] = {};
+    uint8_t chr[8] = {};
+    uint8_t scratch[4] = {};
+    uint16_t counter = 0;
+};
+class M83 final : public MapperWith<M83State> {
+public:
+    M83(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        wide_chr_ = info_.submapper == 1 || (info_.submapper == 0 && chr_.size() >= 512 * 1024);
+        update();
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if ((addr & 0xF100) == 0x5000) return uint8_t(open_bus & 0xFC);  // jumpers em 0
+        if ((addr & 0xF100) == 0x5100) return s_.scratch[addr & 3];
+        if (addr >= 0x6000 && addr < 0x8000 && (s_.mode & 0x20)) {
+            const size_t banks = prg_rom_.size() / 8192;
+            return prg_rom_[(size_t(outer8() | (s_.prg[3] & 0x1F)) % banks) * 8192 + (addr & 0x1FFF)];
+        }
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    uint8_t peek(uint16_t addr) override { return cpu_read(addr, 0); }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if ((addr & 0xF100) == 0x5100) { s_.scratch[addr & 3] = v; return; }
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        if ((addr & 0x8300) == 0x8000) s_.base = v;
+        else if ((addr & 0x8300) == 0x8100) s_.mode = v;
+        else if ((addr & 0x8301) == 0x8200) { s_.counter = uint16_t((s_.counter & 0xFF00) | v); s_.irq_flag = 0; }
+        else if ((addr & 0x8301) == 0x8201) {
+            s_.counter = uint16_t((s_.counter & 0x00FF) | (v << 8));
+            if (s_.mode & 0x80) s_.irq_enabled = 1;
+        } else if ((addr & 0x8310) == 0x8300) s_.prg[addr & 3] = v;
+        else if ((addr & 0x8318) == 0x8310) s_.chr[addr & 7] = v;
+        else if ((addr & 0x8318) == 0x8318) s_.src = v;
+        update();
+    }
+    void cpu_cycle() override {
+        if (!s_.src) clock();
+    }
+    void ppu_addr(uint16_t addr) override {
+        const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
+        if (a12 && !s_.a12 && s_.src) clock();  // A12 sem filtro
+        s_.a12 = a12;
+    }
+    bool irq() const override { return s_.irq_flag; }
+
+private:
+    int outer8() const { return (s_.base >> 4) << 5; }  // A18 e acima, em bancos de 8 KB
+    void clock() {
+        if (!s_.irq_enabled || s_.counter == 0) return;
+        s_.counter = uint16_t(s_.counter + ((s_.mode & 0x40) ? -1 : 1));
+        if (s_.counter == 0) {
+            s_.irq_enabled = 0;
+            s_.irq_flag = 1;
+        }
+    }
+    void update() {
+        switch ((s_.mode >> 3) & 3) {
+        case 0:  // UxROM: $C000 com A17-A14 em 1
+            set_prg16(0, s_.base);
+            set_prg16(1, s_.base | 0x0F);
+            break;
+        case 1:  // NROM-128
+            set_prg16(0, s_.base);
+            set_prg16(1, s_.base);
+            break;
+        default:
+            for (int i = 0; i < 3; ++i) set_prg8(i, outer8() | (s_.prg[i] & 0x1F));
+            set_prg8(3, outer8() | 0x1F);
+            break;
+        }
+        if (wide_chr_) {
+            static constexpr int kReg[4] = {0, 1, 6, 7};
+            for (int w = 0; w < 4; ++w) {
+                set_chr1(w * 2, s_.chr[kReg[w]] << 1);
+                set_chr1(w * 2 + 1, (s_.chr[kReg[w]] << 1) | 1);
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) set_chr1(i, s_.chr[i]);
+        }
+        static constexpr Mirroring kMm[4] = {Mirroring::Vertical, Mirroring::Horizontal, Mirroring::SingleA,
+                                             Mirroring::SingleB};
+        set_mirroring(kMm[s_.mode & 3]);
+    }
+    bool wide_chr_ = false;
+};
+
+// ---------------------------------------------------------------- 91: J.Y. (submapper 0)
+// $6000-$6003: CHR de 2 KB; $7000/$7001: PRG de 8 KB em $8000/$A000;
+// $7006 para e reconhece a IRQ, $7007 zera e liga; o contador conta 64
+// subidas de A12 sem filtro. $8000-$9FFF: banco externo pelo endereco
+// (A0 = CHR A19, A2-A1 = PRG A18-A17). $C000 fixo no ultimo banco.
+struct M91State {
+    uint8_t chr[4] = {}, prg[2] = {};
+    uint8_t outer = 0, running = 0, flag = 0, a12 = 0, count = 0;
+    uint8_t pad_[1] = {};
+};
+class M91 final : public MapperWith<M91State> {
+public:
+    M91(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x8000 && addr < 0xA000) {
+            s_.outer = uint8_t(addr & 7);
+            update();
+            return;
+        }
+        if (addr < 0x6000 || addr >= 0x8000) return;
+        if ((addr & 0xF000) == 0x6000) s_.chr[addr & 3] = v;
+        else switch (addr & 3) {
+            case 0: case 1: s_.prg[addr & 1] = v; break;
+            case 2: s_.running = 0; s_.flag = 0; break;  // $7006
+            default: s_.running = 1; s_.count = 0; break;  // $7007
+            }
+        update();
+    }
+    void ppu_addr(uint16_t addr) override {
+        const uint8_t a12 = (addr & 0x1000) ? 1 : 0;
+        if (a12 && !s_.a12 && s_.running && ++s_.count >= 64) {
+            s_.count = 0;
+            s_.flag = 1;
+        }
+        s_.a12 = a12;
+    }
+    bool irq() const override { return s_.flag; }
+
+private:
+    void update() {
+        const int prg_outer = ((s_.outer >> 1) & 3) << 4, chr_outer = (s_.outer & 1) << 8;
+        set_prg8(0, prg_outer | (s_.prg[0] & 0x0F));
+        set_prg8(1, prg_outer | (s_.prg[1] & 0x0F));
+        set_prg8(2, prg_outer | 0x0E);
+        set_prg8(3, prg_outer | 0x0F);
+        for (int w = 0; w < 4; ++w) set_chr2(w, chr_outer | s_.chr[w]);
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -785,6 +930,8 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 168: return std::make_unique<M168>(info, prg, chr);
     case 234: return std::make_unique<M234>(info, prg, chr);
     case 521: return std::make_unique<Dreamtech01>(info, prg, chr);
+    case 83: return std::make_unique<M83>(info, prg, chr);
+    case 91: return std::make_unique<M91>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }
