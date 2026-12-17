@@ -354,6 +354,12 @@ void Ppu::sprite_eval() {
                 if (st_.eval_n == 0) st_.eval_done = 1;
             }
         }
+        if (d < 255) {
+            if (!st_.oam2_ovf) {
+                st_.oam2_addr = uint8_t(st_.eval_sec & 31);
+                if (st_.eval_sec >= 32) st_.oam2_ovf = 1;
+            }
+        }
         if (d == 256) {
             st_.next_count = st_.eval_count;
             st_.next_zero = st_.eval_sprite0;
@@ -368,12 +374,32 @@ void Ppu::set_fetch(uint16_t addr) {
     bus_.ppu_addr_bus(addr);
 }
 
+void Ppu::oam2_inc() {
+    if (st_.oam2_ovf) return;
+    st_.oam2_addr = uint8_t((st_.oam2_addr + 1) & 31);
+    if (st_.oam2_addr == 0) st_.oam2_ovf = 1;
+}
+
 void Ppu::sprite_fetch() {
     const int d = st_.dot;
     st_.oam_addr = 0;
     const int slot = (d - 257) >> 3;
     const int sub = (d - 257) & 7;
-    const uint8_t* s = &st_.sec_oam[slot * 4];
+    // Os quatro primeiros dots de cada objeto leem Y, tile, atributo e X da
+    // OAM2 no endereco atual (que avanca a cada um); os outros repetem o X.
+    if (sub < 4) {
+        const uint8_t b = st_.sec_oam[st_.oam2_addr & 31];
+        st_.oam_latch = b;
+        switch (sub) {
+        case 0: st_.fetch_y = b; break;
+        case 1: st_.fetch_tile = b; break;
+        case 2: st_.sp_attr[slot] = b; break;
+        case 3: st_.sp_x[slot] = b; break;
+        }
+        oam2_inc();
+    } else {
+        st_.oam_latch = st_.sp_x[slot];
+    }
     switch (sub) {
     case 0: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break; // NT descartada
     case 1: mem_read(st_.fetch_addr); break;
@@ -382,7 +408,7 @@ void Ppu::sprite_fetch() {
     case 4:
     case 6: {
         const int h = (st_.ctrl & 0x20) ? 16 : 8;
-        const uint8_t y = s[0], tile = s[1], attr = s[2];
+        const uint8_t y = st_.fetch_y, tile = st_.fetch_tile, attr = st_.sp_attr[slot];
         int row = (st_.scanline == pre_line_) ? 0 : st_.scanline - y;
         if (row < 0 || row >= h) row = 0;
         if (attr & 0x80) row = h - 1 - row;
@@ -397,13 +423,11 @@ void Ppu::sprite_fetch() {
         uint8_t p = mem_read(st_.fetch_addr);
         const bool used = slot < st_.next_count;
         if (!used) p = 0;
-        if (st_.sec_oam[slot * 4 + 2] & 0x40) {
+        if (st_.sp_attr[slot] & 0x40) {
             p = uint8_t(((p * 0x0802u & 0x22110u) | (p * 0x8020u & 0x88440u)) * 0x10101u >> 16);
         }
         if (sub == 5) st_.sp_lo[slot] = p;
         else st_.sp_hi[slot] = p;
-        st_.sp_attr[slot] = s[2];
-        st_.sp_x[slot] = s[3];
         break;
     }
     }
@@ -448,6 +472,15 @@ void Ppu::render_dot() {
 
     if (!pre && d >= 1 && d <= 256) sprite_eval();
     if (d >= 257 && d <= 320) sprite_fetch();
+    // OAM2: o fim da busca avanca o endereco mais uma vez (dot 321); dos dots
+    // 321 a 340 o PPU le a OAM2 nesse endereco. Os dots 63, 255 e 339 com
+    // renderizacao zeram o endereco e a flag de estouro.
+    if (d == 321) oam2_inc();
+    if (d >= 321) st_.oam_latch = st_.sec_oam[st_.oam2_addr & 31];
+    if (d == 63 || d == 255 || d == 339) {
+        st_.oam2_addr = 0;
+        st_.oam2_ovf = 0;
+    }
     if (d == 320) {
         st_.sp_count = pre ? 0 : st_.next_count;
         st_.sp_zero_line = pre ? 0 : st_.next_zero;

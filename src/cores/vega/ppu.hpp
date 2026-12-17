@@ -55,6 +55,9 @@ struct PpuState {
 
     uint8_t palette[32] = {};
     uint8_t rd_delay = 0;       // dots ate a busca de $2007 encher o buffer
+    uint8_t oam2_addr = 0;      // endereco da OAM secundaria (5 bits)
+    uint8_t oam2_ovf = 0;       // estourou: o endereco congela ate o proximo reset
+    uint8_t fetch_y = 0, fetch_tile = 0; // bytes lidos da OAM2 na busca de sprites
     uint8_t pad1_[2] = {};
 };
 
@@ -95,7 +98,8 @@ public:
     void tick();
 
     uint8_t read_reg(uint16_t addr);
-    bool sprite_flags_clear_within(int dots) const;           // $2000-$2007 (ja espelhado)
+    bool sprite_flags_clear_within(int dots) const;
+    void oam2_inc();           // $2000-$2007 (ja espelhado)
     void write_reg(uint16_t addr, uint8_t v);
     void write_oam_dma(uint8_t v) { write_reg(0x2004, v); }
 
