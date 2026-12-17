@@ -2,6 +2,8 @@
 // Enterprises). Cada um segue a descricao do hardware da placa.
 #include "mapper_util.hpp"
 
+#include <cstring>
+
 namespace playtendo::vega {
 namespace {
 
@@ -902,6 +904,138 @@ private:
     }
 };
 
+
+// ---------------------------------------------------------------- 93C66 (Microwire, x8)
+// EEPROM serial de 512 bytes com ORG em GND: bit de start, opcode de 2 bits
+// e endereco de 9 bits, amostrados na subida do clock com CS alto. READ
+// devolve um 0 de preambulo e os bytes em sequencia; WRITE, ERASE, ERAL e
+// WRAL so valem depois de EWEN. DO alto = pronto.
+struct Eeprom93C66 {
+    uint8_t data[512];
+    uint8_t cs = 0, clk = 0, phase = 0, bits = 0, ewen = 0, dout = 1, op = 0, all = 0;
+    uint16_t sr = 0, addr = 0;
+    uint8_t pad_[4] = {};
+    enum : uint8_t { kIdle, kCmd, kDataIn, kOut, kDone };
+
+    void reset() {
+        cs = clk = bits = 0;
+        phase = kIdle;
+        dout = 1;
+    }
+    void write(uint8_t new_cs, uint8_t new_clk, uint8_t di) {
+        if (!new_cs) {
+            cs = 0;
+            clk = new_clk;
+            phase = kIdle;
+            dout = 1;
+            return;
+        }
+        const bool rise = new_clk && !clk;
+        cs = 1;
+        clk = new_clk;
+        if (rise) step(di);
+    }
+
+private:
+    void step(uint8_t di) {
+        switch (phase) {
+        case kIdle:
+            if (di) { phase = kCmd; sr = 0; bits = 0; }
+            break;
+        case kCmd:
+            sr = uint16_t((sr << 1) | di);
+            if (++bits < 11) break;
+            op = uint8_t(sr >> 9);
+            addr = sr & 0x1FF;
+            bits = 0;
+            sr = 0;
+            if (op == 2) { phase = kOut; dout = 0; }  // preambulo 0
+            else if (op == 1) { phase = kDataIn; all = 0; }
+            else if (op == 3) { if (ewen) data[addr] = 0xFF; phase = kDone; dout = 1; }
+            else {
+                switch (addr >> 7) {
+                case 3: ewen = 1; phase = kDone; break;
+                case 0: ewen = 0; phase = kDone; break;
+                case 2: if (ewen) std::memset(data, 0xFF, sizeof data); phase = kDone; break;
+                default: phase = kDataIn; all = 1; break;
+                }
+                dout = 1;
+            }
+            break;
+        case kDataIn:
+            sr = uint16_t((sr << 1) | di);
+            if (++bits < 8) break;
+            if (ewen) {
+                if (all) std::memset(data, uint8_t(sr), sizeof data);
+                else data[addr] = uint8_t(sr);
+            }
+            phase = kDone;
+            dout = 1;
+            break;
+        case kOut:
+            dout = (data[addr] >> (7 - bits)) & 1;
+            if (++bits == 8) { bits = 0; addr = (addr + 1) & 0x1FF; }
+            break;
+        default: break;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- 164: PEC-9588 (Dongda)
+// $5000 CSQM PPPp, $5100 PRG A20-A19, $5200 linhas do 93C66 (D bit 0, CLK
+// bit 2, CS bit 4), $5300 bit 7 espelhamento no modo BxROM, $5500 bit 2 le o
+// DO invertido. C liga o modo de 1 bpp (CHR A3 = PPU A0, CHR A12 = PPU A9).
+struct M164State {
+    uint8_t r5000 = 0, r5100 = 0, r5300 = 0;
+    uint8_t pad_[5] = {};
+    Eeprom93C66 eeprom;
+};
+class M164 final : public MapperWith<M164State> {
+public:
+    M164(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        std::memset(s_.eeprom.data, 0xFF, sizeof s_.eeprom.data);
+        update();
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if ((addr & 0xFF00) == 0x5500) return uint8_t((open_bus & ~4) | (s_.eeprom.dout ? 0 : 4));
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        switch (addr & 0xFF00) {
+        case 0x5000: s_.r5000 = v; break;
+        case 0x5100: s_.r5100 = v; break;
+        case 0x5200: s_.eeprom.write((v >> 4) & 1, (v >> 2) & 1, v & 1); return;
+        case 0x5300: s_.r5300 = v; break;
+        default: Mapper::cpu_write(addr, v); return;
+        }
+        update();
+    }
+    uint8_t ppu_read(uint16_t addr) override { return Mapper::ppu_read(remap(addr)); }
+    void ppu_write(uint16_t addr, uint8_t v) override { Mapper::ppu_write(remap(addr), v); }
+    void reset(bool) override {
+        s_.r5000 = s_.r5100 = s_.r5300 = 0;
+        s_.eeprom.reset();
+        update();
+    }
+
+private:
+    uint16_t remap(uint16_t addr) const {
+        if (addr >= 0x2000 || !(s_.r5000 & 0x80)) return addr;
+        return uint16_t((addr & ~0x1008) | ((addr & 1) << 3) | (((addr >> 9) & 1) << 12));
+    }
+    void update() {
+        const int v = s_.r5000, hi = s_.r5100 & 3;
+        if (v & 0x10) {  // BxROM
+            set_prg32((hi << 4) | (v & 0x0F));
+            set_mirroring((s_.r5300 & 0x80) ? Mirroring::Vertical : Mirroring::Horizontal);
+        } else {  // UxROM
+            set_prg16(0, (hi << 5) | (((v >> 5) & 1) << 4) | (v & 0x0F));
+            set_prg16(1, (hi << 5) | ((v & 0x40) ? (0x1C | ((v & 1) << 1)) : 0x1F));
+            set_mirroring(Mirroring::Vertical);
+        }
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -932,6 +1066,7 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 521: return std::make_unique<Dreamtech01>(info, prg, chr);
     case 83: return std::make_unique<M83>(info, prg, chr);
     case 91: return std::make_unique<M91>(info, prg, chr);
+    case 164: return std::make_unique<M164>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }
