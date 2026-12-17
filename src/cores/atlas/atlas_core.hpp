@@ -9,6 +9,7 @@
 #include "cpu.hpp"
 #include "cx4.hpp"
 #include "sdd1.hpp"
+#include "st018.hpp"
 #include "dsp.hpp"
 #include "gsu.hpp"
 #include "obc1.hpp"
@@ -150,6 +151,8 @@ private:
     bool cx4_on_ = false;
     Sdd1 sdd1_;
     bool sdd1_on_ = false;
+    St018 st018_;
+    bool st018_on_ = false;
     bool sa1_on_ = false, gsu_on_ = false, obc1_on_ = false, dsp_on_ = false;
     enum class DspMap : uint8_t { Lo1M, Lo2M, Hi, Lo20, St01x } dsp_map_ = DspMap::Lo1M;
     std::vector<uint8_t> firmware_[size_t(Firmware::Count)];
