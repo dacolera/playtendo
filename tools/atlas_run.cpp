@@ -13,6 +13,7 @@
 //   --regs            imprime registradores da CPU e contadores no fim
 //   --dump ADDR:LEN   imprime memoria da CPU (hex, enderecos de 24 bits) sem efeito colateral
 //   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
+//   --sa1-trace FROM:COUNT o mesmo para a CPU do SA-1
 //   --text            imprime o tilemap do BG1 como texto (byte baixo do tile = ASCII)
 //   --info            imprime o que foi detectado no header do cartucho
 //   --ram HH          valor da WRAM ao ligar (padrao 55)
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
     std::vector<int16_t> audio;
     bool text = false, regs = false, info = false, state_check = false;
     int ram_init = -1;
-    uint64_t trace_from = 0, trace_count = 0;
+    uint64_t trace_from = 0, trace_count = 0, sa1_trace_from = 0, sa1_trace_count = 0;
     std::vector<std::pair<unsigned, unsigned>> dumps, aram_dumps;
     std::vector<Hold> holds;
     for (int i = 2; i < argc; ++i) {
@@ -89,11 +90,18 @@ int main(int argc, char** argv) {
         else if (a == "--info") info = true;
         else if (a == "--state-check") state_check = true;
         else if (a == "--ram" && i + 1 < argc) ram_init = int(std::strtoul(argv[++i], nullptr, 16));
-        else if (a == "--trace" && i + 1 < argc) {
+        else if ((a == "--trace" || a == "--sa1-trace") && i + 1 < argc) {
             const std::string t = argv[++i];
             const auto colon = t.find(':');
-            trace_from = std::strtoull(t.c_str(), nullptr, 10);
-            trace_count = colon == std::string::npos ? 1000 : std::strtoull(t.c_str() + colon + 1, nullptr, 10);
+            const uint64_t from = std::strtoull(t.c_str(), nullptr, 10);
+            const uint64_t count = colon == std::string::npos ? 1000 : std::strtoull(t.c_str() + colon + 1, nullptr, 10);
+            if (a == "--trace") {
+                trace_from = from;
+                trace_count = count;
+            } else {
+                sa1_trace_from = from;
+                sa1_trace_count = count;
+            }
         } else if (a == "--dump" && i + 1 < argc) {
             const std::string d = argv[++i];
             const auto colon = d.find(':');
@@ -129,6 +137,7 @@ int main(int argc, char** argv) {
                     c.fast_rom ? " FastROM" : "", c.battery ? " bateria" : "", c.pal ? " PAL" : "");
     }
     if (trace_count) core.set_trace(stderr, trace_from, trace_count);
+    if (sa1_trace_count && core.sa1()) core.sa1()->cpu().set_trace(stderr, sa1_trace_from, sa1_trace_count);
 
     auto input_for = [&](uint64_t fr) {
         InputFrame in;
@@ -184,7 +193,7 @@ int main(int argc, char** argv) {
         }
         const uint8_t chip = core.cart().chipset;
         const char* status = "ok";
-        if ((chip & 0x0F) >= 3) status = "copro";
+        if (core.cart().coproc == playtendo::atlas::Coproc::Unsupported) status = "copro";
         else if (ncolors == 1 && still >= 600) status = "black";
         else if (still >= 1800) status = "frozen";
         std::printf("SWEEP status=%s still=%llu colors=%d chip=%02X\n", status, (unsigned long long)still, ncolors, chip);
@@ -228,6 +237,17 @@ int main(int argc, char** argv) {
         std::printf("SMP PC:%04X A:%02X X:%02X Y:%02X SP:%02X PSW:%02X in:%02X %02X %02X %02X out:%02X %02X %02X %02X ctrl:%02X\n",
                     m.pc, m.a, m.x, m.y, m.sp, m.psw, m.port_in[0], m.port_in[1], m.port_in[2], m.port_in[3],
                     m.port_out[0], m.port_out[1], m.port_out[2], m.port_out[3], m.control);
+        if (auto* sa = core.sa1()) {
+            const auto& c = sa->cpu().s;
+            const auto& r = sa->s;
+            std::printf("SA1 PC:%02X:%04X A:%04X X:%04X Y:%04X S:%04X D:%04X DB:%02X P:%02X E:%d wai:%d instrucoes:%llu\n",
+                        c.pbr, c.pc, c.a, c.x, c.y, c.s, c.d, c.dbr, c.p, c.e, c.wai,
+                        static_cast<unsigned long long>(sa->cpu().instructions()));
+            std::printf("SA1 CCNT:%02X SIE:%02X SCNT:%02X CIE:%02X SFR:%02X CFR:%02X TMC:%02X XB:%02X %02X %02X %02X "
+                        "BMAPS:%02X BMAP:%02X SBWE:%02X CBWE:%02X BWPA:%02X SIWP:%02X CIWP:%02X DCNT:%02X CDMA:%02X BBF:%02X\n",
+                        r.ccnt, r.sie, r.scnt, r.cie, r.snes_flags, r.sa1_flags, r.tmc, r.xb[0], r.xb[1], r.xb[2],
+                        r.xb[3], r.bmaps, r.bmap, r.sbwe, r.cbwe, r.bwpa, r.siwp, r.ciwp, r.dcnt, r.cdma, r.bbf);
+        }
     }
     for (const auto& d : aram_dumps) {
         for (unsigned off = 0; off < d.second; off += 16) {

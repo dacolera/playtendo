@@ -11,12 +11,16 @@ namespace playtendo::atlas {
 
 enum class MapMode : uint8_t { LoRom, HiRom, ExLoRom, ExHiRom };
 
+// Coprocessador do cartucho, pelo byte de chipset ($FFD6).
+enum class Coproc : uint8_t { None, Sa1, Unsupported };
+
 struct CartInfo {
     MapMode map = MapMode::LoRom;
     bool fast_rom = false;       // bit 4 do byte de modo ($FFD5)
     bool pal = false;            // pelo codigo de regiao ($FFD9)
     bool battery = false;
     uint8_t chipset = 0;         // $FFD6
+    Coproc coproc = Coproc::None;
     uint8_t map_byte = 0;        // $FFD5
     uint32_t rom_size = 0;
     uint32_t sram_size = 0;

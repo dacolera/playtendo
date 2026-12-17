@@ -47,13 +47,16 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_) {}
 AtlasCore::~AtlasCore() = default;
 
 void AtlasCore::set_firmware(Firmware, std::span<const uint8_t>) {}
 
 bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
     if (!parse_cart(rom_data, cart_, rom_)) return false;
+    sa1_on_ = cart_.coproc == Coproc::Sa1;
+    // A BW-RAM do SA-1 e a RAM do cartucho; sem tamanho no header, 2 KB.
+    if (sa1_on_ && !cart_.sram_size) cart_.sram_size = 0x800;
     sram_.assign(cart_.sram_size, 0xFF);
     pal_ = cart_.pal;
     ppu_.set_pal(pal_);
@@ -70,6 +73,7 @@ void AtlasCore::reset(bool hard_reset) {
         cpu_.power();
         smp_.power();
         dsp_.power();
+        if (sa1_on_) sa1_.power(pal_);
     } else {
         sys_.nmitimen = 0;
         sys_.hdmaen = 0;
@@ -80,6 +84,11 @@ void AtlasCore::reset(bool hard_reset) {
         ppu_.reset();
         smp_.reset();
         dsp_.reset();
+        if (sa1_on_) {
+            const uint64_t clock = sa1_.s.clock;
+            sa1_.power(pal_);
+            sa1_.s.clock = clock;
+        }
     }
     sys_.frame_done = 0;
     cpu_.reset();
@@ -130,7 +139,7 @@ uint16_t AtlasCore::irq_position() const {
 void AtlasCore::begin_cycle() {
     // Os pedidos valem para a CPU como estavam no inicio do ciclo.
     sys_.nmi_sampled = sys_.nmi_pending;
-    sys_.irq_sampled = sys_.timeup;
+    sys_.irq_sampled = irq_line();
     math_step();
     sys_.cpu_cycles++;
 }
@@ -173,6 +182,7 @@ void AtlasCore::advance(unsigned clocks) {
         }
         if (sys_.hclock >= len) new_line();
     }
+    if (sa1_on_) sa1_.run(sys_.master);
 }
 
 // A PPU busca os tiles alguns pixels antes de exibi-los: uma escrita no
@@ -263,6 +273,8 @@ uint8_t AtlasCore::peek(uint32_t addr) {
     const uint32_t bank = addr >> 16, a = addr & 0xFFFF;
     if (!(bank & 0x40) && a < 0x2000) return wram_[a];
     if ((bank & 0xFE) == 0x7E) return wram_[((bank & 1) << 16) | a];
+    if (sa1_on_ && ((bank & 0x40) || (a >= 0x2200 && (a < 0x4000 || a >= 0x6000))))
+        return sa1_.snes_peek(addr, sys_.mdr);
     if (!(bank & 0x40) && a < 0x8000 && !(a >= 0x6000)) return sys_.mdr;
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
@@ -279,7 +291,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
     if (!(bank & 0x40)) {
         if (a < 0x2000) return wram_[a];
         if (a >= 0x2100 && a < 0x2200) return bbus_read(uint8_t(a));
-        if (a < 0x4000) return sys_.mdr;
+        if (a < 0x4000) return sa1_on_ ? sa1_.snes_read(addr, sys_.mdr) : sys_.mdr;
         if (a < 0x4200) {
             if (a == 0x4016) {
                 const uint8_t bit = uint8_t(sys_.joy_shift[0] >> 31);
@@ -297,6 +309,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
     } else if ((bank & 0xFE) == 0x7E) {
         return wram_[((bank & 1) << 16) | a];
     }
+    if (sa1_on_) return sa1_.snes_read(addr, sys_.mdr);
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
     case CartTarget::Rom: return rom_[off];
@@ -313,7 +326,10 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
             return;
         }
         if (a >= 0x2100 && a < 0x2200) return bbus_write(uint8_t(a), value);
-        if (a < 0x4000) return;
+        if (a < 0x4000) {
+            if (sa1_on_) sa1_.snes_write(addr, value);
+            return;
+        }
         if (a < 0x4200) {
             if (a == 0x4016) {
                 const uint8_t strobe = value & 1;
@@ -332,6 +348,7 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
         wram_[((bank & 1) << 16) | a] = value;
         return;
     }
+    if (sa1_on_) return sa1_.snes_write(addr, value);
     uint32_t off = 0;
     if (map_cart(cart_, addr, off) == CartTarget::Sram) sram_[off] = value;
 }
@@ -632,7 +649,8 @@ void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
 
 size_t AtlasCore::state_size() const {
     return sizeof(CpuState) + sizeof(SystemState) + sizeof(dma_) + sizeof(PpuRegs) + sizeof(PpuMem) + wram_.size() +
-           sram_.size() + sizeof(SmpState) + sizeof(smp_.ram) + sizeof(DspState);
+           sram_.size() + sizeof(SmpState) + sizeof(smp_.ram) + sizeof(DspState) +
+           (sa1_on_ ? sizeof(CpuState) + sizeof(Sa1State) + sizeof(sa1_.iram) : 0);
 }
 
 bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
@@ -652,6 +670,11 @@ bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
     put(&smp_.s, sizeof(SmpState));
     put(smp_.ram, sizeof(smp_.ram));
     put(&dsp_.s, sizeof(DspState));
+    if (sa1_on_) {
+        put(&sa1_.cpu().s, sizeof(CpuState));
+        put(&sa1_.s, sizeof(Sa1State));
+        put(sa1_.iram, sizeof(sa1_.iram));
+    }
     return true;
 }
 
@@ -672,6 +695,11 @@ bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
     get(&smp_.s, sizeof(SmpState));
     get(smp_.ram, sizeof(smp_.ram));
     get(&dsp_.s, sizeof(DspState));
+    if (sa1_on_) {
+        get(&sa1_.cpu().s, sizeof(CpuState));
+        get(&sa1_.s, sizeof(Sa1State));
+        get(sa1_.iram, sizeof(sa1_.iram));
+    }
     ppu_.vdisp_end = (ppu_.r.setini & 0x04) ? 240 : 225;
     return true;
 }

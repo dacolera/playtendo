@@ -8,6 +8,7 @@
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
 #include "dsp.hpp"
+#include "sa1.hpp"
 #include "smp.hpp"
 #include "ppu.hpp"
 
@@ -76,6 +77,7 @@ public:
     const CartInfo& cart() const { return cart_; }
     const Smp& smp() const { return smp_; }
     const Dsp& dsp() const { return dsp_; }
+    Sa1* sa1() { return sa1_on_ ? &sa1_ : nullptr; }
 
 private:
     // CpuBus
@@ -85,8 +87,9 @@ private:
     uint8_t peek(uint32_t addr) override;
     bool nmi_sampled() const override { return sys_.nmi_sampled; }
     bool irq_sampled() const override { return sys_.irq_sampled; }
+    bool irq_line() const { return sys_.timeup || (sa1_on_ && sa1_.snes_irq()); }
     void nmi_taken() override { sys_.nmi_pending = 0; sys_.nmi_sampled = 0; }
-    bool wake_line() const override { return sys_.nmi_pending || sys_.timeup; }
+    bool wake_line() const override { return sys_.nmi_pending || irq_line(); }
     uint32_t beam() const override { return (uint32_t(sys_.vcounter) << 16) | (sys_.hclock >> 2); }
 
     // SmpBus
@@ -131,6 +134,8 @@ private:
     std::vector<uint8_t> rom_;
     std::vector<uint8_t> sram_;
     CartInfo cart_;
+    Sa1 sa1_;
+    bool sa1_on_ = false;
     Region region_hint_ = Region::NTSC;
     bool pal_ = false;
     uint8_t ram_init_ = 0x55;
