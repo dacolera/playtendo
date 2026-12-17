@@ -7,6 +7,8 @@
 #include "cart.hpp"
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
+#include "dsp.hpp"
+#include "smp.hpp"
 #include "ppu.hpp"
 
 namespace playtendo::atlas {
@@ -36,12 +38,14 @@ struct SystemState {
     uint8_t nmi_sampled = 0, irq_sampled = 0, hdmaen = 0, mdr = 0;
     uint8_t wrmpya = 0xFF, wrmpyb = 0xFF, wrdivb = 0xFF, math_mode = 0;
     uint8_t math_step = 0, math_b = 0, joy_strobe = 0, frame_done = 0;
-    uint8_t apu_in[4] = {}, apu_out[4] = {};   // $2140-$2143 nos dois sentidos
-    uint8_t pad_[8] = {};
+    uint8_t pad_[16] = {};
+    // Relogio do SMP (1,024 MHz) contra o mestre: resto da conversao e
+    // ciclos que o SMP ainda deve executar para alcancar a CPU.
+    int64_t apu_accum = 0, apu_debt = 0;
 };
 static_assert(std::has_unique_object_representations_v<SystemState>);
 
-class AtlasCore final : public ICore, private CpuBus {
+class AtlasCore final : public ICore, private CpuBus, private SmpBus {
 public:
     AtlasCore();
     ~AtlasCore() override;
@@ -69,6 +73,7 @@ public:
     const SystemState& sys_state() const { return sys_; }
     const Ppu& ppu() const { return ppu_; }
     const CartInfo& cart() const { return cart_; }
+    const Smp& smp() const { return smp_; }
 
 private:
     // CpuBus
@@ -80,6 +85,12 @@ private:
     bool irq_sampled() const override { return sys_.irq_sampled; }
     void nmi_taken() override { sys_.nmi_pending = 0; sys_.nmi_sampled = 0; }
     bool wake_line() const override { return sys_.nmi_pending || sys_.timeup; }
+
+    // SmpBus
+    uint8_t dsp_read(uint8_t addr) override { return dsp_.read(addr); }
+    void dsp_write(uint8_t addr, uint8_t value) override { dsp_.write(addr, value); }
+    void dsp_clock() override { dsp_.clock(); }
+    void sync_apu();
 
     unsigned speed(uint32_t addr) const;
     void begin_cycle();
@@ -108,6 +119,8 @@ private:
 
     Cpu cpu_;
     Ppu ppu_;
+    Smp smp_;
+    Dsp dsp_;
     SystemState sys_;
     DmaChannel dma_[8];
     std::vector<uint8_t> wram_;   // 128 KB
