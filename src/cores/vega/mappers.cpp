@@ -363,7 +363,7 @@ public:
         case 123: {
             const uint8_t e = s_.ex[0];
             if (!(e & 0x40)) return;
-            bank16 = (e & 1) | ((e & 4) >> 1) | ((e & 0x10) >> 2) | ((e & 0x20) >> 2);
+            bank16 = (e & 1) | ((e & 0x10) >> 3) | (e & 4) | ((e & 0x20) >> 2);  // .M31 .2S0
             nrom256 = e & 2;
             break;
         }
