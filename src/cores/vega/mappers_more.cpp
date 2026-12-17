@@ -197,6 +197,308 @@ private:
     }
 };
 
+
+// ---------------------------------------------------------------- 77: Irem (Napoleon Senki)
+// $8000-$FFFF (conflito de barramento): CCCC PPPP. 2 KB de CHR ROM em
+// $0000; os 8 KB de RAM da placa cobrem $0800-$1FFF e a nametable de
+// $2000-$27FF; $2800-$2FFF fica na CIRAM do console.
+struct Irem77State {
+    uint8_t ram[8192] = {};
+};
+class Irem77 final : public MapperWith<Irem77State> {
+public:
+    Irem77(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        set_prg32(0);
+        set_chr2(0, 0);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        v &= Mapper::cpu_read(addr, 0xFF);
+        set_prg32(v & 0x0F);
+        set_chr2(0, v >> 4);
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        if (addr < 0x0800) return Mapper::ppu_read(addr);
+        if (addr < 0x2000) return s_.ram[2048 + (addr - 0x0800)];
+        if (addr < 0x2800) return s_.ram[addr & 0x7FF];
+        return ciram_[addr & 0x7FF];
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x0800) return;
+        if (addr < 0x2000) s_.ram[2048 + (addr - 0x0800)] = v;
+        else if (addr < 0x2800) s_.ram[addr & 0x7FF] = v;
+        else ciram_[addr & 0x7FF] = v;
+    }
+};
+
+// ---------------------------------------------------------------- 144: Color Dreams com D0 so da ROM
+// Um resistor em serie no D0 da CPU: no conflito de barramento o bit 0
+// vem sempre da ROM.
+class ColorDreams144 final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        v = uint8_t(Mapper::cpu_read(addr, 0xFF) & (v | 1));
+        set_prg32(v & 3);
+        set_chr8(v >> 4);
+    }
+};
+
+// ---------------------------------------------------------------- 240
+// $4020-$5FFF: PPPP CCCC (32 KB de PRG, 8 KB de CHR); WRAM em $6000.
+class M240 final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x6000) return Mapper::cpu_write(addr, v);
+        if (addr < 0x4100) return;
+        set_prg32(v >> 4);
+        set_chr8(v & 0x0F);
+    }
+};
+
+// ---------------------------------------------------------------- 241
+// BxROM com WRAM e sem conflito de barramento.
+class M241 final : public Mapper {
+public:
+    using Mapper::Mapper;
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        set_prg32(v);
+    }
+};
+
+// ---------------------------------------------------------------- 242
+// Trava de endereco em $8000-$FFFF: S (A0), M (A1), PPp (A4-A2), QQ
+// (A6-A5, bloco de 128 KB), O (A7), L (A9).
+struct M242State {
+    uint16_t latch = 0;
+};
+class M242 final : public MapperWith<M242State> {
+public:
+    M242(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        s_.latch = addr;
+        update();
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        // Multicarts sem bateria protegem a CHR RAM com O = 1.
+        if (addr < 0x2000 && !info_.battery && (s_.latch & 0x80)) return;
+        Mapper::ppu_write(addr, v);
+    }
+    void reset(bool) override {
+        s_.latch = 0;
+        update();
+    }
+
+private:
+    void update() {
+        const int a = s_.latch;
+        const int outer = ((a >> 5) & 3) * 8, inner = (a >> 2) & 7;
+        const bool s = a & 1, o = a & 0x80, l = a & 0x200;
+        if (!o) {
+            set_prg16(0, outer + (s ? (inner & ~1) : inner));
+            set_prg16(1, outer + (l ? 7 : 0));
+        } else if (!s) {
+            set_prg16(0, outer + inner);
+            set_prg16(1, outer + inner);
+        } else {
+            set_prg16(0, outer + (inner & ~1));
+            set_prg16(1, outer + (inner | 1));
+        }
+        set_mirroring((a & 2) ? Mirroring::Horizontal : Mirroring::Vertical);
+    }
+};
+
+// ---------------------------------------------------------------- 246: G0151-1
+// $6000-$6003: bancos de 8 KB; $6004-$6007: bancos de 2 KB de CHR; 2 KB de
+// WRAM em $6800-$6FFF. Ler os vetores ($FFE4-$FFE7, $FFEC-$FFEF,
+// $FFF4-$FFF7, $FFFC-$FFFF) forca PRG A17 alto.
+struct M246State {
+    uint8_t prg[4] = {0, 0, 0, 0xFF};
+};
+class M246 final : public MapperWith<M246State> {
+public:
+    M246(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        for (int n = 0; n < 4; ++n) set_prg8(n, s_.prg[n]);
+        for (int n = 0; n < 4; ++n) set_chr2(n, 0);
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0xFFE0 && (addr & 4)) {
+            const size_t banks = prg_rom_.size() / 8192;
+            return prg_rom_[(size_t(s_.prg[3] | 0x10) % banks) * 8192 + (addr & 0x1FFF)];
+        }
+        if (addr >= 0x8000) return Mapper::cpu_read(addr, open_bus);
+        if (addr >= 0x6800 && addr < 0x7000 && !prg_ram_.empty()) return prg_ram_[addr & 0x7FF];
+        return open_bus;
+    }
+    uint8_t peek(uint16_t addr) override { return cpu_read(addr, 0); }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x6800 && addr < 0x7000) {
+            if (!prg_ram_.empty()) prg_ram_[addr & 0x7FF] = v;
+            return;
+        }
+        if (addr < 0x6000 || addr > 0x67FF || (addr & 0x7F8) != 0) return;
+        const int r = addr & 7;
+        if (r < 4) {
+            s_.prg[r] = v & 0x3F;
+            set_prg8(r, s_.prg[r]);
+        } else {
+            set_chr2(r - 4, v);
+        }
+    }
+};
+
+// ---------------------------------------------------------------- 112: Asder
+// $8000 escolhe o registro, $A000 grava (0-1: PRG de 8 KB em $8000/$A000,
+// 2-3: CHR de 2 KB, 4-7: CHR de 1 KB), $E000 bit 0: espelhamento.
+struct M112State {
+    uint8_t select = 0;
+    uint8_t regs[8] = {};
+};
+class M112 final : public MapperWith<M112State> {
+public:
+    M112(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        switch (addr & 0xE001) {
+        case 0x8000: s_.select = v & 7; return;
+        case 0xA000: s_.regs[s_.select] = v; break;
+        case 0xE000: set_mirroring((v & 1) ? Mirroring::Horizontal : Mirroring::Vertical); return;
+        default: return;
+        }
+        update();
+    }
+
+private:
+    void update() {
+        set_prg8(0, s_.regs[0]);
+        set_prg8(1, s_.regs[1]);
+        set_prg8(2, -2);
+        set_prg8(3, -1);
+        set_chr2(0, s_.regs[2] >> 1);
+        set_chr2(1, s_.regs[3] >> 1);
+        for (int n = 0; n < 4; ++n) set_chr1(4 + n, s_.regs[4 + n]);
+    }
+};
+
+// ---------------------------------------------------------------- 188: Bandai Karaoke Studio
+// $8000-$FFFF (conflito): .LXR BBBB. R = 1: ROM interna (128 KB, primeira
+// metade do dump); R = 0: cartucho de expansao (segunda metade; sem ele, open
+// bus). $C000 fixo no ultimo banco interno. Leitura de $6000-$7FFF: botoes A
+// e B do microfone (0 = apertado) e o ADC de 1 bit.
+struct M188State {
+    uint8_t open = 0;
+};
+class M188 final : public MapperWith<M188State> {
+public:
+    M188(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        set_prg16(0, 0);
+        set_prg16(1, 7);
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x6000 && addr < 0x8000) return uint8_t((open_bus & 0xF8) | 0x03);
+        if (addr >= 0x8000 && addr < 0xC000 && s_.open) return open_bus;
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        v &= Mapper::cpu_read(addr, 0xFF);
+        const bool internal = v & 0x10;
+        const bool has_expansion = prg_rom_.size() > 128 * 1024;
+        s_.open = !internal && !has_expansion;
+        set_prg16(0, internal ? (v & 7) : (8 | (v & 7)));
+        set_mirroring((v & 0x20) ? Mirroring::Horizontal : Mirroring::Vertical);
+    }
+};
+
+// ---------------------------------------------------------------- 225: ET-4310 / K-1010
+// Trava de endereco: H (A14) como bit alto, M (A13), O (A12), PRG (A11-A6),
+// CHR (A5-A0). 4 x 4 bits de RAM em $5800-$5FFF.
+struct M225State {
+    uint8_t ram[4] = {};
+};
+class M225 final : public MapperWith<M225State> {
+public:
+    M225(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        write(0x8000);
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x5800 && addr < 0x6000) return uint8_t((open_bus & 0xF0) | (s_.ram[addr & 3] & 0x0F));
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x5800 && addr < 0x6000) {
+            s_.ram[addr & 3] = v & 0x0F;
+            return;
+        }
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        write(addr);
+    }
+    void reset(bool) override { write(0x8000); }
+
+private:
+    void write(uint16_t a) {
+        const int hi = (a >> 14) & 1;
+        const int prg = ((a >> 6) & 0x3F) | (hi << 6);
+        set_chr8((a & 0x3F) | (hi << 6));
+        if (a & 0x1000) {
+            set_prg16(0, prg);
+            set_prg16(1, prg);
+        } else {
+            set_prg32(prg >> 1);
+        }
+        set_mirroring((a & 0x2000) ? Mirroring::Horizontal : Mirroring::Vertical);
+    }
+};
+
+// ---------------------------------------------------------------- 42: conversoes de FDS
+// $8000: CHR de 8 KB; $E000: PRG de 8 KB em $6000; $E001 bit 3:
+// espelhamento; $E002 bit 1: IRQ. $8000-$FFFF fixo nos ultimos 32 KB. A IRQ
+// conta M2 num contador de 15 bits e fica ativa com os dois bits altos em 1
+// (24576 ciclos apagada, 8192 acesa).
+struct M42State {
+    uint8_t prg6000 = 0, irq_enabled = 0;
+    uint16_t counter = 0;
+};
+class M42 final : public MapperWith<M42State> {
+public:
+    M42(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        set_prg32(-1);
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr >= 0x6000 && addr < 0x8000) {
+            const size_t banks = prg_rom_.size() / 8192;
+            return prg_rom_[(s_.prg6000 % banks) * 8192 + (addr & 0x1FFF)];
+        }
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    uint8_t peek(uint16_t addr) override { return cpu_read(addr, 0); }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        switch (addr & 0xE003) {
+        case 0x8000: if (!chr_is_ram_) set_chr8(v & 0x0F); break;
+        case 0xE000: s_.prg6000 = v & 0x0F; break;
+        case 0xE001: set_mirroring((v & 8) ? Mirroring::Horizontal : Mirroring::Vertical); break;
+        case 0xE002:
+            s_.irq_enabled = (v >> 1) & 1;
+            if (!s_.irq_enabled) s_.counter = 0;
+            break;
+        default: break;
+        }
+    }
+    void cpu_cycle() override {
+        if (s_.irq_enabled) s_.counter = uint16_t((s_.counter + 1) & 0x7FFF);
+    }
+    bool irq() const override { return s_.irq_enabled && (s_.counter & 0x6000) == 0x6000; }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -208,6 +510,16 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 67: return std::make_unique<Sunsoft3>(info, prg, chr);
     case 73: return std::make_unique<Vrc3>(info, prg, chr);
     case 228: return std::make_unique<Active228>(info, prg, chr);
+    case 42: return std::make_unique<M42>(info, prg, chr);
+    case 77: return std::make_unique<Irem77>(info, prg, chr);
+    case 112: return std::make_unique<M112>(info, prg, chr);
+    case 144: return std::make_unique<ColorDreams144>(info, prg, chr);
+    case 188: return std::make_unique<M188>(info, prg, chr);
+    case 225: return std::make_unique<M225>(info, prg, chr);
+    case 240: return std::make_unique<M240>(info, prg, chr);
+    case 241: return std::make_unique<M241>(info, prg, chr);
+    case 242: return std::make_unique<M242>(info, prg, chr);
+    case 246: return std::make_unique<M246>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }

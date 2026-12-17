@@ -35,6 +35,15 @@ bool parse_ines(std::span<const uint8_t> rom, CartInfo& info, size_t& prg_offset
     if (info.prg_ram_size == 0) info.prg_ram_size = 8192;
 
     prg_offset = 16 + ((f6 & 0x04) ? 512 : 0);
+    // Dumps com header inconsistente: bit de trainer sem os 512 bytes, ou
+    // CHR declarada maior que o arquivo. Vale o que o arquivo tem.
+    if (rom.size() < prg_offset + info.prg_rom_size + info.chr_rom_size && prg_offset > 16 &&
+        rom.size() >= 16 + info.prg_rom_size + info.chr_rom_size)
+        prg_offset = 16;
+    if (rom.size() < prg_offset + info.prg_rom_size + info.chr_rom_size && rom.size() >= prg_offset + info.prg_rom_size) {
+        info.chr_rom_size = (rom.size() - prg_offset - info.prg_rom_size) / 8192 * 8192;
+        if (info.chr_rom_size == 0 && info.chr_ram_size == 0) info.chr_ram_size = 8192;
+    }
     if (rom.size() < prg_offset + info.prg_rom_size + info.chr_rom_size) return false;
     return info.prg_rom_size > 0;
 }

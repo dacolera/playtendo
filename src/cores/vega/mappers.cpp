@@ -151,6 +151,11 @@ public:
             if (rd && wr) prg_ram_[addr & 0x3FF & (prg_ram_.size() - 1)] = v;
             return;
         }
+        // 250 (Nitra): A10 faz o papel de A0 e o dado e o byte baixo do endereco.
+        if (info_.mapper == 250 && addr >= 0x8000) {
+            v = uint8_t(addr & 0xFF);
+            addr = uint16_t((addr & 0xE000) | ((addr >> 10) & 1));
+        }
         // MMC6: $A001 so aceita escrita com a RAM ligada em $8000.
         if (mmc6() && (addr & 0xE001) == 0xA001 && !(s_.select & 0x20)) return;
         if (addr < 0x8000) {
@@ -407,7 +412,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 37: case 47: case 74: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 250: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
