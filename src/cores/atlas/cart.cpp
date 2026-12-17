@@ -116,7 +116,8 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
             case 0x1: info.coproc = Coproc::Gsu; break;
             case 0x2: if (info.chipset == 0x25) info.coproc = Coproc::Obc1; break;
             case 0x3: info.coproc = Coproc::Sa1; break;
-            case 0x4: case 0x5: case 0xE: info.coproc = Coproc::Unsupported; break;  // S-DD1, S-RTC, SGB/BS-X
+            case 0x4: info.coproc = (low == 3 || low == 5) ? Coproc::Sdd1 : Coproc::Unsupported; break;
+            case 0x5: case 0xE: info.coproc = Coproc::Unsupported; break;  // S-RTC, SGB/BS-X
             case 0xF:
                 // $FFBF identifica o chip customizado quando $FFD6 e $F3; $10 e o CX4.
                 if (info.chipset == 0xF3 && rom[b + 0x0F] == 0x10) info.coproc = Coproc::Cx4;
