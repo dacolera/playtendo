@@ -605,6 +605,158 @@ public:
     }
 };
 
+
+// ---------------------------------------------------------------- 167 (Subor) e 166
+// Quatro registros em $8000/$A000/$C000/$E000; o banco de 16 KB e o XOR de
+// dois pares (F^f em A19, EDCBA^edcba em A18-A14). MM: 0 UNROM-512 com o
+// fixo em $20, 1 reverso com o fixo em $1F, 2-3 NROM-256 com A14 invertido.
+// O 166 sao dumps com a ordem errada: fixo $07 no modo 0 e A14 sem inverter.
+struct SuborState {
+    uint8_t r[4] = {};
+};
+class Subor final : public MapperWith<SuborState> {
+public:
+    Subor(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        s_.r[(addr >> 13) & 3] = v;
+        update();
+    }
+
+private:
+    void update() {
+        const int x = (((s_.r[0] ^ s_.r[1]) & 0x10) << 1) | ((s_.r[2] ^ s_.r[3]) & 0x1F);
+        const bool old = info_.mapper == 166;
+        switch ((s_.r[1] >> 2) & 3) {
+        case 0: set_prg16(0, x); set_prg16(1, old ? 0x07 : 0x20); break;
+        case 1: set_prg16(0, 0x1F); set_prg16(1, x); break;
+        default:
+            if (old) { set_prg16(0, x & ~1); set_prg16(1, x | 1); }
+            else { set_prg16(0, x | 1); set_prg16(1, x & ~1); }
+            break;
+        }
+        set_mirroring((s_.r[0] & 1) ? Mirroring::Vertical : Mirroring::Horizontal);
+    }
+};
+
+// ---------------------------------------------------------------- 168: Racermate Challenge 2
+// $8000-$BFFF: PPxx CCCC (PRG de 16 KB em $8000, CHR RAM de 4 KB em $1000,
+// 64 KB no total). $C000-$FFFF bit 2: 1 reconhece e congela a IRQ em 0, 0
+// deixa contar M2; a linha fica ativa enquanto o bit de 1024 estiver em 1.
+struct M168State {
+    uint8_t frozen = 1;
+    uint8_t locked = 1;  // RAM com bateria (bancos fisicos 8-15) protegida ao ligar
+    uint16_t counter = 0;
+};
+class M168 final : public MapperWith<M168State> {
+public:
+    M168(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        if (chr_is_ram_ && chr_.size() < 65536) chr_.assign(65536, 0);
+        set_prg16(0, 0);
+        set_prg16(1, -1);
+        set_chr4(0, 0);
+        set_chr4(1, 0);
+        set_mirroring(Mirroring::Vertical);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        if (addr < 0xC000) {
+            set_prg16(0, v >> 6);
+            set_chr4(1, 0x0F - (v & 0x0F));  // placa usa o complemento do registro
+            return;
+        }
+        const uint8_t bit = (v >> 2) & 1;
+        if (s_.frozen && !bit) s_.locked = 0;  // 1 -> 0 libera a RAM
+        s_.frozen = bit;
+        if (s_.frozen) s_.counter = 0;
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        if (addr < 0x2000 && s_.locked && protected_slot(addr)) return 0;
+        return Mapper::ppu_read(addr);
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x2000 && s_.locked && protected_slot(addr)) return;
+        Mapper::ppu_write(addr, v);
+    }
+    void cpu_cycle() override {
+        if (!s_.frozen) s_.counter = uint16_t((s_.counter + 1) & 0x7FF);
+    }
+    bool irq() const override { return s_.counter & 0x400; }
+
+private:
+    bool protected_slot(uint16_t addr) const { return base_.chr_off[addr >> 10] >= 8 * 4096; }
+};
+
+// ---------------------------------------------------------------- 234: Maxi 15
+// Os registros mudam pelo valor lido (ou pelo valor que sobra do conflito de
+// barramento numa escrita): $FF80-$FF9F externo (MOQq BBBb, trava quando
+// qualquer bit de Q/q/BBBb liga), $FFE8-$FFF7 interno (.cCC ...P).
+struct M234State {
+    uint8_t outer = 0, inner = 0;
+};
+class M234 final : public MapperWith<M234State> {
+public:
+    M234(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        const uint8_t v = Mapper::cpu_read(addr, open_bus);
+        latch(addr, v);
+        return v;
+    }
+    uint8_t peek(uint16_t addr) override { return Mapper::cpu_read(addr, 0); }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return;
+        latch(addr, uint8_t(v & Mapper::cpu_read(addr, 0xFF)));
+    }
+    void reset(bool) override {
+        s_ = M234State{};
+        update();
+    }
+
+private:
+    void latch(uint16_t addr, uint8_t v) {
+        if (addr >= 0xFF80 && addr <= 0xFF9F) {
+            if (s_.outer & 0x3F) return;
+            s_.outer = v;
+        } else if (addr >= 0xFFE8 && addr <= 0xFFF7) {
+            s_.inner = v;
+        } else {
+            return;
+        }
+        update();
+    }
+    void update() {
+        const int o = s_.outer, n = s_.inner;
+        const int q = (o & 0x20) && !(o & 0x10) ? 1 : 0;  // ROMs 3+4
+        if (o & 0x40) {  // NINA-03
+            set_prg32((q << 4) | (o & 0x0E) | (n & 1));
+            set_chr8((q << 6) | ((o & 0x0E) << 2) | ((n >> 4) & 7));
+        } else {  // CNROM
+            set_prg32((q << 4) | (o & 0x0F));
+            set_chr8((q << 6) | ((o & 0x0F) << 2) | ((n >> 4) & 3));
+        }
+        set_mirroring((o & 0x80) ? Mirroring::Horizontal : Mirroring::Vertical);
+    }
+};
+
+// ---------------------------------------------------------------- 521: DREAMTECH01 (Korean Igo)
+// $5020 (mascara $F030): banco de 16 KB em $8000; $C000 fixo no ultimo
+// banco do arquivo, que vem de outro chip.
+class Dreamtech01 final : public Mapper {
+public:
+    Dreamtech01(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_prg16(0, 0);
+        set_prg16(1, -1);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if ((addr & 0xF030) == 0x5020) set_prg16(0, v & 0x1F);
+        else Mapper::cpu_write(addr, v);
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -629,6 +781,10 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 117: return std::make_unique<M117>(info, prg, chr);
     case 190: return std::make_unique<M190>(info, prg, chr);
     case 193: return std::make_unique<M193>(info, prg, chr);
+    case 166: case 167: return std::make_unique<Subor>(info, prg, chr);
+    case 168: return std::make_unique<M168>(info, prg, chr);
+    case 234: return std::make_unique<M234>(info, prg, chr);
+    case 521: return std::make_unique<Dreamtech01>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }

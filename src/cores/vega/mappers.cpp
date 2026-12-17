@@ -118,14 +118,15 @@ struct Mmc3State {
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
     uint8_t a12 = 0;
     uint8_t outer = 0;  // 47: bloco de 128 KB; 37: registro Q de 3 bits
-    uint8_t ex[2] = {};  // 114, 115, 187, 189: registros extras da placa
-    uint8_t pad_[4] = {};
+    uint8_t ex[3] = {};  // 114, 115, 123, 187, 189, 215, 262: registros extras da placa
+    uint8_t pad_[3] = {};
     uint64_t cycle = 0, a12_low_since = 0;
 };
 class Mmc3 final : public MapperWith<Mmc3State> {
 public:
     Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
-        if (info_.mapper == 119) chr_ram_.assign(8192, 0);
+        if (info_.mapper == 119 || info_.mapper == 262) chr_ram_.assign(8192, 0);
+        if (info_.mapper == 215) s_.ex[1] = 0x0F;
         if (info_.mapper == 74) chr_ram_.assign(2048, 0);
         update();
     }
@@ -135,6 +136,8 @@ public:
     // duas metades de 512 bytes com leitura e escrita habilitadas em $A001
     // (bits 5/4 a de baixo, 7/6 a de cima), tudo sob o bit 5 de $8000.
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        // 262: $4100 le o jumper do titulo (0 = Street Heroes).
+        if (info_.mapper == 262 && (addr & 0xC100) == 0x4100) return uint8_t(open_bus & 0x7F);
         // 187: a protecao em $5000-$5FFF so confere o bit 7 em 1.
         if (info_.mapper == 187 && addr >= 0x5000 && addr < 0x6000) return uint8_t(open_bus | 0x80);
         // 115: $6002 le os jumpers (todos abertos).
@@ -165,6 +168,35 @@ public:
             addr = uint16_t((addr & 0xE000) | ((addr >> 10) & 1));
         }
         if (board_regs(addr, v)) return;
+        // 263 (KOF97): A12 faz o papel de A0 e os bits do dado vem trocados.
+        if (info_.mapper == 263 && addr >= 0x8000) {
+            addr = uint16_t((addr & 0xE000) | ((addr >> 12) & 1));
+            v = uint8_t((v & 0xD8) | ((v & 0x20) >> 4) | ((v & 4) << 3) | ((v & 2) >> 1) | ((v & 1) << 2));
+        }
+        // 123: indices do $8000 embaralhados como no 114.
+        if (info_.mapper == 123 && (addr & 0xE001) == 0x8000) {
+            static constexpr uint8_t kIdx[8] = {0, 3, 1, 5, 6, 7, 2, 4};
+            v = uint8_t((v & 0xC0) | kIdx[v & 7]);
+        }
+        // 215: oito padroes de embaralhamento de endereco e de indice ($5007).
+        if (info_.mapper == 215 && addr >= 0x8000) {
+            static constexpr uint16_t kAddr[3][8] = {
+                {0xA001, 0xA000, 0x8000, 0xC000, 0x8001, 0xC001, 0xE000, 0xE001},   // modo 1
+                {0xC001, 0x8000, 0x8001, 0xA000, 0xA001, 0xE001, 0xE000, 0xC000},   // modo 3
+                {0xA001, 0x8001, 0x8000, 0xC000, 0xA000, 0xC001, 0xE000, 0xE001}};  // modo 4
+            static constexpr uint8_t kIdx[5][8] = {{0, 1, 2, 3, 4, 5, 6, 7},
+                                                   {0, 2, 6, 1, 7, 3, 4, 5},
+                                                   {0, 5, 4, 1, 7, 2, 6, 3},
+                                                   {0, 6, 3, 7, 5, 2, 4, 1},
+                                                   {0, 2, 5, 3, 6, 1, 7, 4}};
+            const int mode = s_.ex[2] & 7;
+            const int a = ((addr >> 12) & 6) | (addr & 1);
+            if (mode == 1) addr = kAddr[0][a];
+            else if (mode == 3) addr = kAddr[1][a];
+            else if (mode == 4) addr = kAddr[2][a];
+            else addr = uint16_t(addr & 0xE001);
+            if (addr == 0x8000 && mode >= 1 && mode <= 4) v = uint8_t((v & 0xC0) | kIdx[mode][v & 7]);
+        }
         // 114: enderecos e indices de registro embaralhados.
         if (info_.mapper == 114 || info_.mapper == 182) {
             if (addr >= 0x8000) {
@@ -242,6 +274,20 @@ public:
             if ((addr & 0xF001) != 0x5000) return false;
             s_.ex[0] = v;
             break;
+        case 123:
+            if ((addr & 0xF800) != 0x5800) return false;
+            s_.ex[0] = v;
+            break;
+        case 215:
+            if ((addr & 0xF000) != 0x5000) return false;
+            if ((addr & 7) == 0) s_.ex[0] = v;
+            else if ((addr & 7) == 1) s_.ex[1] = v;
+            else if ((addr & 7) == 7) s_.ex[2] = v;
+            break;
+        case 262:
+            if ((addr & 0xC100) != 0x4100 || addr >= 0x6000) return false;
+            s_.ex[0] = v;
+            break;
         case 189:
             if (addr < 0x4100 || addr >= 0x8000) return false;
             s_.ex[0] = uint8_t((v | (v >> 4)) & 0x0F);
@@ -274,6 +320,20 @@ public:
         case 189:
             set_prg32(s_.ex[0] & 7);
             return;
+        case 123: {
+            const uint8_t e = s_.ex[0];
+            if (!(e & 0x40)) return;
+            bank16 = (e & 1) | ((e & 4) >> 1) | ((e & 0x10) >> 2) | ((e & 0x20) >> 2);
+            nrom256 = e & 2;
+            break;
+        }
+        case 215: {
+            const uint8_t e = s_.ex[0], o = s_.ex[1];
+            if (!(e & 0x80)) return;
+            bank16 = (e & 0x40) ? ((e & 7) | ((o & 0x10) >> 1) | ((o & 3) << 4)) : ((e & 0x0F) | ((o & 3) << 4));
+            nrom256 = e & 0x20;
+            break;
+        }
         default: return;
         }
         if (nrom256) {
@@ -323,7 +383,8 @@ private:
         if (s_.irq_counter == 0 && s_.irq_enabled && !(mmc3a && s_.irq_latch == 0)) s_.irq_flag = 1;
     }
     void update() {
-        if (info_.mirroring != Mirroring::FourScreen)
+        if (info_.mapper == 262) set_mirroring(Mirroring::FourScreen);  // 4 KB de VRAM na placa
+        else if (info_.mirroring != Mirroring::FourScreen)
             set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
         base_.prg_ram_enabled = (s_.ram_protect & 0x80) != 0;  // MMC6 usa cpu_read/cpu_write proprios
         base_.prg_ram_writable = !(s_.ram_protect & 0x40);
@@ -333,6 +394,11 @@ private:
         if (m47) prg_mask = 0x0F, prg_or = s_.outer << 4;
         if (info_.mapper == 245) prg_mask = 0x1F, prg_or = (s_.regs[0] & 2) << 4;
         if (info_.mapper == 115) prg_mask = 0x1F, prg_or = (s_.ex[0] & 0x40) >> 1;
+        // 215: bloco de 256 KB (PP) ou de 128 KB (com p) quando $5000 bit 6.
+        if (info_.mapper == 215) {
+            if (s_.ex[0] & 0x40) prg_mask = 0x0F, prg_or = ((s_.ex[1] & 0x10)) | ((s_.ex[1] & 3) << 5);
+            else prg_mask = 0x1F, prg_or = (s_.ex[1] & 3) << 5;
+        }
         // 37 (ZZ): Q2 escolhe a metade alta (128 KB); com Q2 = 0 o bloco e de
         // 64 KB e A16 vem de Q0 & Q1.
         if (info_.mapper == 37) {
@@ -373,6 +439,19 @@ private:
             if (info_.mapper == 37) b = (b & 0x7F) | ((s_.outer & 4) << 5);
             if (info_.mapper == 114 || info_.mapper == 182 || info_.mapper == 115) b = (b & 0xFF) | ((s_.ex[1] & 1) << 8);
             if (info_.mapper == 187 && slot >= 4) b = (b & 0xFF) | 0x100;  // CHR A18 = PPU A12
+            if (info_.mapper == 215) {
+                const uint8_t o = s_.ex[1];
+                b = (s_.ex[0] & 0x40) ? ((b & 0x7F) | ((o & 0x20) << 2) | ((o & 0x0C) << 6))
+                                      : ((b & 0xFF) | ((o & 0x0C) << 6));
+            }
+            if (info_.mapper == 262) {
+                if (s_.ex[0] & 0x40) {  // CHR RAM de 8 KB sem banco
+                    ram_slot_[slot] = int8_t(slot);
+                    continue;
+                }
+                static constexpr int kBit[8] = {3, 3, 2, 2, 0, 0, 1, 1};
+                b = (b & 0xFF) | (((s_.ex[0] >> kBit[slot]) & 1) << 8);
+            }
             set_chr1(slot, b);
         }
         // TxSROM: cada nametable usa o bit 7 do banco da janela correspondente
@@ -498,7 +577,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
