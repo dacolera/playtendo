@@ -276,37 +276,55 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
 void VegaCore::run_oam_dma(uint16_t halted_addr) {
     dma_count_++;
     sys_.oam_dma_pending = 0;
-    // Ciclo de parada: a CPU repete a leitura que ia fazer.
-    begin_cycle(true);
-    bus_read(halted_addr);
-    end_cycle(true);
-    // Alinhamento: as leituras da DMA caem em ciclos pares.
-    if (sys_.cpu_cycle & 1) {
-        begin_cycle(true);
-        bus_read(halted_addr);
-        end_cycle(true);
-    }
+    // Ciclo a ciclo: a OAM le nos ciclos get (pares) e escreve nos put. Um
+    // pedido do DMC no meio usa o ciclo atual como parada e o seguinte como
+    // ciclo falso, ambos sobrepostos a OAM; depois toma o proximo ciclo get
+    // para ler a amostra, e a OAM espera. Ciclos sem trabalho repetem a
+    // leitura que a CPU ia fazer.
     const uint16_t base = uint16_t(sys_.oam_dma_page << 8);
-    for (int i = 0; i < 256; ++i) {
-        // Busca do DMC no meio da DMA de OAM: usa um ciclo de leitura e o
-        // seguinte realinha.
-        if (sys_.dmc_dma_pending) {
+    int i = 0;
+    bool have = false, halted = false;
+    uint8_t v = 0;
+    int dmc = 0;  // 0 nada, 1 parada feita, 2 falso feito (pronto para ler)
+    for (;;) {
+        apu_step();
+        const bool get = !(sys_.cpu_cycle & 1);
+        const bool dmc_new = sys_.dmc_dma_pending && dmc == 0;
+        if (dmc == 2 && get) {
             dmc_get_cycle();
+            dmc = 0;
+            continue;
+        }
+        const bool oam_left = i < 256 || have;
+        if (!oam_left && dmc == 0 && !dmc_new) break;
+        if (halted && oam_left && !get && have) {
+            begin_cycle(false);
+            ppu_.write_oam_dma(v);
+            end_cycle(false);
+            have = false;
+            ++i;
+        } else {
             begin_cycle(true);
-            bus_read(halted_addr);
+            if (halted && oam_left && get && !have) {
+                v = bus_read(uint16_t(base | i));
+                have = true;
+            } else {
+                bus_read(halted_addr);  // parada, alinhamento ou ciclo do DMC
+            }
             end_cycle(true);
         }
-        begin_cycle(true);
-        const uint8_t v = bus_read(uint16_t(base | i));
-        end_cycle(true);
-        begin_cycle(false);
-        ppu_.write_oam_dma(v);
-        end_cycle(false);
+        if (dmc_new) dmc = 1;
+        else if (dmc == 1) dmc = 2;
+        halted = true;
     }
 }
 
 void VegaCore::dmc_get_cycle() {
     sys_.dmc_dma_pending = 0;
+    if (apu_.dmc_dma_aborted()) {
+        apu_.dmc_dma_cancel();
+        return;
+    }
     begin_cycle(true);
     const uint8_t v = bus_read(apu_.dmc_dma_addr());
     end_cycle(true);
@@ -315,6 +333,15 @@ void VegaCore::dmc_get_cycle() {
 
 void VegaCore::run_dmc_dma(uint16_t halted_addr) {
     dma_count_++;
+    if (apu_.dmc_dma_aborted()) {
+        // Abortada: so o ciclo de parada.
+        sys_.dmc_dma_pending = 0;
+        apu_.dmc_dma_cancel();
+        begin_cycle(true);
+        bus_read(halted_addr);
+        end_cycle(true);
+        return;
+    }
     // Parada + ciclo falso, ambos repetindo a leitura da CPU (efeito colateral
     // em $4016 e $2007, como no console), alinhamento e a leitura da amostra.
     begin_cycle(true);

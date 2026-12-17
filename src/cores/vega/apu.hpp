@@ -47,7 +47,8 @@ struct ApuState {
     ApuTriangle tri;
     ApuNoise noise;
     ApuDmc dmc;
-    uint8_t pad0_[2] = {};
+    uint8_t dmc_stop_age = 0;  // ciclos desde a escrita que desligou o DMC (0 = nenhuma)
+    uint8_t dmc_abort = 0;     // a DMA pedida para a CPU um ciclo e nao busca nada
     uint32_t fc_cycle = 0;        // ciclos desde o ultimo reset do frame counter
     uint8_t fc_mode5 = 0, fc_irq_inhibit = 0, fc_irq = 0;
     uint8_t fc_pending = 0, fc_pending_value = 0, fc_pending_delay = 0;
@@ -104,6 +105,8 @@ public:
 
     // DMA do DMC: endereco a buscar e entrega do byte lido.
     uint16_t dmc_dma_addr() const { return st_.dmc.cur_addr; }
+    bool dmc_dma_aborted() const { return st_.dmc_abort; }
+    void dmc_dma_cancel() { st_.dmc.dma_pending = 0; st_.dmc_abort = 0; }
     void dmc_dma_complete(uint8_t value);
 
     // Amostras estereo int16 geradas desde o ultimo take.

@@ -203,12 +203,14 @@ void Apu::write(uint16_t addr, uint8_t v) {
         }
         st_.dmc.irq_flag = 0;
         if (!(v & 0x10)) {
+            if (st_.dmc.bytes_left) st_.dmc_stop_age = 1;
             st_.dmc.bytes_left = 0;
         } else if (st_.dmc.bytes_left == 0) {
             st_.dmc.cur_addr = st_.dmc.sample_addr;
             st_.dmc.bytes_left = st_.dmc.sample_len;
-            // Com o buffer vazio, a primeira busca sai depois de alguns ciclos.
-            if (!st_.dmc.buffer_full) st_.dmc.enable_delay = st_.odd_cycle ? 2 : 3;
+            // O canal so passa a buscar 3 ou 4 ciclos depois da escrita (4 se
+            // ela cai num ciclo get), mesmo que o buffer esvazie antes disso.
+            st_.dmc.enable_delay = st_.odd_cycle ? 4 : 3;
         }
         break;
     case 0x4017:
@@ -360,7 +362,22 @@ void Apu::dmc_clock() {
 
 void Apu::dmc_start_if_needed() {
     ApuDmc& d = st_.dmc;
-    if (!d.buffer_full && d.bytes_left && !d.dma_pending) {
+    // Canal recem-desligado: a parada so chega a unidade de DMA depois. Um
+    // pedido no ciclo seguinte a escrita ainda busca; no 2o ou 3o ciclo a DMA
+    // para a CPU por um ciclo e e abortada.
+    if (!d.buffer_full && !d.bytes_left && st_.dmc_stop_age && !d.dma_pending) {
+        if (st_.dmc_stop_age <= 2) {
+            d.dma_pending = 1;
+            bus_.request_dmc_dma();
+        } else if (st_.dmc_stop_age <= 4) {
+            d.dma_pending = 1;
+            st_.dmc_abort = 1;
+            bus_.request_dmc_dma();
+        }
+        return;
+    }
+    // Enquanto a escrita em $4015 nao fez efeito, o canal ainda nao busca.
+    if (!d.buffer_full && d.bytes_left && !d.dma_pending && !d.enable_delay) {
         d.dma_pending = 1;
         bus_.request_dmc_dma();
     }
@@ -372,8 +389,10 @@ void Apu::dmc_dma_complete(uint8_t value) {
     d.buffer = value;
     d.buffer_full = 1;
     d.cur_addr = d.cur_addr == 0xFFFF ? 0x8000 : uint16_t(d.cur_addr + 1);
-    if (d.bytes_left) d.bytes_left--;
-    if (d.bytes_left == 0) {
+    // Busca que ja estava a caminho quando o canal foi desligado: o byte
+    // entra no buffer, mas a amostra nao recomeca nem gera IRQ.
+    if (!d.bytes_left) return;
+    if (--d.bytes_left == 0) {
         if (d.loop) {
             d.cur_addr = d.sample_addr;
             d.bytes_left = d.sample_len;
@@ -386,6 +405,7 @@ void Apu::dmc_dma_complete(uint8_t value) {
 // ---------------------------------------------------------------- tick
 
 void Apu::tick(double expansion) {
+    if (st_.dmc_stop_age && ++st_.dmc_stop_age > 8) st_.dmc_stop_age = 0;
     // Frame counter.
     bool q = false, h = false;
     // O flag lido em $4015 so cai na passagem de put para get.
