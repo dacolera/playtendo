@@ -107,6 +107,7 @@ bool parse_cart(std::span<const uint8_t> file, CartInfo& info, std::vector<uint8
         const bool has_ram = low == 1 || low == 2 || low == 4 || low == 5;
         info.sram_size = (has_ram && sz > 0 && sz <= 8) ? (1024u << sz) : 0;
         info.battery = info.sram_size && (low == 2 || low == 5);
+        if (low >= 3) info.coproc = (info.chipset >> 4) == 3 ? Coproc::Sa1 : Coproc::Unsupported;
         const uint8_t region = rom[b + kRegion];
         info.pal = (region >= 0x02 && region <= 0x0C) || region == 0x11;
         for (uint32_t i = 0; i < 21; ++i) {
