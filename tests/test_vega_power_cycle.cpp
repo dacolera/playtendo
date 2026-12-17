@@ -91,7 +91,7 @@ int main() {
     CHECK(played.mem_read(0x6000) == 0x42);
     CHECK(played.mem_read(0x0011) == 0xFF);  // RAM interna volta ao padrao de ligar
     // ...e, tirando ela, o estado e o mesmo de ligar do zero.
-    played.mem_write(0x6000, 0x00);
+    played.mem_write(0x6000, 0xFF);  // valor da RAM do cartucho ao ligar
     const size_t diff = diff_count(state_of(played), power_on);
     if (diff) std::fprintf(stderr, "power cycle: %zu bytes diferentes de ligar do zero\n", diff);
     CHECK(diff == 0);
