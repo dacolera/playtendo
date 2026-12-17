@@ -701,18 +701,18 @@ void AtlasCore::run_dma(uint8_t mask) {
 }
 
 void AtlasCore::hdma_init() {
-    if (!sys_.hdmaen) {
-        for (auto& d : dma_) d.hdma_done = 1;
-        return;
+    // O inicio do quadro zera os flags de todos os canais; so os ligados
+    // carregam a tabela e armam a transferencia. Um canal ligado no meio do
+    // quadro segue com o que estiver nos seus registradores.
+    for (auto& d : dma_) {
+        d.hdma_done = 0;
+        d.hdma_do = 0;
     }
+    if (!sys_.hdmaen) return;
     unsigned cost = 18;
     for (int ch = 0; ch < 8; ++ch) {
         DmaChannel& d = dma_[ch];
-        if (!(sys_.hdmaen & (1 << ch))) {
-            d.hdma_done = 1;
-            continue;
-        }
-        d.hdma_done = 0;
+        if (!(sys_.hdmaen & (1 << ch))) continue;
         d.a2a = d.a1t;
         d.ntrl = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
         cost += 8;
