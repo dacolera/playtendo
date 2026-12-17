@@ -48,7 +48,7 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_), obc1_(sram_) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), dsp_(smp_.ram), wram_(0x20000, 0), sa1_(rom_, sram_), gsu_(rom_, sram_), obc1_(sram_), cx4_(rom_) {}
 AtlasCore::~AtlasCore() = default;
 
 // Versao do chip lida em VCR: a GSU2 (cartuchos acima de 1 MB) responde 4,
@@ -62,6 +62,7 @@ void AtlasCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
 bool AtlasCore::coproc_ready() const {
     switch (cart_.coproc) {
     case Coproc::Dsp: return dsp_on_;
+    case Coproc::Cx4: return cx4_on_;
     case Coproc::Unsupported: return false;
     default: return true;
     }
@@ -120,6 +121,7 @@ bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
     obc1_on_ = cart_.coproc == Coproc::Obc1;
     if (cart_.coproc == Coproc::Dsp) setup_dsp();
     else dsp_on_ = false;
+    cx4_on_ = cart_.coproc == Coproc::Cx4 && cx4_.load(firmware_[size_t(Firmware::SnesCx4)]);
     // A BW-RAM do SA-1 e a RAM do cartucho; sem tamanho no header, 2 KB.
     if (sa1_on_ && !cart_.sram_size) cart_.sram_size = 0x800;
     sram_.assign(cart_.sram_size, 0xFF);
@@ -141,6 +143,7 @@ void AtlasCore::reset(bool hard_reset) {
         if (sa1_on_) sa1_.power(pal_);
         if (gsu_on_) gsu_.power(gsu_version());
         if (dsp_on_) upd_.power();
+        if (cx4_on_) cx4_.power();
     } else {
         sys_.nmitimen = 0;
         sys_.hdmaen = 0;
@@ -162,6 +165,7 @@ void AtlasCore::reset(bool hard_reset) {
             gsu_.s.clock = clock;
         }
         if (dsp_on_) upd_.power();
+        if (cx4_on_) cx4_.power();
     }
     sys_.frame_done = 0;
     cpu_.reset();
@@ -238,6 +242,7 @@ void AtlasCore::advance(unsigned clocks) {
         sys_.apu_debt += sys_.apu_accum / mhz;
         sys_.apu_accum %= mhz;
         if (dsp_on_) upd_.run(step, mhz);
+        if (cx4_on_) cx4_.run(step, mhz);
         clocks -= step;
         if (sys_.autojoy_left) sys_.autojoy_left = uint16_t(sys_.autojoy_left > step ? sys_.autojoy_left - step : 0);
 
@@ -351,6 +356,7 @@ uint8_t AtlasCore::peek(uint32_t addr) {
     if (chip_on() && ((bank & 0x40) || (a >= 0x2200 && (a < 0x4000 || a >= 0x6000))))
         return sa1_on_ ? sa1_.snes_peek(addr, sys_.mdr) : gsu_.snes_peek(addr, sys_.mdr);
     if (obc1_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return obc1_.read(uint16_t(a));
+    if (cx4_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return cx4_.read(uint16_t(a));
     if (!(bank & 0x40) && a < 0x8000 && !(a >= 0x6000)) return sys_.mdr;
     uint32_t off = 0;
     switch (map_cart(cart_, addr, off)) {
@@ -386,6 +392,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
         return wram_[((bank & 1) << 16) | a];
     }
     if (chip_on()) return chip_read(addr);
+    if (cx4_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return cx4_.read(uint16_t(a));
     if (dsp_on_) {
         bool sr = false;
         if (dsp_hit(addr, sr)) return upd_.read(sr);
@@ -430,6 +437,7 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
         return;
     }
     if (chip_on()) return chip_write(addr, value);
+    if (cx4_on_ && !(bank & 0x40) && a >= 0x6000 && a < 0x8000) return cx4_.write(uint16_t(a), value);
     if (dsp_on_) {
         bool sr = false;
         if (dsp_hit(addr, sr)) return upd_.write(sr, value);
@@ -737,7 +745,8 @@ size_t AtlasCore::state_size() const {
     return sizeof(CpuState) + sizeof(SystemState) + sizeof(dma_) + sizeof(PpuRegs) + sizeof(PpuMem) + wram_.size() +
            sram_.size() + sizeof(SmpState) + sizeof(smp_.ram) + sizeof(DspState) +
            (sa1_on_ ? sizeof(CpuState) + sizeof(Sa1State) + sizeof(sa1_.iram) : 0) +
-           (gsu_on_ ? sizeof(GsuState) + sizeof(gsu_.cache) : 0) + (dsp_on_ ? sizeof(Upd7725State) : 0);
+           (gsu_on_ ? sizeof(GsuState) + sizeof(gsu_.cache) : 0) + (dsp_on_ ? sizeof(Upd7725State) : 0) +
+           (cx4_on_ ? sizeof(Cx4State) : 0);
 }
 
 bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
@@ -767,6 +776,7 @@ bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
         put(gsu_.cache, sizeof(gsu_.cache));
     }
     if (dsp_on_) put(&upd_.s, sizeof(Upd7725State));
+    if (cx4_on_) put(&cx4_.s, sizeof(Cx4State));
     return true;
 }
 
@@ -797,6 +807,7 @@ bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
         get(gsu_.cache, sizeof(gsu_.cache));
     }
     if (dsp_on_) get(&upd_.s, sizeof(Upd7725State));
+    if (cx4_on_) get(&cx4_.s, sizeof(Cx4State));
     ppu_.vdisp_end = (ppu_.r.setini & 0x04) ? 240 : 225;
     return true;
 }

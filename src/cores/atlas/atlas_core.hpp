@@ -7,6 +7,7 @@
 #include "cart.hpp"
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
+#include "cx4.hpp"
 #include "dsp.hpp"
 #include "gsu.hpp"
 #include "obc1.hpp"
@@ -144,6 +145,8 @@ private:
     Gsu gsu_;
     Obc1 obc1_;
     Upd7725 upd_;
+    Cx4 cx4_;
+    bool cx4_on_ = false;
     bool sa1_on_ = false, gsu_on_ = false, obc1_on_ = false, dsp_on_ = false;
     enum class DspMap : uint8_t { Lo1M, Lo2M, Hi, Lo20 } dsp_map_ = DspMap::Lo1M;
     std::vector<uint8_t> firmware_[size_t(Firmware::Count)];
