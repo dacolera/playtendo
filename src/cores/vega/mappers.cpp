@@ -118,7 +118,8 @@ struct Mmc3State {
     uint8_t irq_latch = 0, irq_counter = 0, irq_reload = 0, irq_enabled = 0, irq_flag = 0;
     uint8_t a12 = 0;
     uint8_t outer = 0;  // 47: bloco de 128 KB; 37: registro Q de 3 bits
-    uint8_t pad_[6] = {};
+    uint8_t ex[2] = {};  // 114, 115, 187, 189: registros extras da placa
+    uint8_t pad_[4] = {};
     uint64_t cycle = 0, a12_low_since = 0;
 };
 class Mmc3 final : public MapperWith<Mmc3State> {
@@ -134,6 +135,13 @@ public:
     // duas metades de 512 bytes com leitura e escrita habilitadas em $A001
     // (bits 5/4 a de baixo, 7/6 a de cima), tudo sob o bit 5 de $8000.
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        // 187: a protecao em $5000-$5FFF so confere o bit 7 em 1.
+        if (info_.mapper == 187 && addr >= 0x5000 && addr < 0x6000) return uint8_t(open_bus | 0x80);
+        // 115: $6002 le os jumpers (todos abertos).
+        if (info_.mapper == 115 && addr >= 0x6000 && addr < 0x8000) {
+            if ((addr & 0xE003) == 0x6002) return uint8_t(open_bus & 0xF8);
+            return open_bus;
+        }
         if (!mmc6() || addr >= 0x8000 || addr < 0x6000) return Mapper::cpu_read(addr, open_bus);
         if (addr < 0x7000 || !(s_.select & 0x20) || prg_ram_.empty()) return open_bus;
         const bool hi = addr & 0x200;
@@ -155,6 +163,19 @@ public:
         if (info_.mapper == 250 && addr >= 0x8000) {
             v = uint8_t(addr & 0xFF);
             addr = uint16_t((addr & 0xE000) | ((addr >> 10) & 1));
+        }
+        if (board_regs(addr, v)) return;
+        // 114: enderecos e indices de registro embaralhados.
+        if (info_.mapper == 114 || info_.mapper == 182) {
+            if (addr >= 0x8000) {
+                static constexpr uint16_t kAddr[2][8] = {
+                    {0xA001, 0xA000, 0x8000, 0xC000, 0x8001, 0xC001, 0xE000, 0xE001},
+                    {0xA001, 0x8001, 0x8000, 0xC001, 0xA000, 0xC000, 0xE000, 0xE001}};
+                static constexpr uint8_t kIndex[2][8] = {{0, 3, 1, 5, 6, 7, 2, 4}, {0, 2, 5, 3, 6, 1, 7, 4}};
+                const int sub = info_.submapper == 1 ? 1 : 0;
+                addr = kAddr[sub][((addr >> 12) & 6) | (addr & 1)];
+                if (addr == 0x8000) v = uint8_t((v & 0xC0) | kIndex[sub][v & 7]);
+            }
         }
         // MMC6: $A001 so aceita escrita com a RAM ligada em $8000.
         if (mmc6() && (addr & 0xE001) == 0xA001 && !(s_.select & 0x20)) return;
@@ -205,6 +226,65 @@ public:
     void ppu_addr(uint16_t addr) override { watch_a12(addr); }
     bool mmc6() const { return info_.mapper == 4 && info_.submapper == 1; }
 
+    // Registros extras das placas derivadas do MMC3. Devolve true se a
+    // escrita foi consumida.
+    bool board_regs(uint16_t addr, uint8_t v) {
+        switch (info_.mapper) {
+        case 114: case 182:
+            if (addr < 0x6000 || addr >= 0x8000) return false;
+            s_.ex[addr & 1] = v;
+            break;
+        case 115:
+            if (addr < 0x6000 || addr >= 0x8000) return false;
+            if ((addr & 3) < 2) s_.ex[addr & 1] = v;
+            break;
+        case 187:
+            if ((addr & 0xF001) != 0x5000) return false;
+            s_.ex[0] = v;
+            break;
+        case 189:
+            if (addr < 0x4100 || addr >= 0x8000) return false;
+            s_.ex[0] = uint8_t((v | (v >> 4)) & 0x0F);
+            break;
+        default: return false;
+        }
+        update();
+        return true;
+    }
+    // Sobrepoe o PRG do MMC3 com NROM-128/256 quando a placa manda.
+    void board_prg() {
+        int bank16 = -1;
+        bool nrom256 = false;
+        switch (info_.mapper) {
+        case 114: case 182:
+            if (!(s_.ex[0] & 0x80)) return;
+            bank16 = s_.ex[0] & 0x0F;
+            nrom256 = s_.ex[0] & 0x20;
+            break;
+        case 115:
+            if (!(s_.ex[0] & 0x80)) return;
+            bank16 = (s_.ex[0] & 0x0F) | ((s_.ex[0] & 0x40) >> 2);
+            nrom256 = s_.ex[0] & 0x20;
+            break;
+        case 187:
+            if (!(s_.ex[0] & 0x80)) return;
+            bank16 = (s_.ex[0] >> 1) & 0x0F;
+            nrom256 = s_.ex[0] & 0x20;
+            break;
+        case 189:
+            set_prg32(s_.ex[0] & 7);
+            return;
+        default: return;
+        }
+        if (nrom256) {
+            set_prg16(0, bank16 & ~1);
+            set_prg16(1, bank16 | 1);
+        } else {
+            set_prg16(0, bank16);
+            set_prg16(1, bank16);
+        }
+    }
+
 protected:
     size_t extra_size() const override { return sizeof(Mmc3State) + chr_ram_.size(); }
     void save_extra(uint8_t* out) const override {
@@ -238,7 +318,9 @@ private:
         } else {
             s_.irq_counter--;
         }
-        if (s_.irq_counter == 0 && s_.irq_enabled) s_.irq_flag = 1;
+        // 114 tem a IRQ do MMC3A: latch 0 nao dispara.
+        const bool mmc3a = info_.mapper == 114 || info_.mapper == 182;
+        if (s_.irq_counter == 0 && s_.irq_enabled && !(mmc3a && s_.irq_latch == 0)) s_.irq_flag = 1;
     }
     void update() {
         if (info_.mirroring != Mirroring::FourScreen)
@@ -250,6 +332,7 @@ private:
         int prg_mask = 0xFF, prg_or = 0, last = -1, second = -2;
         if (m47) prg_mask = 0x0F, prg_or = s_.outer << 4;
         if (info_.mapper == 245) prg_mask = 0x1F, prg_or = (s_.regs[0] & 2) << 4;
+        if (info_.mapper == 115) prg_mask = 0x1F, prg_or = (s_.ex[0] & 0x40) >> 1;
         // 37 (ZZ): Q2 escolhe a metade alta (128 KB); com Q2 = 0 o bloco e de
         // 64 KB e A16 vem de Q0 & Q1.
         if (info_.mapper == 37) {
@@ -288,12 +371,15 @@ private:
             ram_slot_[slot] = -1;
             if (m47) b = (b & 0x7F) | (s_.outer << 7);
             if (info_.mapper == 37) b = (b & 0x7F) | ((s_.outer & 4) << 5);
+            if (info_.mapper == 114 || info_.mapper == 182 || info_.mapper == 115) b = (b & 0xFF) | ((s_.ex[1] & 1) << 8);
+            if (info_.mapper == 187 && slot >= 4) b = (b & 0xFF) | 0x100;  // CHR A18 = PPU A12
             set_chr1(slot, b);
         }
         // TxSROM: cada nametable usa o bit 7 do banco da janela correspondente
         // em $0000-$0FFF.
         if (info_.mapper == 118)
             for (int n = 0; n < 4; ++n) base_.nt_page[n] = uint16_t((bank[n] >> 7) & 1);
+        board_prg();
     }
 };
 
@@ -412,7 +498,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 37: case 47: case 74: case 250: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
