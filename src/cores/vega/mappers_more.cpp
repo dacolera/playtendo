@@ -1084,6 +1084,98 @@ private:
     }
 };
 
+
+// ---------------------------------------------------------------- 162/163: Waixing FS304 e Nanjing FC-001
+// 32 KB de PRG montados de $5000 (A18-A15), $5200 (A20-A19) e do modo em
+// $5300; 8 KB de CHR RAM. Com $5000 bit 7, CHR A12 vira o PPU A9 capturado
+// na ultima subida de PPU A13: a metade de cima de cada nametable usa a
+// tabela da esquerda e a de baixo a da direita. O 163 troca D0/D1 nas
+// escritas em $5000-$5200 com $5300 bit 0 e tem o bit de protecao F
+// ($5100 captura, $5101 com E inverte), lido invertido no bit 2.
+struct NanjingState {
+    uint8_t r5000 = 0, r5100 = 0, r5200 = 0, r5300 = 0;
+    uint8_t f = 0, e = 0, latch = 0, a13 = 0;
+};
+class Nanjing final : public MapperWith<NanjingState> {
+public:
+    Nanjing(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        update();
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (info_.mapper == 163 && (addr & 0xF300) == 0x5100) return uint8_t((open_bus & ~4) | (s_.f ? 0 : 4));
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    uint8_t peek(uint16_t addr) override { return cpu_read(addr, 0); }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x5000 || addr >= 0x6000) return Mapper::cpu_write(addr, v);
+        const bool n163 = info_.mapper == 163;
+        if (n163 && (addr & 0xFF00) < 0x5300 && (s_.r5300 & 1))
+            v = uint8_t((v & 0xFC) | ((v & 1) << 1) | ((v >> 1) & 1));
+        switch (addr & 0xFF00) {
+        case 0x5000: s_.r5000 = v; break;
+        case 0x5100:
+            s_.r5100 = v;
+            if (n163) {
+                if (!(addr & 1)) {
+                    s_.f = (v >> 2) & 1;
+                    s_.e = v & 1;
+                } else if (v & 1) {
+                    s_.f ^= 1;
+                }
+            }
+            break;
+        case 0x5200: s_.r5200 = v; break;
+        case 0x5300: s_.r5300 = v; break;
+        default: return;
+        }
+        update();
+    }
+    void reset(bool) override {
+        s_ = NanjingState{};
+        update();
+    }
+    uint8_t ppu_read(uint16_t addr) override {
+        watch(addr);
+        return Mapper::ppu_read(addr);
+    }
+    void ppu_write(uint16_t addr, uint8_t v) override {
+        watch(addr);
+        Mapper::ppu_write(addr, v);
+    }
+    void ppu_addr(uint16_t addr) override { watch(addr); }
+
+private:
+    void watch(uint16_t addr) {
+        const uint8_t a13 = (addr >> 13) & 1;
+        if (a13 && !s_.a13) {
+            const uint8_t l = (addr >> 9) & 1;
+            if (l != s_.latch) {
+                s_.latch = l;
+                if (s_.r5000 & 0x80) update();
+            }
+        }
+        s_.a13 = a13;
+    }
+    void update() {
+        const int a = (s_.r5300 >> 2) & 1, b = s_.r5300 & 1;
+        int a15, a16;
+        if (info_.mapper == 163) {
+            a15 = a ? (s_.r5000 & 1) : 1;
+            a16 = a ? ((s_.r5000 >> 1) & 1) : 1;
+        } else {
+            a16 = a ? ((s_.r5000 >> 1) & 1) : 1;
+            a15 = !b ? ((s_.r5100 >> 1) & 1) : (a ? (s_.r5000 & 1) : 1);
+        }
+        set_prg32(a15 | (a16 << 1) | (((s_.r5000 >> 2) & 3) << 2) | ((s_.r5200 & 3) << 4));
+        if (s_.r5000 & 0x80) {
+            set_chr4(0, s_.latch);
+            set_chr4(1, s_.latch);
+        } else {
+            set_chr8(0);
+        }
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -1116,6 +1208,7 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 91: return std::make_unique<M91>(info, prg, chr);
     case 164: return std::make_unique<M164>(info, prg, chr);
     case 96: return std::make_unique<M96>(info, prg, chr);
+    case 162: case 163: return std::make_unique<Nanjing>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }

@@ -31,8 +31,11 @@ public:
         update();
     }
     void ppu_write(uint16_t addr, uint8_t v) override {
-        // Modos 0 e 3 protegem a CHR RAM contra escrita.
-        if (addr < 0x2000 && (s_.mode == 0 || s_.mode == 3)) return;
+        // Modos 0 e 3 protegem a CHR RAM contra escrita na K-1029. So os dois
+        // multicarts reais usam a placa; os outros ROMs marcados como 15 sao
+        // conversoes de 164/227 que gravam CHR em qualquer modo, entao a
+        // protecao so vale para dumps NES 2.0.
+        if (addr < 0x2000 && info_.nes2 && (s_.mode == 0 || s_.mode == 3)) return;
         Mapper::ppu_write(addr, v);
     }
 
