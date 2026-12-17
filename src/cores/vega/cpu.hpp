@@ -18,6 +18,8 @@ public:
     virtual void cpu_write(uint16_t addr, uint8_t value) = 0;
     virtual bool nmi_line() const = 0; // nivel ativo (true = pedindo NMI)
     virtual bool irq_line() const = 0; // nivel ativo (true = pedindo IRQ)
+    // Conta as DMAs que pararam a CPU (SHA/SHX/SHY/TAS mudam quando ha uma).
+    virtual uint32_t dma_count() const { return 0; }
 };
 
 enum : uint8_t {
