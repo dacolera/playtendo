@@ -29,6 +29,8 @@ constexpr BoardEntry kBoards[] = {
     {"PNROM", 9},    {"PEEOROM", 9},   {"FJROM", 10},    {"FKROM", 10},
     {"BNROM", 34},   {"GNROM", 66},    {"MHROM", 66},
     {"SA-016-1M", 146}, {"Sachen-SA-016-1M", 146},
+    {"Sachen-8259A", 141}, {"Sachen-8259B", 138}, {"Sachen-8259C", 139}, {"Sachen-8259D", 137},
+    {"Sachen-74LS374N", 150}, {"SA-NROM", 143}, {"SA-72007", 145}, {"SA-0037", 148},
 };
 
 std::string_view strip_prefix(std::string_view b) {

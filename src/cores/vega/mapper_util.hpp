@@ -81,6 +81,8 @@ std::unique_ptr<Mapper> create_mapper_extra(const CartInfo& info, std::span<cons
                                             std::span<const uint8_t> chr);
 std::unique_ptr<Mapper> create_mapper_jy(const CartInfo& info, std::span<const uint8_t> prg,
                                          std::span<const uint8_t> chr);
+std::unique_ptr<Mapper> create_mapper_sachen(const CartInfo& info, std::span<const uint8_t> prg,
+                                             std::span<const uint8_t> chr);
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
                                            std::span<const uint8_t> chr);
 

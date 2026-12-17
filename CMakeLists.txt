@@ -54,6 +54,7 @@ add_library(playtendo_vega STATIC
   src/cores/vega/unif.cpp
   src/cores/vega/mappers_more.cpp
   src/cores/vega/mappers_jy.cpp
+  src/cores/vega/mappers_sachen.cpp
   src/cores/vega/palette.cpp
   src/cores/vega/ppu.cpp
   src/cores/vega/vega_core.cpp
