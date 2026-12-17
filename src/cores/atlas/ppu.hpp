@@ -4,6 +4,7 @@
 // por dot fica em ppu_render.cpp.
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 namespace playtendo::atlas {
 
@@ -55,12 +56,50 @@ public:
     PpuMem m;
     uint16_t vdisp_end = 225;  // primeira linha do vblank (225 ou 240)
 
+    // Desenho (ppu_render.cpp). O core chama render_to antes de cada escrita
+    // na PPU e no fim de cada linha, entao uma mudanca no meio da linha vale
+    // a partir do pixel em que aconteceu.
+    void frame_start();
+    void render_to(uint16_t line, int x_end);
+    void frame_end();
+    // Imagem do ultimo quadro em XRGB8888 (256 ou 512 de largura).
+    const uint32_t* frame(uint32_t& w, uint32_t& h) const {
+        w = out_w_;
+        h = out_h_;
+        return out_.data();
+    }
+
+    struct Pixel {
+        uint16_t color;  // BGR555
+        uint8_t rank;    // 0 = transparente; maior fica na frente
+        uint8_t math;    // participa do color math (OBJ: so paletas 4-7)
+    };
+
 private:
+    void begin_line(uint16_t line);
+    void evaluate_sprites(uint16_t line);
+    Pixel bg_pixel(int bg, int hx, bool hires) const;
+    Pixel mode7_pixel(int bg, int x) const;
+    bool window(int layer, int x) const;
+    uint16_t map_entry(int bg, int tx, int ty) const;
+    uint8_t char_pixel(uint16_t addr, int row, int col, int bpp) const;
+
     uint16_t vram_translate(uint16_t a) const;
     bool vram_access(uint16_t v) const { return forced_blank() || v >= vdisp_end; }
     void vram_prefetch() { r.vlatch = m.vram[vram_translate(r.vaddr) & 0x7FFF]; }
     uint16_t vram_step() const;
     bool pal_ = false;
+
+    // Estado da linha em desenho (refeito no inicio de cada linha; nao
+    // entra no save state porque o core so salva entre quadros).
+    struct ObjPixel { uint16_t color; uint8_t prio; uint8_t math; uint8_t on; };
+    ObjPixel obj_line_[256] = {};
+    uint16_t cur_line_ = 0xFFFF, mosaic_y0_ = 1;
+    int render_x_ = 0;
+    bool frame_hires_ = false, frame_interlace_ = false;
+    std::vector<uint32_t> fb_ = std::vector<uint32_t>(512 * 478, 0);
+    std::vector<uint32_t> out_ = std::vector<uint32_t>(256 * 224, 0);
+    uint32_t out_w_ = 256, out_h_ = 224;
 };
 
 } // namespace playtendo::atlas

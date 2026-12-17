@@ -91,6 +91,7 @@ private:
     void dsp_write(uint8_t addr, uint8_t value) override { dsp_.write(addr, value); }
     void dsp_clock() override { dsp_.clock(); }
     void sync_apu();
+    void ppu_catch_up();
 
     unsigned speed(uint32_t addr) const;
     void begin_cycle();
@@ -131,8 +132,6 @@ private:
     bool pal_ = false;
     uint8_t ram_init_ = 0x55;
     InputFrame input_{};
-    std::vector<uint32_t> framebuffer_;
-    uint32_t fb_width_ = 256, fb_height_ = 224;
     std::vector<int16_t> audio_;
 };
 
