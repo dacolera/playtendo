@@ -8,6 +8,7 @@
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
 #include "dsp.hpp"
+#include "gsu.hpp"
 #include "sa1.hpp"
 #include "smp.hpp"
 #include "ppu.hpp"
@@ -78,6 +79,7 @@ public:
     const Smp& smp() const { return smp_; }
     const Dsp& dsp() const { return dsp_; }
     Sa1* sa1() { return sa1_on_ ? &sa1_ : nullptr; }
+    Gsu* gsu() { return gsu_on_ ? &gsu_ : nullptr; }
 
 private:
     // CpuBus
@@ -87,7 +89,7 @@ private:
     uint8_t peek(uint32_t addr) override;
     bool nmi_sampled() const override { return sys_.nmi_sampled; }
     bool irq_sampled() const override { return sys_.irq_sampled; }
-    bool irq_line() const { return sys_.timeup || (sa1_on_ && sa1_.snes_irq()); }
+    bool irq_line() const { return sys_.timeup || (sa1_on_ && sa1_.snes_irq()) || (gsu_on_ && gsu_.snes_irq()); }
     void nmi_taken() override { sys_.nmi_pending = 0; sys_.nmi_sampled = 0; }
     bool wake_line() const override { return sys_.nmi_pending || irq_line(); }
     uint32_t beam() const override { return (uint32_t(sys_.vcounter) << 16) | (sys_.hclock >> 2); }
@@ -135,7 +137,12 @@ private:
     std::vector<uint8_t> sram_;
     CartInfo cart_;
     Sa1 sa1_;
-    bool sa1_on_ = false;
+    Gsu gsu_;
+    bool sa1_on_ = false, gsu_on_ = false;
+    uint8_t gsu_version() const;
+    bool chip_on() const { return sa1_on_ || gsu_on_; }
+    uint8_t chip_read(uint32_t addr) { return sa1_on_ ? sa1_.snes_read(addr, sys_.mdr) : gsu_.snes_read(addr, sys_.mdr); }
+    void chip_write(uint32_t addr, uint8_t v) { sa1_on_ ? sa1_.snes_write(addr, v) : gsu_.snes_write(addr, v); }
     Region region_hint_ = Region::NTSC;
     bool pal_ = false;
     uint8_t ram_init_ = 0x55;
