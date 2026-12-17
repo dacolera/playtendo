@@ -68,6 +68,8 @@ add_library(playtendo_atlas STATIC
   src/cores/atlas/cart.cpp
   src/cores/atlas/cpu.cpp
   src/cores/atlas/ppu.cpp
+  src/cores/atlas/smp.cpp
+  src/cores/atlas/dsp.cpp
 )
 target_include_directories(playtendo_atlas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_atlas PUBLIC playtendo_core_interface)

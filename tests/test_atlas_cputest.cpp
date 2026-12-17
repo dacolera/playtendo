@@ -1,6 +1,7 @@
-// Atlas: 65C816 contra as ROMs do snes-tests (gilyon), que testam todas as
-// instrucoes em todos os modos de enderecamento, os casos de borda de flags
-// e o comportamento de volta de pagina e de banco, com e sem modo de emulacao.
+// Atlas: 65C816 e SPC700 contra as ROMs do snes-tests (gilyon), que testam
+// todas as instrucoes em todos os modos de enderecamento, os casos de borda
+// de flags e o comportamento de volta de pagina e de banco, com e sem modo de
+// emulacao. O spctest sobe o codigo pelo protocolo da ROM de boot do SMP.
 // A ROM escreve "Success" ou "Failed" no tilemap do BG1. As ROMs ficam fora
 // do repositorio: PLAYTENDO_TESTROMS aponta para a pasta que contem
 // snes-tests/rel. Sem ela, o teste e pulado (codigo 77).
@@ -64,9 +65,9 @@ int main() {
         std::printf("PLAYTENDO_TESTROMS nao definido\n");
         return 77;
     }
-    const std::string base = std::string(dir) + "/snes-tests/rel/cputest/";
+    const std::string base = std::string(dir) + "/snes-tests/rel/";
     int rc = 0;
-    for (const char* name : {"cputest-basic.sfc", "cputest-full.sfc"}) {
+    for (const char* name : {"cputest/cputest-basic.sfc", "cputest/cputest-full.sfc", "spctest/spctest.sfc"}) {
         const int r = run(base + name);
         if (r == 77) return 77;
         rc |= r;

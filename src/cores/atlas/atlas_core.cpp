@@ -14,6 +14,7 @@ constexpr uint8_t kDmaOff[8][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0,
 
 constexpr unsigned kRefreshAt = 536, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
 constexpr unsigned kAutoJoyLen = 4224;
+constexpr int64_t kSmpHz = 1024000, kMasterHzNtsc = 21477272, kMasterHzPal = 21281370;
 
 // Botoes do contrato para a palavra serial do controle: B Y Select Start
 // Cima Baixo Esquerda Direita A X L R e quatro bits de assinatura em zero.
@@ -37,7 +38,7 @@ uint16_t pad_word(const InputState& in) {
 
 } // namespace
 
-AtlasCore::AtlasCore() : cpu_(*this), wram_(0x20000, 0) {}
+AtlasCore::AtlasCore() : cpu_(*this), smp_(*this), wram_(0x20000, 0) {}
 AtlasCore::~AtlasCore() = default;
 
 void AtlasCore::set_firmware(Firmware, std::span<const uint8_t>) {}
@@ -58,6 +59,8 @@ void AtlasCore::reset(bool hard_reset) {
         std::fill(wram_.begin(), wram_.end(), ram_init_);
         ppu_.power();
         cpu_.power();
+        smp_.power();
+        dsp_.power();
     } else {
         sys_.nmitimen = 0;
         sys_.hdmaen = 0;
@@ -66,6 +69,8 @@ void AtlasCore::reset(bool hard_reset) {
         sys_.timeup = sys_.rdnmi = sys_.nmi_line = sys_.nmi_pending = 0;
         sys_.htime = sys_.vtime = 0x1FF;
         ppu_.reset();
+        smp_.reset();
+        dsp_.reset();
     }
     sys_.frame_done = 0;
     cpu_.reset();
@@ -136,6 +141,10 @@ void AtlasCore::advance(unsigned clocks) {
         const unsigned step = std::min<unsigned>(clocks, unsigned(next - sys_.hclock));
         sys_.hclock = uint16_t(sys_.hclock + step);
         sys_.master += step;
+        sys_.apu_accum += int64_t(step) * kSmpHz;
+        const int64_t mhz = pal_ ? kMasterHzPal : kMasterHzNtsc;
+        sys_.apu_debt += sys_.apu_accum / mhz;
+        sys_.apu_accum %= mhz;
         clocks -= step;
         if (sys_.autojoy_left) sys_.autojoy_left = uint16_t(sys_.autojoy_left > step ? sys_.autojoy_left - step : 0);
 
@@ -304,7 +313,10 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
 
 uint8_t AtlasCore::bbus_read(uint8_t reg) {
     if (reg < 0x40) return ppu_.read(reg, sys_.mdr, sys_.hclock, sys_.vcounter);
-    if (reg < 0x80) return sys_.apu_out[reg & 3];
+    if (reg < 0x80) {
+        sync_apu();
+        return smp_.s.port_out[reg & 3];
+    }
     if (reg == 0x80) {
         const uint8_t v = wram_[sys_.wram_addr];
         sys_.wram_addr = (sys_.wram_addr + 1) & 0x1FFFF;
@@ -316,7 +328,8 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
 void AtlasCore::bbus_write(uint8_t reg, uint8_t value) {
     if (reg < 0x40) return ppu_.write(reg, value, sys_.hclock, sys_.vcounter);
     if (reg < 0x80) {
-        sys_.apu_in[reg & 3] = value;
+        sync_apu();
+        smp_.s.port_in[reg & 3] = value;
         return;
     }
     switch (reg) {
@@ -559,6 +572,15 @@ void AtlasCore::hdma_run() {
     if (any) advance(cost + 18);
 }
 
+// ---------------------------------------------------------------- APU
+
+// O SMP anda atras da CPU e so e posto em dia quando a CPU toca nas portas
+// (ou no fim do quadro): entre dois acessos as portas nao mudam do lado da
+// CPU, entao o resultado e o mesmo de rodar os dois em passo fino.
+void AtlasCore::sync_apu() {
+    while (sys_.apu_debt > 0) sys_.apu_debt -= int64_t(smp_.step());
+}
+
 // ---------------------------------------------------------------- quadro
 
 void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
@@ -566,6 +588,7 @@ void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
     audio_.clear();
     sys_.frame_done = 0;
     while (!sys_.frame_done) cpu_.step();
+    sync_apu();
     if (framebuffer_.size() != size_t(fb_width_) * fb_height_) framebuffer_.assign(size_t(fb_width_) * fb_height_, 0);
 }
 
@@ -573,7 +596,7 @@ void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
 
 size_t AtlasCore::state_size() const {
     return sizeof(CpuState) + sizeof(SystemState) + sizeof(dma_) + sizeof(PpuRegs) + sizeof(PpuMem) + wram_.size() +
-           sram_.size();
+           sram_.size() + sizeof(SmpState) + sizeof(smp_.ram) + sizeof(DspState);
 }
 
 bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
@@ -590,6 +613,9 @@ bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
     put(&ppu_.m, sizeof(PpuMem));
     put(wram_.data(), wram_.size());
     put(sram_.data(), sram_.size());
+    put(&smp_.s, sizeof(SmpState));
+    put(smp_.ram, sizeof(smp_.ram));
+    put(&dsp_.s, sizeof(DspState));
     return true;
 }
 
@@ -607,6 +633,9 @@ bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
     get(&ppu_.m, sizeof(PpuMem));
     get(wram_.data(), wram_.size());
     get(sram_.data(), sram_.size());
+    get(&smp_.s, sizeof(SmpState));
+    get(smp_.ram, sizeof(smp_.ram));
+    get(&dsp_.s, sizeof(DspState));
     ppu_.vdisp_end = (ppu_.r.setini & 0x04) ? 240 : 225;
     return true;
 }
