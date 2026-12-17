@@ -6,6 +6,9 @@ constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
 // Dots entre a leitura de $2007 e a busca na VRAM encher o buffer: a leitura
 // seguinte da CPU (3 dots depois) ainda encontra a busca em andamento.
 constexpr uint8_t kReadFillDots = 4;
+// Numa leitura de $2002 as flags de sprite sao amostradas depois do VBL: elas
+// ja veem o que o PPU faz nos proximos kSpriteFlagLag dots.
+constexpr int kSpriteFlagLag = 1;
 } // namespace
 
 void Ppu::power_on() {
@@ -73,10 +76,23 @@ void Ppu::mem_write(uint16_t addr, uint8_t v) {
 
 // ---------------------------------------------------------------- registradores
 
+bool Ppu::sprite_flags_clear_within(int dots) const {
+    // Dots ate o dot 1 da pre-render (0 = acontece no dot atual).
+    int until;
+    if (st_.scanline == pre_line_) until = 1 - st_.dot;
+    else if (st_.scanline == pre_line_ - 1) until = 341 - st_.dot + 1;
+    else return false;
+    return until >= 0 && until < dots;
+}
+
 uint8_t Ppu::read_reg(uint16_t addr) {
     switch (addr & 7) {
     case 2: {
         uint8_t r = uint8_t((st_.status & 0xE0) | (io_latch_read() & 0x1F));
+        // O VBL e amostrado quando M2 sobe; as flags de sprite so quando M2
+        // desce, ~1,9 dot depois (ciclo de trabalho de 15/24 do M2). Se a
+        // limpeza do dot 1 da pre-render cair nesse meio, elas saem zeradas.
+        if (sprite_flags_clear_within(kSpriteFlagLag)) r &= 0x9F;
         // Leitura um dot antes do VBL: a flag nao liga neste quadro.
         if (st_.scanline == vbl_line_ && st_.dot == 1) st_.suppress_vbl = 1;
         st_.status &= 0x7F;
@@ -298,25 +314,34 @@ void Ppu::sprite_eval() {
         if (st_.eval_done) {
             st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
         } else if (st_.eval_count < 8) {
+            // O endereco da OAM e um contador de 8 bits. Cada byte lido passa
+            // pelo comparador de faixa: no Y decide se o objeto entra (+1) ou
+            // nao (+4 e alinha); no X, fora da faixa, alinha depois do +1.
+            // Com a OAM desalinhada ($2003 antes da avaliacao) isso aparece.
+            unsigned addr = unsigned(st_.eval_n) * 4 + st_.eval_m;
+            const int step = st_.eval_sec & 3;
             st_.sec_oam[st_.eval_sec & 31] = val;
-            if (st_.eval_m == 0) {
+            if (step == 0) {
                 if (in_range) {
-                    if (st_.eval_n == 0 && d == 66) st_.eval_sprite0 = 1;
-                    st_.eval_m = 1;
+                    // O primeiro objeto avaliado (dot 66) vale como sprite 0.
+                    if (d == 66) st_.eval_sprite0 = 1;
                     st_.eval_sec++;
+                    addr += 1;
                 } else {
-                    st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
-                    if (st_.eval_n == 0) st_.eval_done = 1;
+                    addr = (addr + 4) & ~3u;
                 }
             } else {
                 st_.eval_sec++;
-                if (++st_.eval_m == 4) {
-                    st_.eval_m = 0;
+                if (step == 3) {
                     st_.eval_count++;
-                    st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
-                    if (st_.eval_n == 0) st_.eval_done = 1;
+                    addr = in_range ? addr + 1 : (addr + 1) & ~3u;
+                } else {
+                    addr += 1;
                 }
             }
+            if (addr > 0xFF) st_.eval_done = 1;
+            st_.eval_n = uint8_t((addr >> 2) & 63);
+            st_.eval_m = uint8_t(addr & 3);
         } else {
             // Secundaria cheia: busca de overflow com o defeito do hardware
             // (m avanca junto com n, sem vai-um).

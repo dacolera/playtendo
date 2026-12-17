@@ -94,7 +94,8 @@ public:
     void set_warmup(bool on) { warmup_ = on; }
     void tick();
 
-    uint8_t read_reg(uint16_t addr);           // $2000-$2007 (ja espelhado)
+    uint8_t read_reg(uint16_t addr);
+    bool sprite_flags_clear_within(int dots) const;           // $2000-$2007 (ja espelhado)
     void write_reg(uint16_t addr, uint8_t v);
     void write_oam_dma(uint8_t v) { write_reg(0x2004, v); }
 
