@@ -266,7 +266,7 @@ std::unique_ptr<Mapper> create_mapper_jy(const CartInfo& info, std::span<const u
                                          std::span<const uint8_t> chr) {
     switch (info.mapper) {
     case 35: case 90: case 209: case 211: return std::make_unique<JyAsic>(info, prg, chr);
-    default: return nullptr;
+    default: return create_mapper_sachen(info, prg, chr);
     }
 }
 
