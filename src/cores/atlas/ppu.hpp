@@ -23,7 +23,7 @@ struct PpuRegs {
     uint16_t cgaddr = 0;             // endereco de byte na CGRAM
     uint16_t coldata = 0;            // cor fixa BGR555
     uint16_t hcount = 0, vcount = 0; // contadores travados ($213C/$213D)
-    uint8_t scroll_prev = 0, pad2_ = 0, m7_latch = 0, oam_latch = 0;
+    uint8_t scroll_prev = 0, hofs_prev = 0, m7_latch = 0, oam_latch = 0;
     uint8_t cg_latch = 0, cg_flip = 0, h_flip = 0, v_flip = 0;
     uint8_t ppu1_mdr = 0, ppu2_mdr = 0, counter_latched = 0, field = 0;
     uint8_t time_over = 0, range_over = 0, pad1_[2] = {};
