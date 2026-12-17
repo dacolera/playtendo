@@ -3,6 +3,9 @@
 namespace playtendo::vega {
 namespace {
 constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
+// Dots entre a leitura de $2007 e a busca na VRAM encher o buffer: a leitura
+// seguinte da CPU (3 dots depois) ainda encontra a busca em andamento.
+constexpr uint8_t kReadFillDots = 4;
 } // namespace
 
 void Ppu::power_on() {
@@ -95,15 +98,19 @@ uint8_t Ppu::read_reg(uint16_t addr) {
     case 7: {
         const uint16_t a = st_.v & 0x3FFF;
         uint8_t r;
+        // A leitura devolve o buffer e dispara uma busca na VRAM que so o
+        // enche alguns dots depois; outra leitura nesse meio tempo (leitura
+        // dupla em ciclos seguidos) devolve o buffer e e ignorada.
         if (a >= 0x3F00) {
             r = uint8_t((io_latch_read() & 0xC0) | palette_read(a));
-            st_.read_buffer = mem_read(uint16_t(a - 0x1000));
             io_refresh(0x3F, r);
         } else {
             r = st_.read_buffer;
-            st_.read_buffer = mem_read(a);
             io_refresh(0xFF, r);
         }
+        if (st_.rd_delay) return r;
+        st_.rd_addr = a >= 0x3F00 ? uint16_t(a - 0x1000) : a;
+        st_.rd_delay = kReadFillDots;
         inc_v_after_access();
         return r;
     }
@@ -423,6 +430,7 @@ void Ppu::render_dot() {
 }
 
 void Ppu::tick() {
+    if (st_.rd_delay && --st_.rd_delay == 0) st_.read_buffer = mem_read(st_.rd_addr);
     const int line = st_.scanline;
     if (line < 240 || line == pre_line_) {
         if (rendering()) {
