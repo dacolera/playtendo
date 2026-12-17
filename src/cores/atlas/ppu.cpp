@@ -151,9 +151,11 @@ void Ppu::write(uint16_t reg, uint8_t value, uint16_t /*h*/, uint16_t v) {
     case 0x0D: case 0x0F: case 0x11: case 0x13: {
         const int n = ((reg & 0x3F) - 0x0D) >> 1;
         // Rolagem horizontal: o byte novo vira o alto; os bits 3-7 do baixo
-        // vem da escrita anterior e os bits 0-2 continuam os do byte alto antigo.
-        r.bghofs[n] = uint16_t(((value << 8) | (r.scroll_prev & ~7) | ((r.bghofs[n] >> 8) & 7)) & 0x3FF);
+        // vem do latch comum a todas as rolagens e os bits 0-2 de um segundo
+        // latch, que so as escritas de rolagem horizontal atualizam.
+        r.bghofs[n] = uint16_t(((value << 8) | (r.scroll_prev & ~7) | (r.hofs_prev & 7)) & 0x3FF);
         r.scroll_prev = value;
+        r.hofs_prev = value;
         if (n == 0) {
             r.m7hofs = uint16_t((value << 8) | r.m7_latch);
             r.m7_latch = value;

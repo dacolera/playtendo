@@ -172,9 +172,9 @@ def blargg(mem):
     return "%02X %s" % (mem[0], text[:80])
 
 
-def crop_to(size, px, w, h):
+def crop_to(size, px, w, h, top=0):
     sw, sh = size
-    return [px[y * sw + x] for y in range(h) for x in range(w)]
+    return [px[(y + top) * sw + x] for y in range(h) for x in range(w)]
 
 
 def canonical(px):
@@ -223,12 +223,12 @@ def report(work):
             rows.append(res)
             continue
         w, h = min(osz[0], msz[0]), min(osz[1], msz[1])
-        if osz[1] != msz[1] and abs(osz[1] - msz[1]) <= 16:
-            # Alturas 224/239/240: alinha pelo topo da area visivel comum.
-            pass
-        a = canonical(crop_to(osz, opx, w, h))
-        b = canonical(crop_to(msz, mpx, w, h))
-        sim = similarity(crop_to(osz, opx, w, h), crop_to(msz, mpx, w, h))
+        # O Mesen centraliza a imagem de 224 linhas do SNES numa tela de 239.
+        otop = (osz[1] - h) // 2 if osz[1] - h <= 16 else 0
+        mtop = (msz[1] - h) // 2 if msz[1] - h <= 16 else 0
+        oc, mc = crop_to(osz, opx, w, h, otop), crop_to(msz, mpx, w, h, mtop)
+        a, b = canonical(oc), canonical(mc)
+        sim = similarity(oc, mc)
         ob = blargg(parse_dump(base + ".ours.txt")) if meta["system"] == "nes" else None
         mb = blargg(mmem) if meta["system"] == "nes" else None
         same_screen = a == b
