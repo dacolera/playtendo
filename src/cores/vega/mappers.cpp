@@ -167,7 +167,8 @@ public:
     Mmc3(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
         if (info_.mapper == 119 || info_.mapper == 262) chr_ram_.assign(8192, 0);
         if (info_.mapper == 215) s_.ex[1] = 0x0F;
-        if (info_.mapper == 74) chr_ram_.assign(2048, 0);
+        if (info_.mapper == 74 || info_.mapper == 194) chr_ram_.assign(2048, 0);
+        if (info_.mapper == 192) chr_ram_.assign(4096, 0);
         update();
     }
     void cpu_cycle() override { s_.cycle++; }
@@ -470,8 +471,10 @@ private:
                 continue;
             }
             // 74 (Waixing): os bancos 8 e 9 sao 2 KB de CHR RAM na placa.
-            if (info_.mapper == 74 && (b == 8 || b == 9)) {
-                ram_slot_[slot] = int8_t(b & 1);
+            // Waixing: bancos 8-9 (74), 8-11 (192) ou 0-1 (194) sao CHR RAM.
+            if ((info_.mapper == 74 && (b == 8 || b == 9)) || (info_.mapper == 192 && b >= 8 && b <= 11) ||
+                (info_.mapper == 194 && b <= 1)) {
+                ram_slot_[slot] = int8_t(b & (info_.mapper == 192 ? 3 : 1));
                 continue;
             }
             ram_slot_[slot] = -1;
@@ -622,7 +625,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: case 105: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: case 192: case 194: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
