@@ -499,6 +499,112 @@ public:
     bool irq() const override { return s_.irq_enabled && (s_.counter & 0x6000) == 0x6000; }
 };
 
+
+// ---------------------------------------------------------------- 117: Future Media
+// $8000-$8002: PRG de 8 KB; $A000-$A007: CHR de 1 KB; $C001 latch da IRQ,
+// $C002 reconhece, $C003 recarrega; $D000 bit 0: espelhamento; $E000 bit 0
+// liga a IRQ. O contador desce a cada scanline (borda de A12) e para em 0.
+struct M117State {
+    uint8_t latch = 0, counter = 0, enabled = 0, flag = 0, a12 = 0;
+    uint8_t pad_[3] = {};
+    uint64_t cycle = 0, a12_low_since = 0;
+};
+class M117 final : public MapperWith<M117State> {
+public:
+    M117(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        set_prg8(0, 0);
+        set_prg8(1, 1);
+        set_prg8(2, -2);
+        set_prg8(3, -1);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        switch (addr & 0xF000) {
+        case 0x8000: if ((addr & 0xF) < 3) set_prg8(addr & 3, v); break;
+        case 0xA000: if ((addr & 0xF) < 8) set_chr1(addr & 7, v); break;
+        case 0xC000:
+            switch (addr & 3) {
+            case 1: s_.latch = v; break;
+            case 2: s_.flag = 0; break;
+            case 3: s_.counter = s_.latch; break;
+            default: break;
+            }
+            break;
+        case 0xD000: set_mirroring((v & 1) ? Mirroring::Horizontal : Mirroring::Vertical); break;
+        case 0xE000:
+            s_.enabled = v & 1;
+            s_.flag = 0;
+            break;
+        default: break;
+        }
+    }
+    void cpu_cycle() override { s_.cycle++; }
+    bool irq() const override { return s_.flag; }
+    uint8_t ppu_read(uint16_t addr) override {
+        watch(addr);
+        return Mapper::ppu_read(addr);
+    }
+    void ppu_addr(uint16_t addr) override { watch(addr); }
+
+private:
+    void watch(uint16_t addr) {
+        A12Watch w;
+        w.level = s_.a12;
+        w.low_since = s_.a12_low_since;
+        if (w.rise(addr, s_.cycle) && s_.counter) {
+            if (--s_.counter == 0 && s_.enabled) s_.flag = 1;
+        }
+        s_.a12 = w.level;
+        s_.a12_low_since = w.low_since;
+    }
+};
+
+// ---------------------------------------------------------------- 190: Zemina (Magic Kid Googoo)
+// $8000-$9FFF e $C000-$DFFF: banco de 16 KB em $8000 (A14 entra como bit 3);
+// $A000-$BFFF: CHR de 2 KB na janela A1-A0; $C000-$FFFF fixo no banco 0.
+class M190 final : public Mapper {
+public:
+    M190(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_prg16(0, 0);
+        set_prg16(1, 0);
+        set_mirroring(Mirroring::Vertical);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        if ((addr & 0xE000) == 0xA000) set_chr2(addr & 3, v);
+        else if ((addr & 0xA000) == 0x8000) set_prg16(0, (v & 7) | ((addr >> 11) & 8));
+    }
+};
+
+// ---------------------------------------------------------------- 193: NTDEC TC-112
+// $6000: CHR de 4 KB em $0000; $6001/$6002: CHR de 2 KB em $1000/$1800;
+// $6003: PRG de 8 KB em $8000 (o resto fixo nos tres ultimos); $6004 bit 0:
+// espelhamento. Mascara $E007, sem SRAM.
+class M193 final : public Mapper {
+public:
+    M193(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : Mapper(i, p, c) {
+        set_prg8(0, 0);
+        set_prg8(1, -3);
+        set_prg8(2, -2);
+        set_prg8(3, -1);
+    }
+    uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
+        if (addr < 0x8000) return open_bus;
+        return Mapper::cpu_read(addr, open_bus);
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr < 0x6000 || addr >= 0x8000) return;
+        switch (addr & 7) {
+        case 0: for (int k = 0; k < 4; ++k) set_chr1(k, (v & 0xFC) + k); break;
+        case 1: set_chr1(4, v & 0xFE); set_chr1(5, v | 1); break;
+        case 2: set_chr1(6, v & 0xFE); set_chr1(7, v | 1); break;
+        case 3: set_prg8(0, v & 0x0F); break;
+        case 4: set_mirroring((v & 1) ? Mirroring::Horizontal : Mirroring::Vertical); break;
+        default: break;
+        }
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const uint8_t> prg,
@@ -520,6 +626,9 @@ std::unique_ptr<Mapper> create_mapper_more(const CartInfo& info, std::span<const
     case 241: return std::make_unique<M241>(info, prg, chr);
     case 242: return std::make_unique<M242>(info, prg, chr);
     case 246: return std::make_unique<M246>(info, prg, chr);
+    case 117: return std::make_unique<M117>(info, prg, chr);
+    case 190: return std::make_unique<M190>(info, prg, chr);
+    case 193: return std::make_unique<M193>(info, prg, chr);
     default: return create_mapper_jy(info, prg, chr);
     }
 }
