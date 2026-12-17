@@ -12,6 +12,9 @@
 //   --region  ntsc, pal, dendy ou auto (padrao: pela etiqueta do nome do arquivo,
 //             (E), (Europe) ou (PAL); o header NES 2.0 tem prioridade)
 //   --dump ADDR:LEN imprime a memoria da CPU no fim (hex), sem efeito colateral
+//   --ram HH  valor da RAM interna ao ligar (padrao FF)
+//   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
+//   --mapper N[.S] troca o mapper (e submapper) do header antes de carregar
 //   --text    imprime a nametable $2000 como texto (tile = codigo ASCII), linhas nao vazias
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +28,7 @@
 #include "cores/vega/cart.hpp"
 #include "cores/vega/unif.hpp"
 #include "cores/vega/vega_core.hpp"
-#include "database/nes_carts.hpp"
+#include "database/nes_fixup.hpp"
 
 using namespace playtendo;
 
@@ -71,6 +74,9 @@ int main(int argc, char** argv) {
     bool blargg = false;
     bool hash = false;
     bool text = false;
+    int force_mapper = -1, force_sub = -1;
+    uint64_t trace_from = 0, trace_count = 0;
+    int ram_init = -1;
     std::vector<std::pair<unsigned, unsigned>> dumps;
     std::string region = "auto";
     bool regs = false;
@@ -85,6 +91,19 @@ int main(int argc, char** argv) {
         else if (a == "--blargg") blargg = true;
         else if (a == "--hash") hash = true;
         else if (a == "--text") text = true;
+        else if (a == "--mapper" && i + 1 < argc) {
+            const std::string m = argv[++i];
+            force_mapper = int(std::strtoul(m.c_str(), nullptr, 10));
+            const auto dot = m.find('.');
+            if (dot != std::string::npos) force_sub = int(std::strtoul(m.c_str() + dot + 1, nullptr, 10));
+        }
+        else if (a == "--trace" && i + 1 < argc) {
+            const std::string t = argv[++i];
+            const auto colon = t.find(':');
+            trace_from = std::strtoull(t.c_str(), nullptr, 10);
+            trace_count = colon == std::string::npos ? 1000 : std::strtoull(t.c_str() + colon + 1, nullptr, 10);
+        }
+        else if (a == "--ram" && i + 1 < argc) ram_init = int(std::strtoul(argv[++i], nullptr, 16));
         else if (a == "--dump" && i + 1 < argc) {
             const std::string d = argv[++i];
             const auto colon = d.find(':');
@@ -105,33 +124,18 @@ int main(int argc, char** argv) {
 
     std::ifstream f(argv[1], std::ios::binary);
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    // Dump sem header: a placa vem da tabela de cartuchos (games.db).
-    const bool ines = rom.size() >= 4 && rom[0] == 'N' && rom[1] == 'E' && rom[2] == 'S' && rom[3] == 0x1A;
-    if (!ines && !vega::is_unif(rom)) {
-        const auto digest = db::sha1(rom.data(), rom.size());
-        std::string hex;
-        for (uint8_t b : digest) {
-            char hx[3];
-            std::snprintf(hx, sizeof hx, "%02x", b);
-            hex += hx;
-        }
-        if (const auto cart = db::find_nes_cart(hex)) {
-            vega::CartInfo info;
-            info.mapper = cart->mapper;
-            info.submapper = cart->submapper;
-            info.prg_rom_size = size_t(cart->prg_kb) * 1024;
-            info.chr_rom_size = size_t(cart->chr_kb) * 1024;
-            info.chr_ram_size = info.chr_rom_size ? 0 : 8192;
-            info.prg_ram_size = cart->prg_ram_kb ? size_t(cart->prg_ram_kb) * 1024 : 8192;
-            info.battery = cart->battery;
-            info.mirroring = cart->mirroring == 'V' ? vega::Mirroring::Vertical
-                             : cart->mirroring == '4' ? vega::Mirroring::FourScreen
-                                                      : vega::Mirroring::Horizontal;
-            info.nes2 = true;
-            if (info.prg_rom_size + info.chr_rom_size == rom.size()) rom = vega::build_ines(rom, info);
-        }
-    }
+    // Dump sem header ou com header errado: a placa vem da tabela de cartuchos.
+    db::fixup_nes_image(rom);
     vega::VegaCore core;
+    if (force_mapper >= 0 && rom.size() >= 16 && rom[0] == 'N' && rom[1] == 'E' && rom[2] == 'S') {
+        // Vira NES 2.0 para caber mapper acima de 255 e o submapper.
+        rom[6] = uint8_t((rom[6] & 0x0F) | ((force_mapper & 0x0F) << 4));
+        rom[7] = uint8_t((force_mapper & 0xF0) | 0x08);
+        rom[8] = uint8_t(((force_sub < 0 ? 0 : force_sub) << 4) | ((force_mapper >> 8) & 0x0F));
+        for (int k = 9; k < 16; ++k) rom[k] = 0;
+        rom[10] = 0x07;  // 8 KB de PRG RAM
+        if (rom[5] == 0) rom[11] = 0x07;  // 8 KB de CHR RAM
+    }
     {
         const std::string name = argv[1];
         Region r = Region::NTSC;
@@ -141,6 +145,8 @@ int main(int argc, char** argv) {
                                       name.find("(PAL)") != std::string::npos))
             r = Region::PAL;
         core.set_region(r);
+        if (ram_init >= 0) core.set_ram_init(uint8_t(ram_init));
+        if (trace_count) core.set_trace(stderr, trace_from, trace_count);
     }
     if (!core.load_rom(rom)) {
         if (sweep) std::printf("SWEEP status=unsupported\n");

@@ -1,6 +1,7 @@
 #pragma once
 // Vega: console NES completo atras do contrato ICore.
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -45,6 +46,16 @@ public:
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
     bool load_rom(std::span<const uint8_t> rom_data) override;
     void set_region(Region region) override { region_hint_ = region; }
+    // Valor da RAM interna ao ligar (o console real liga com lixo; $FF e o
+    // padrao porque e o que mais jogos esperam). Vale no proximo reset frio.
+    void set_ram_init(uint8_t value) { ram_init_ = value; }
+    // Depuracao: imprime as instrucoes de numero from a from + count - 1.
+    void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
+        trace_out_ = out;
+        trace_from_ = from;
+        trace_count_ = count;
+        trace_index_ = 0;
+    }
     void reset(bool hard_reset) override;
     AvInfo av_info() const override;
     void run_frame(const InputFrame& input, bool render_video) override;
@@ -120,6 +131,10 @@ private:
     std::array<uint32_t, 512> palette_{};
     std::array<int16_t, 2 * 2048> audio_{};
     void apply_region();
+    uint8_t ram_init_ = 0xFF;
+    void trace_line();
+    std::FILE* trace_out_ = nullptr;
+    uint64_t trace_from_ = 0, trace_count_ = 0, trace_index_ = 0;
     Region region_ = Region::NTSC, region_hint_ = Region::NTSC;
     uint64_t cpu_div_ = 12, ppu_div_ = 4, read_phase_ = 8, write_phase_ = 7;
     size_t audio_count_ = 0;

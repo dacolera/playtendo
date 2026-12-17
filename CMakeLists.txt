@@ -39,6 +39,10 @@ add_library(playtendo_database STATIC
 target_include_directories(playtendo_database PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
                            PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
+# Correcao de cartuchos de NES pela tabela (depende do banco e do Vega).
+add_library(playtendo_nes_fixup STATIC src/database/nes_fixup.cpp)
+target_link_libraries(playtendo_nes_fixup PUBLIC playtendo_database playtendo_vega)
+
 # ---------------------------------------------------------------- Vega (NES)
 add_library(playtendo_vega STATIC
   src/cores/vega/apu.cpp
@@ -63,7 +67,7 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
 
   add_executable(vega_run tools/vega_run.cpp)
   target_include_directories(vega_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-  target_link_libraries(vega_run PRIVATE playtendo_vega playtendo_database)
+  target_link_libraries(vega_run PRIVATE playtendo_vega playtendo_database playtendo_nes_fixup)
   add_executable(vega_probe tools/vega_probe.cpp)
   target_include_directories(vega_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(vega_probe PRIVATE playtendo_vega playtendo_database)
