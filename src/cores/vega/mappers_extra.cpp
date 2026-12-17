@@ -1290,19 +1290,28 @@ private:
         }
         set_prg8(3, -1);
         const int inv = (s_.select & 0x80) ? 4 : 0;
+        int bank[8];
         if (s_.select & 0x20) {
-            set_chr1(0 ^ inv, r[0]);
-            set_chr1(1 ^ inv, r[8]);
-            set_chr1(2 ^ inv, r[1]);
-            set_chr1(3 ^ inv, r[9]);
+            bank[0 ^ inv] = r[0];
+            bank[1 ^ inv] = r[8];
+            bank[2 ^ inv] = r[1];
+            bank[3 ^ inv] = r[9];
         } else {
-            set_chr1(0 ^ inv, r[0] & 0xFE);
-            set_chr1(1 ^ inv, r[0] | 1);
-            set_chr1(2 ^ inv, r[1] & 0xFE);
-            set_chr1(3 ^ inv, r[1] | 1);
+            bank[0 ^ inv] = r[0] & 0xFE;
+            bank[1 ^ inv] = r[0] | 1;
+            bank[2 ^ inv] = r[1] & 0xFE;
+            bank[3 ^ inv] = r[1] | 1;
         }
-        for (int i = 0; i < 4; ++i) set_chr1((4 + i) ^ inv, r[2 + i]);
-        set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
+        for (int i = 0; i < 4; ++i) bank[(4 + i) ^ inv] = r[2 + i];
+        for (int i = 0; i < 8; ++i) set_chr1(i, bank[i]);
+        if (info_.mapper == 158) {
+            // 800037: CHR A17 vai ao A10 da CIRAM, como no TxSROM. Cada
+            // nametable usa o bit 7 do banco da janela correspondente em
+            // $0000-$0FFF e o registro $A000 nao existe.
+            for (int n = 0; n < 4; ++n) base_.nt_page[n] = uint16_t((bank[n] >> 7) & 1);
+        } else {
+            set_mirroring(s_.mirroring ? Mirroring::Horizontal : Mirroring::Vertical);
+        }
     }
 };
 
@@ -1330,7 +1339,7 @@ std::unique_ptr<Mapper> create_mapper_extra(const CartInfo& info, std::span<cons
     case 32: return std::make_unique<IremG101>(info, prg, chr);
     case 85: return std::make_unique<Vrc7>(info, prg, chr);
     case 33: case 48: return std::make_unique<TaitoTc>(info, prg, chr);
-    case 64: return std::make_unique<Rambo1>(info, prg, chr);
+    case 64: case 158: return std::make_unique<Rambo1>(info, prg, chr);
     case 65: return std::make_unique<IremH3001>(info, prg, chr);
     case 68: return std::make_unique<Sunsoft4>(info, prg, chr);
     case 69: return std::make_unique<Fme7>(info, prg, chr);
