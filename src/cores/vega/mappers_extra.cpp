@@ -456,18 +456,25 @@ private:
     }
 };
 
-// 85: VRC7 (bancos e IRQ; a sintese FM do OPLL vem depois). Cada par de
-// registros e separado por A4 (VRC7a) ou A3 (VRC7b); aceitamos os dois.
+// 85: VRC7. Cada par de registros e separado por A4 (VRC7a) ou A3 (VRC7b);
+// aceitamos os dois. $9010/$9030 (A5) sao a selecao e o dado da sintese FM.
+// $E000: bit 7 liga a WRAM, bit 6 reseta e cala o som, bits 1-0 espelhamento
+// (Lagrange Point escreve $C0 na partida e $80 depois).
 struct Vrc7State {
     uint8_t prg[3] = {}, chr[8] = {}, ctrl = 0;
     uint8_t pad_[4] = {};
     VrcIrq irq;
+    Vrc7Audio audio;
 };
 class Vrc7 final : public MapperWith<Vrc7State> {
 public:
     Vrc7(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
-    void cpu_cycle() override { s_.irq.cpu_cycle(); }
+    void cpu_cycle() override {
+        s_.irq.cpu_cycle();
+        s_.audio.cpu_cycle();
+    }
     bool irq() const override { return s_.irq.flag; }
+    double audio_out() const override { return s_.audio.output(); }
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
         if (addr >= 0x6000 && addr < 0x8000 && !(s_.ctrl & 0x80)) return open_bus;
         return Mapper::cpu_read(addr, open_bus);
@@ -480,13 +487,18 @@ public:
         const bool second = (addr & 0x18) != 0;
         switch (addr & 0xF000) {
         case 0x8000: s_.prg[second ? 1 : 0] = v & 0x3F; break;
-        case 0x9000: if (!second) s_.prg[2] = v & 0x3F; else return; break;  // $9010/$9030: FM
+        case 0x9000:
+            if (!second) { s_.prg[2] = v & 0x3F; break; }
+            if (addr & 0x20) s_.audio.write_data(v);
+            else s_.audio.write_select(v);
+            return;
         case 0xA000: case 0xB000: case 0xC000: case 0xD000:
             s_.chr[((addr - 0xA000) >> 11) | (second ? 1 : 0)] = v;
             break;
         case 0xE000:
             if (second) { s_.irq.latch = v; return; }
             s_.ctrl = v;
+            s_.audio.set_reset(v & 0x40);
             break;
         default:  // $F000
             if (second) s_.irq.ack();

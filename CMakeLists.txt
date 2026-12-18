@@ -114,6 +114,10 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_icore_compiles PRIVATE playtendo_core_interface)
   add_test(NAME icore_compiles COMMAND test_icore_compiles)
 
+  add_executable(test_vega_vrc7 tests/test_vega_vrc7.cpp)
+  target_link_libraries(test_vega_vrc7 PRIVATE playtendo_vega)
+  add_test(NAME vega_vrc7 COMMAND test_vega_vrc7)
+
   # Testes com ROMs de teste publicas (fora do repositorio): PLAYTENDO_TESTROMS.
   add_executable(test_vega_nestest tests/test_vega_nestest.cpp)
   target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
