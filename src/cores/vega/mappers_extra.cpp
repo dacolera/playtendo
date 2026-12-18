@@ -936,7 +936,8 @@ private:
     bool tc0690_ = false;
 };
 
-// 80: Taito X1-005 (registros e 128 bytes de RAM em $7EF0-$7FFF).
+// 80: Taito X1-005 (registros e 128 bytes de RAM em $7EF0-$7FFF). 207: a mesma
+// placa com as nametables ligadas ao bit 7 dos bancos de 2 KB (Fudou Myouou Den).
 // 82: Taito X1-017 (RAM de 5 KB em $6000-$73FF, inversao de A12 da CHR).
 struct TaitoXState {
     uint8_t chr[6] = {}, prg[3] = {}, mirroring = 0, ram_enable[3] = {}, chr_invert = 0;
@@ -946,6 +947,7 @@ class TaitoX final : public MapperWith<TaitoXState> {
 public:
     TaitoX(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
         x1017_ = info_.mapper == 82;
+        x1005b_ = info_.mapper == 207;
         update();
     }
     uint8_t cpu_read(uint16_t addr, uint8_t open_bus) override {
@@ -1008,8 +1010,14 @@ private:
         set_chr1(3 ^ inv, s_.chr[1] | 1);
         for (int i = 0; i < 4; ++i) set_chr1((4 + i) ^ inv, s_.chr[2 + i]);
         set_mirroring(s_.mirroring ? Mirroring::Vertical : Mirroring::Horizontal);
+        if (x1005b_) {
+            // 207: o bit 7 dos bancos de 2 KB escolhe a pagina de CIRAM de
+            // $2000-$27FF ($7EF0) e de $2800-$2FFF ($7EF1); $7EF6 nao conta.
+            base_.nt_page[0] = base_.nt_page[1] = uint16_t(s_.chr[0] >> 7);
+            base_.nt_page[2] = base_.nt_page[3] = uint16_t(s_.chr[1] >> 7);
+        }
     }
-    bool x1017_ = false;
+    bool x1017_ = false, x1005b_ = false;
 };
 
 // ======================================================================
@@ -1367,7 +1375,7 @@ std::unique_ptr<Mapper> create_mapper_extra(const CartInfo& info, std::span<cons
     case 78: return std::make_unique<M78>(info, prg, chr);
     case 79: case 146: return std::make_unique<Nina06>(info, prg, chr, false);
     case 113: return std::make_unique<Nina06>(info, prg, chr, true);
-    case 80: case 82: return std::make_unique<TaitoX>(info, prg, chr);
+    case 80: case 82: case 207: return std::make_unique<TaitoX>(info, prg, chr);
     case 86: return std::make_unique<M86>(info, prg, chr);
     case 87: return std::make_unique<M87>(info, prg, chr);
     case 89: return std::make_unique<M89>(info, prg, chr);
