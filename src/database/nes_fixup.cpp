@@ -39,6 +39,11 @@ bool fixup_nes_image(std::vector<uint8_t>& rom) {
                      : cart->mirroring == '4' ? vega::Mirroring::FourScreen
                                               : vega::Mirroring::Horizontal;
     info.nes2 = true;
+    if (cart->vs >= 0) {
+        info.vs = 1;
+        info.vs_ppu = uint8_t(cart->vs & 0x0F);
+        info.vs_hw = uint8_t(cart->vs >> 4);
+    }
     rom = vega::build_ines(raw, info);
     return true;
 }

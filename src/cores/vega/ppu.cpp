@@ -88,7 +88,7 @@ bool Ppu::sprite_flags_clear_within(int dots) const {
 uint8_t Ppu::read_reg(uint16_t addr) {
     switch (addr & 7) {
     case 2: {
-        uint8_t r = uint8_t((st_.status & 0xE0) | (io_latch_read() & 0x1F));
+        uint8_t r = uint8_t((st_.status & 0xE0) | (status_id_ ? status_id_ : (io_latch_read() & 0x1F)));
         // O VBL e amostrado quando M2 sobe; as flags de sprite so quando M2
         // desce, ~1,9 dot depois (ciclo de trabalho de 15/24 do M2). Se a
         // limpeza do dot 1 da pre-render cair nesse meio, elas saem zeradas.
@@ -137,6 +137,7 @@ uint8_t Ppu::read_reg(uint16_t addr) {
 
 void Ppu::write_reg(uint16_t addr, uint8_t v) {
     io_refresh(0xFF, v);
+    if (swap_ctrl_mask_ && (addr & 6) == 0) addr ^= 1;
     switch (addr & 7) {
     case 0:
         if (!st_.ready) return;

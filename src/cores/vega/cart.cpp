@@ -24,10 +24,16 @@ bool parse_ines(std::span<const uint8_t> rom, CartInfo& info, size_t& prg_offset
         info.prg_ram_size = (pram ? (64u << pram) : 0) + (pnv ? (64u << pnv) : 0);
         info.chr_ram_size = cram ? (64u << (rom[11] & 0x0F)) : 0;
         info.timing = rom[12] & 3;
+        if ((f7 & 3) == 1) {
+            info.vs = 1;
+            info.vs_ppu = rom[13] & 0x0F;
+            info.vs_hw = rom[13] >> 4;
+        }
     } else {
         // iNES 1.0: sem informacao confiavel de RAM; 8 KB cobre quase todos.
         info.prg_ram_size = 8192;
         if (rom.size() > 15 && (rom[12] | rom[13] | rom[14] | rom[15]) != 0) info.mapper &= 0x0F; // lixo "DiskDude!"
+        else if (f7 & 1) info.vs = 1;  // bit Vs. Unisystem do iNES 1.0 (PPU desconhecida: 2C03)
     }
     info.prg_rom_size = prg_units * 16384;
     info.chr_rom_size = chr_units * 8192;
@@ -207,6 +213,10 @@ std::vector<uint8_t> build_ines(std::span<const uint8_t> raw, const CartInfo& in
     out[10] = info.battery ? uint8_t(ram << 4) : ram;
     out[11] = chr_units ? 0 : shift_of(info.chr_ram_size ? info.chr_ram_size : 8192);
     out[12] = info.timing;
+    if (info.vs) {
+        out[7] |= 0x01;
+        out[13] = uint8_t((info.vs_ppu & 0x0F) | (info.vs_hw << 4));
+    }
     std::memcpy(out.data() + 16, raw.data(), raw.size());
     return out;
 }

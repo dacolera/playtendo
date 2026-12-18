@@ -70,6 +70,8 @@ class Ppu {
     int vbl_line_ = 241;   // linha em que o VBL liga
     bool odd_skip_ = true; // pulo do dot no quadro impar (so o 2C02)
     bool swap_emph_ = false; // 2C07: bits de enfase vermelho e verde trocados
+    bool swap_ctrl_mask_ = false; // 2C05: $2000 e $2001 trocados
+    uint8_t status_id_ = 0;       // 2C05: assinatura nos bits 4-0 de $2002 (0 = nenhuma)
     uint8_t emphasis() const {
         const uint8_t e = uint8_t(st_.mask >> 5);
         return swap_emph_ ? uint8_t((e & 4) | ((e & 1) << 1) | ((e >> 1) & 1)) : e;
@@ -108,6 +110,11 @@ public:
 
     // Saida em indices de 9 bits (cor 6 bits + enfase 3 bits); render == false
     // pula a escrita dos pixels (Run-Ahead).
+    // Vs. System, 2C05: troca $2000/$2001 e devolve uma assinatura em $2002.
+    void set_2c05(bool swap, uint8_t id) {
+        swap_ctrl_mask_ = swap;
+        status_id_ = id;
+    }
     void set_output(uint16_t* pixels) { out_ = pixels; }
     void set_render(bool on) { render_ = on; }
 

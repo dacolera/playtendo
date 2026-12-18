@@ -69,6 +69,13 @@ bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     default: region_ = mapper_->info().nes2 && mapper_->info().timing == 0 ? Region::NTSC : region_hint_; break;
     }
     apply_region();
+    // Vs. System: PPU RGB (paleta propria) e, no 2C05, registradores trocados.
+    const CartInfo& ci = mapper_->info();
+    vs_ = ci.vs;
+    palette_ = vs_ ? generate_rgb_palette(ci.vs_ppu) : generate_ntsc_palette();
+    static constexpr uint8_t k2c05_id[4] = {0, 0x1D, 0x1C, 0x1B};  // -01 sem assinatura conhecida
+    const bool is_2c05 = vs_ && ci.vs_ppu >= 8 && ci.vs_ppu <= 11;
+    ppu_.set_2c05(is_2c05, is_2c05 ? k2c05_id[ci.vs_ppu - 8] : 0);
     regions_[0] = {"WRAM", 0x0000, sizeof(ram_), MemEndian::Little};
     region_count_ = 1;
     if (const auto wram = mapper_->work_ram(); !wram.empty())
@@ -218,6 +225,7 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
             sys_.pad_last_bit[port] = bit;
             sys_.pad_last_read[port] = sys_.cpu_cycle;
             v = uint8_t((sys_.open_bus & 0xE0) | bit);
+            if (vs_) v = vs_port_bits(port, bit);
         } else if (addr == 0x4015) {
             // $4015 e interno ao 2A03: o valor nao passa pelo barramento externo.
             return apu_.read_status(sys_.open_bus);
@@ -227,6 +235,20 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
         v = mapper_->cpu_read(addr, sys_.open_bus);
     }
     sys_.open_bus = v;
+    return v;
+}
+
+// Vs. System: o 74LS240 dirige o byte inteiro. $4016: bit 2 servico, bits 3-4
+// DIP 2 e 1, bit 5 moeda; $4017: bits 2-7 DIP 3 a 8. Moeda no L do controle 1,
+// servico no R (so o bit $20: com os dois bits de moeda alguns jogos contam 2).
+uint8_t VegaCore::vs_port_bits(int port, uint8_t bit) const {
+    const uint32_t b = input_.port[0].buttons;
+    if (port == 1) return uint8_t(bit | (vs_dip_ & 0xFC));
+    uint8_t v = bit;
+    if (b & BTN_R) v |= 0x04;
+    if (vs_dip_ & 0x02) v |= 0x08;
+    if (vs_dip_ & 0x01) v |= 0x10;
+    if (b & BTN_L) v |= 0x20;
     return v;
 }
 
@@ -264,6 +286,7 @@ void VegaCore::bus_write(uint16_t addr, uint8_t value) {
         } else if (addr == 0x4016) {
             // A saida OUT0 so copia o registrador no fim de um ciclo get.
             sys_.pad_out = value & 1;
+            mapper_->out_latch(value);
         } else if (addr <= 0x4013 || addr == 0x4015 || addr == 0x4017) {
             apu_.write(addr, value);
         }

@@ -25,6 +25,9 @@ struct CartInfo {
     bool battery = false;
     bool nes2 = false;
     uint8_t timing = 0;        // NES 2.0: 0 NTSC, 1 PAL, 2 multi, 3 Dendy
+    // Vs. System: placa de fliperama. vs_ppu e vs_hw seguem o byte 13 do NES 2.0
+    // (tipo de PPU RGB e tipo de hardware/protecao).
+    uint8_t vs = 0, vs_ppu = 0, vs_hw = 0;
 };
 
 // Le o header; devolve false se o arquivo nao for iNES valido.
@@ -66,6 +69,8 @@ public:
     // Escrita da CPU num registro do PPU ($2000-$2007): o MMC5 espia $2000 e $2001.
     virtual void ppu_reg_write(uint16_t /*reg*/, uint8_t /*value*/) {}
     virtual void cpu_cycle() {}
+    // Escrita em $4016 (saidas OUT0-OUT2 do 2A03): o Vs. System usa OUT2 para bancos.
+    virtual void out_latch(uint8_t /*value*/) {}
     virtual bool irq() const { return false; }
     // Som de expansao, na escala do mixer da APU (0 sem chip de som).
     virtual double audio_out() const { return 0.0; }

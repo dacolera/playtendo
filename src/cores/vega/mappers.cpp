@@ -13,6 +13,30 @@ public:
     using Mapper::Mapper;
 };
 
+// ---------------------------------------------------------------- 99: Vs. System
+// OUT2 ($4016 bit 2) escolhe o banco de 8 KB da CHR e, nas placas com 40 KB de
+// PRG (Vs. Gumshoe), o de $8000-$9FFF; $A000-$FFFF fica fixo.
+struct Vs99State {
+    uint8_t out = 0;
+    uint8_t pad_[3] = {};
+};
+class Vs99 final : public MapperWith<Vs99State> {
+public:
+    Vs99(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) { update(); }
+    void out_latch(uint8_t v) override {
+        s_.out = v;
+        update();
+    }
+
+private:
+    void update() {
+        const int sel = (s_.out >> 2) & 1;
+        set_prg8(0, sel && info_.prg_rom_size > 0x8000 ? 4 : 0);
+        for (int i = 1; i < 4; ++i) set_prg8(i, i);
+        set_chr8(sel);
+    }
+};
+
 // ---------------------------------------------------------------- 1: MMC1 (SxROM)
 struct Mmc1State {
     uint8_t shift = 0x10, control = 0x0C, chr0 = 0, chr1 = 0, prg = 0;
@@ -620,6 +644,11 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
         fixed.mapper = 115;
         return create_mapper_for(fixed, prg, chr);
     }
+    if (info.mapper == 151) {  // numero antigo do VRC1 nas placas Vs. System
+        CartInfo fixed = info;
+        fixed.mapper = 75;
+        return create_mapper_for(fixed, prg, chr);
+    }
     switch (info.mapper) {
     case 0: return std::make_unique<Nrom>(info, prg, chr);
     case 1: case 105: return std::make_unique<Mmc1>(info, prg, chr);
@@ -633,6 +662,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 34: return std::make_unique<Bnrom>(info, prg, chr);
     case 66: return std::make_unique<Gxrom>(info, prg, chr);
     case 71: return std::make_unique<Camerica>(info, prg, chr);
+    case 99: return std::make_unique<Vs99>(info, prg, chr);
     default: return create_mapper_extra(info, prg, chr);
     }
 }
