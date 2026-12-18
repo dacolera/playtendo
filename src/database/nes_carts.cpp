@@ -14,9 +14,9 @@ std::optional<NesCart> find_nes_cart(std::string_view sha1_hex) {
         const std::string_view line = text.substr(0, eol);
         text = eol == std::string_view::npos ? std::string_view{} : text.substr(eol + 1);
         if (line.empty() || line[0] == '#') continue;
-        std::string_view f[10];
+        std::string_view f[11];
         std::string_view rest = line;
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < 11; ++i) {
             const size_t tab = rest.find('\t');
             f[i] = rest.substr(0, tab);
             rest = tab == std::string_view::npos ? std::string_view{} : rest.substr(tab + 1);
@@ -32,6 +32,7 @@ std::optional<NesCart> find_nes_cart(std::string_view sha1_hex) {
         c.mirroring = f[6].empty() ? 'H' : f[6][0];
         c.battery = num(f[7]) != 0;
         c.prg_ram_kb = num(f[8]);
+        if (!f[10].empty()) c.vs = int(std::strtoul(std::string(f[10]).c_str(), nullptr, 16));
         return c;
     }
     return std::nullopt;

@@ -106,6 +106,8 @@ private:
     void request_dmc_dma() override { sys_.dmc_dma_pending = 1; }
 
     ProbeStats probe_;
+    bool vs_ = false;          // Vs. System
+    uint8_t vs_dip_ = 0;       // DIP switches 1-8 (bit 0 = DIP 1)
     uint32_t dma_count_ = 0; // fora do estado: so compara dentro de uma instrucao
 
     void apu_step();
@@ -118,6 +120,7 @@ private:
     void run_dmc_dma(uint16_t halted_addr);
     void dmc_get_cycle(uint16_t halted_addr);
     uint8_t dma_read(uint16_t addr, uint16_t halted_addr, bool oam);
+    uint8_t vs_port_bits(int port, uint8_t bit) const;
     void latch_pads();
 
     Cpu cpu_;

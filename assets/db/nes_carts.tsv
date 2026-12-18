@@ -2,7 +2,10 @@
 # e dumps cujo header traz o mapper errado. Uma entrada aqui prevalece sobre o header.
 # source: probe = vega_probe (analise do codigo + emulacao) conferido por captura;
 #         header = mapper do header corrigido, conferido por captura.
-# sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source
+# vs: so para Vs. System, o byte 13 do NES 2.0 em hexa (nibble baixo = PPU:
+#     0 2C03, 2-5 2C04-0001 a -0004, 8-B 2C05-01 a -04; alto = hardware). PPU por
+#     jogo segundo a pagina "PPU palettes" do NESdev (listas do MAME).
+# sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source	vs
 adfe24b8cfb6411ddea238058d027ec0458fa3c4	Adventures of Lolo (USA)	1	0	32	32	H	0	0	probe
 4f6f7340b707eb50f1bd989157a201fc98a29fed	Bases Loaded (USA)	1	0	256	64	H	0	0	probe
 a856db911542dc835db7ce67dad3e159bd7a637f	Boulder Dash (USA)	1	0	32	32	H	0	0	probe
@@ -17,3 +20,14 @@ f5c62a5ac771c42d0f64a46d4a70d283eeef58eb	King Neptune's Adventure (USA) (Unl)	11
 2e0889131da5ba9505a15b94887113f4360d98cd	Shin Samurai Spirits 2 - Haoumaru Jigoku Hen [p1]	209	0	128	512	V	0	0	header
 0b58e16b7fd5abe62b1d9b1841875582df5a9195	Ying Lie Qun Xia Zhuan (Chinese)	192	0	512	256	V	1	0	header
 bfe1a8efe7539b20e09ffd472963f271ac9f2aec	Mortal Kombat 2 (Unl)	90	0	128	256	V	0	0	header
+7af6cba6bf62a7d1b5a5eb310738645064ff9945	Baseball (VS)	99	0	32	16	4	0	2	header	2
+e0572da111d05bf622ec137df8a658f7b0687ddf	Battle City (VS)	99	0	32	16	4	0	2	header	2
+2191bc8619ef2ec4e242ffc42402e6764fb4a740	Dr. Mario (VS)	1	0	64	32	H	0	2	header	4
+e0f7bdbd2c96b14d4b8d2146a900aaad17f9e3b1	Golf (VS)	99	0	32	16	4	0	2	header	3
+730afcd33209469d4f2b2b0abbf86a22aa052609	Goonies, The (VS)	75	0	64	64	H	0	2	header	4
+b0d1852782b4e9a9ccc2ba24cd40b170c38b940f	Gradius (VS)	75	0	64	32	H	0	2	header	2
+d232f7be509e3b745d9e9803da945c3faba37a70	Ninja Jajamaru Kun (VS)	99	0	32	16	4	0	2	header	8
+4e38b4c231c44bb1408ac6c6f941a136dd33d0eb	Platoon (VS)	68	0	128	128	H	0	2	header	2
+c145803b5fee71172a890606a44c6d5df6d2fa8f	Star Luster (VS)	99	0	32	16	4	0	2	header	0
+1ff8696e82ea1ece787a17d26b26a04a76708657	Tennis (VS)	99	0	32	16	4	0	2	header	0
+9eb3b75e7b45df51b8bcd29df84689a7e8557f4f	Castlevania (VS)	2	0	128	0	V	0	2	header	3

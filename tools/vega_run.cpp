@@ -40,6 +40,7 @@ uint32_t parse_buttons(const std::string& s) {
     static const struct { const char* name; uint32_t bit; } kMap[] = {
         {"A", BTN_A}, {"B", BTN_B}, {"START", BTN_START}, {"SELECT", BTN_SELECT},
         {"UP", BTN_UP}, {"DOWN", BTN_DOWN}, {"LEFT", BTN_LEFT}, {"RIGHT", BTN_RIGHT},
+        {"L", BTN_L}, {"R", BTN_R},  // Vs. System: moeda e servico
     };
     uint32_t out = 0;
     size_t pos = 0;
