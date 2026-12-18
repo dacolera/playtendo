@@ -68,7 +68,8 @@ struct PpuState {
     uint8_t v_delay = 0;
     uint8_t dbus = 0;            // ultimo valor lido nos pinos AD0-AD7
     uint8_t rd_inc = 0;          // a leitura de $2007 ainda vai incrementar v
-    uint8_t pad3_[7] = {};
+    uint8_t oam_corrupt = 0;     // bit 7: linha da OAM a corromper (bits 0-4)
+    uint8_t pad3_[6] = {};
 };
 
 // Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.

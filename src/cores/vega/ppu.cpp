@@ -1,5 +1,7 @@
 #include "ppu.hpp"
 
+#include <cstring>
+
 namespace playtendo::vega {
 namespace {
 constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
@@ -20,7 +22,7 @@ void Ppu::power_on() {
 
 void Ppu::reset() {
     st_.ctrl = st_.mask = 0;
-    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = st_.v_delay = st_.rd_inc = 0;
+    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = st_.v_delay = st_.rd_inc = st_.oam_corrupt = 0;
     st_.w = 0;
     st_.read_buffer = 0;
     st_.odd_frame = 0;
@@ -594,6 +596,18 @@ void Ppu::render_sprites() {
     if (!rendering_spr()) return;
     const int d = st_.dot;
     const bool pre = st_.scanline == pre_line_;
+    // Corrupcao da OAM: no primeiro dot com a OAM2 em uso, o acesso ainda
+    // pega a linha da OAM primaria (OAMADDR) e, ao trocar para a linha da
+    // OAM2, os bitlines ja carregados regravam a linha inteira: os 8 bytes
+    // da primaria e o byte da OAM2 dessa linha viram copia da linha lida.
+    if (d == 1 && (st_.oam_corrupt & 0x80)) {
+        const int dst = st_.oam_corrupt & 31, src = st_.oam_addr >> 3;
+        if (dst != src) {
+            std::memcpy(&st_.oam[dst * 8], &st_.oam[src * 8], 8);
+            st_.sec_oam[dst] = st_.sec_oam[src];
+        }
+        st_.oam_corrupt = 0;
+    }
     if (!pre && d >= 1 && d <= 256) sprite_eval();
     // Na pre-render a avaliacao nao roda, mas o latch de sprite 0 zera no dot 65.
     if (pre && d == 65) st_.next_zero = 0;
@@ -618,7 +632,17 @@ void Ppu::tick() {
             bus_.ppu_addr_bus(st_.v & 0x3FFF);
     }
     if (st_.rend_delay && --st_.rend_delay == 0) st_.rend = (st_.mask & 0x18) != 0;
-    if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) st_.rend_spr = (st_.mask & 0x18) != 0;
+    if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) {
+        const bool on = (st_.mask & 0x18) != 0;
+        // Desligar no meio de uma linha renderizada deixa a OAM2 parada numa
+        // linha; ao religar, essa linha e corrompida (ver render_sprites).
+        if (st_.rend_spr && !on && (st_.scanline < 240 || st_.scanline == pre_line_)) {
+            const int d = st_.dot;
+            const int row = d <= 64 ? (d >> 1) : d <= 320 ? st_.oam2_addr : 0;
+            st_.oam_corrupt = uint8_t(0x80 | (row & 31));
+        }
+        st_.rend_spr = on;
+    }
     // Maquina de $2007: ALE dois dots antes da leitura (um dot ocioso no meio).
     sm_now_ = 0;
     sm_done_ = false;
