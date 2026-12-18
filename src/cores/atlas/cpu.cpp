@@ -420,7 +420,10 @@ void Cpu::step() {
             io();
             return;
         }
+        // O pedido e visto no inicio de um ciclo interno; o WAI ainda gasta
+        // esse ciclo e mais um antes de seguir.
         s.wai = 0;
+        io();
         io();
         s.int_pending = bus_.nmi_sampled() || (!(s.p & I) && bus_.irq_sampled());
     }
