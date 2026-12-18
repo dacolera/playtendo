@@ -48,6 +48,12 @@ public:
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
     bool load_rom(std::span<const uint8_t> rom_data) override;
     void set_region(Region region) override { region_hint_ = region; }
+    // Famicom Disk System: lados da imagem, lado no drive e troca (-1 ejeta).
+    int disk_sides() const;
+    int disk_side() const;
+    void insert_disk(int side);
+    // Troca de lado automatica pelo ID que a BIOS pede (desligada por padrao).
+    void set_disk_auto(bool on) { disk_auto_ = on; }
     // Valor da RAM interna e da RAM do cartucho ao ligar (o hardware liga com
     // lixo; $FF e o padrao porque e o que mais jogos esperam). Chamar antes de
     // load_rom para valer tambem na RAM do cartucho.
@@ -107,6 +113,10 @@ private:
 
     ProbeStats probe_;
     bool vs_ = false;          // Vs. System
+    bool fds_ = false;         // Famicom Disk System
+    bool disk_auto_ = false;
+    void disk_auto_swap();
+    std::vector<uint8_t> fds_bios_;
     uint8_t vs_dip_ = 0;       // DIP switches 1-8 (bit 0 = DIP 1)
     uint32_t dma_count_ = 0; // fora do estado: so compara dentro de uma instrucao
 

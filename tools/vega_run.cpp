@@ -35,6 +35,7 @@ using namespace playtendo;
 
 namespace {
 struct Hold { uint32_t buttons; uint64_t from, to; int port = 0; };
+struct DiskSwap { int side; uint64_t frame; };
 
 uint32_t parse_buttons(const std::string& s) {
     static const struct { const char* name; uint32_t bit; } kMap[] = {
@@ -84,6 +85,8 @@ int main(int argc, char** argv) {
     bool regs = false;
     bool sweep = false;
     bool state_check = false;
+    bool disk_auto = false;
+    std::vector<DiskSwap> disks;
     std::vector<Hold> holds;
     std::vector<uint64_t> resets;  // --reset-at N: botao Reset no quadro N
     for (int i = 2; i < argc; ++i) {
@@ -118,6 +121,12 @@ int main(int argc, char** argv) {
         else if (a == "--sweep") sweep = true;
         else if (a == "--state-check") state_check = true;
         else if (a == "--reset-at" && i + 1 < argc) resets.push_back(std::strtoull(argv[++i], nullptr, 10));
+        else if (a == "--disk-auto") disk_auto = true;
+        else if (a == "--disk" && i + 1 < argc) {
+            // FDS: --disk LADO@QUADRO (LADO -1 ejeta), ex.: --disk -1@900 --disk 1@960
+            const std::string d = argv[++i];
+            disks.push_back({std::atoi(d.c_str()), std::strtoull(d.c_str() + d.find('@') + 1, nullptr, 10)});
+        }
         else if (a == "--hold" && i + 1 < argc) {
             std::string h = argv[++i];
             int port = 0;
@@ -133,6 +142,12 @@ int main(int argc, char** argv) {
     // Dump sem header ou com header errado: a placa vem da tabela de cartuchos.
     db::fixup_nes_image(rom);
     vega::VegaCore core;
+    // BIOS do FDS (nao distribuivel): PLAYTENDO_FIRMWARE/disksys.rom.
+    if (const char* dir = std::getenv("PLAYTENDO_FIRMWARE")) {
+        std::ifstream bf(std::string(dir) + "/disksys.rom", std::ios::binary);
+        std::vector<uint8_t> bios((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+        if (!bios.empty()) core.set_firmware(Firmware::FdsBios, bios);
+    }
     if (force_mapper >= 0 && rom.size() >= 16 && rom[0] == 'N' && rom[1] == 'E' && rom[2] == 'S') {
         // Vira NES 2.0 para caber mapper acima de 255 e o submapper.
         rom[6] = uint8_t((rom[6] & 0x0F) | ((force_mapper & 0x0F) << 4));
@@ -154,6 +169,7 @@ int main(int argc, char** argv) {
         if (ram_init >= 0) core.set_ram_init(uint8_t(ram_init));
         if (trace_count) core.set_trace(stderr, trace_from, trace_count);
     }
+    core.set_disk_auto(sweep || disk_auto);  // FDS: lado certo quando a BIOS pede
     if (!core.load_rom(rom)) {
         if (sweep) std::printf("SWEEP status=unsupported\n");
         else std::fprintf(stderr, "ROM invalida ou mapper sem suporte\n");
@@ -178,6 +194,8 @@ int main(int argc, char** argv) {
         if (state_check && fr == mid_frame) core.serialize(mid_state);
         for (uint64_t r : resets)
             if (r == fr) core.reset(false);
+        for (const auto& d : disks)
+            if (d.frame == fr) core.insert_disk(d.side);
         core.run_frame(input_for(fr), true);
         if (sweep) {
             uint32_t sw, sh;
@@ -251,7 +269,11 @@ int main(int argc, char** argv) {
         if (core.cpu_state().jammed) status = "jam";
         else if (ncolors == 1 && still >= 600) status = "black";
         else if (still >= 1800) status = "frozen";
-        std::printf("SWEEP status=%s still=%llu colors=%d\n", status, (unsigned long long)still, ncolors);
+        if (core.disk_sides())
+            std::printf("SWEEP status=%s still=%llu colors=%d disk=%d/%d\n", status, (unsigned long long)still, ncolors,
+                        core.disk_side(), core.disk_sides());
+        else
+            std::printf("SWEEP status=%s still=%llu colors=%d\n", status, (unsigned long long)still, ncolors);
     }
     if (!png.empty()) tools::write_png(png, fb, w, h);
     if (!wav.empty()) {
