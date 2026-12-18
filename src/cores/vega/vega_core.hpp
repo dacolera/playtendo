@@ -58,6 +58,8 @@ public:
     // lixo; $FF e o padrao porque e o que mais jogos esperam). Chamar antes de
     // load_rom para valer tambem na RAM do cartucho.
     void set_ram_init(uint8_t value) { ram_init_ = value; }
+    // Trava do PPU depois de ligar ou do reset (NES); o Famicom nao tem.
+    void set_ppu_warmup(bool on) { ppu_.set_warmup(on); }
     // Depuracao: imprime as instrucoes de numero from a from + count - 1.
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
         trace_out_ = out;

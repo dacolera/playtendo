@@ -14,6 +14,8 @@
 //             (E), (Europe) ou (PAL); o header NES 2.0 tem prioridade)
 //   --dump ADDR:LEN imprime a memoria da CPU no fim (hex), sem efeito colateral
 //   --ram HH  valor da RAM interna ao ligar (padrao FF)
+//   --ppu-warmup o PPU ignora $2000/$2001/$2005/$2006 ate o fim do primeiro
+//             vblank, como num NES (o Famicom nao tem essa trava)
 //   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
 //   --mapper N[.S] troca o mapper (e submapper) do header antes de carregar
 //   --text    imprime a nametable $2000 como texto (tile = codigo ASCII), linhas nao vazias
@@ -80,6 +82,7 @@ int main(int argc, char** argv) {
     int force_mapper = -1, force_sub = -1;
     uint64_t trace_from = 0, trace_count = 0;
     int ram_init = -1;
+    bool ppu_warmup = false;
     std::vector<std::pair<unsigned, unsigned>> dumps;
     std::string region = "auto";
     bool regs = false;
@@ -110,6 +113,7 @@ int main(int argc, char** argv) {
             trace_count = colon == std::string::npos ? 1000 : std::strtoull(t.c_str() + colon + 1, nullptr, 10);
         }
         else if (a == "--ram" && i + 1 < argc) ram_init = int(std::strtoul(argv[++i], nullptr, 16));
+        else if (a == "--ppu-warmup") ppu_warmup = true;
         else if (a == "--dump" && i + 1 < argc) {
             const std::string d = argv[++i];
             const auto colon = d.find(':');
@@ -167,6 +171,7 @@ int main(int argc, char** argv) {
             r = Region::PAL;
         core.set_region(r);
         if (ram_init >= 0) core.set_ram_init(uint8_t(ram_init));
+        core.set_ppu_warmup(ppu_warmup);
         if (trace_count) core.set_trace(stderr, trace_from, trace_count);
     }
     core.set_disk_auto(sweep || disk_auto);  // FDS: lado certo quando a BIOS pede

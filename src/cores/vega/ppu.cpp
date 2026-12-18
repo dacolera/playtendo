@@ -11,12 +11,18 @@ constexpr uint8_t kReadFillDots = 5;
 // Numa leitura de $2002 as flags de sprite sao amostradas depois do VBL: elas
 // ja veem o que o PPU faz nos proximos kSpriteFlagLag dots.
 constexpr int kSpriteFlagLag = 1;
+// Fase entre CPU e PPU ao ligar: o PPU comeca kPowerOnDot dots a frente do
+// primeiro ciclo da CPU. No console ela varia a cada vez que liga; esta e a
+// fase padrao do Mesen2, conferida escrita por escrita (litewall3 e
+// full_palette caem no mesmo dot, e o NMI entra no mesmo ponto do laco em
+// todos os quadros do ciclo de 6 criado pelo pulo do quadro impar).
+constexpr int16_t kPowerOnDot = 5;
 } // namespace
 
 void Ppu::power_on() {
     st_ = PpuState{};
     st_.scanline = 0;
-    st_.dot = 0;
+    st_.dot = kPowerOnDot;
     st_.ready = warmup_ ? 0 : 1;
 }
 
