@@ -227,11 +227,15 @@ uint8_t VegaCore::cpu_read(uint16_t addr) {
     if (sys_.oam_dma_pending) run_oam_dma(addr);
     begin_cycle(true);
     const uint8_t v = bus_read(addr);
+    // O barramento interno so muda com acessos da CPU (a DMA do DMC mexe
+    // apenas no externo).
+    sys_.int_bus = v;
     end_cycle(true);
     return v;
 }
 
 void VegaCore::cpu_write(uint16_t addr, uint8_t value) {
+    sys_.int_bus = value;
     begin_cycle(false);
     bus_write(addr, value);
     end_cycle(false);
@@ -264,8 +268,11 @@ uint8_t VegaCore::bus_read(uint16_t addr) {
             v = uint8_t((sys_.open_bus & 0xE0) | bit);
             if (vs_) v = vs_port_bits(port, bit);
         } else if (addr == 0x4015) {
-            // $4015 e interno ao 2A03: o valor nao passa pelo barramento externo.
-            return apu_.read_status(sys_.open_bus);
+            // $4015 e interno ao 2A03: o valor (o bit 5 vem do barramento
+            // interno) nao passa pelo barramento externo.
+            const uint8_t s = apu_.read_status(sys_.int_bus);
+            sys_.int_bus = s;
+            return s;
         }
     } else {
         if (addr >= 0x6000 && addr < 0x8000) probe_.wram_reads++;
@@ -346,6 +353,13 @@ uint8_t VegaCore::dma_read(uint16_t addr, uint16_t halted_addr, bool oam) {
     if (!active) return in_regs ? sys_.open_bus : bus_read(addr);
     const uint16_t reg = uint16_t(0x4000 | (addr & 0x1F));
     if (reg != 0x4015 && reg != 0x4016 && reg != 0x4017) return in_regs ? sys_.open_bus : bus_read(addr);
+    if (reg == 0x4015 && oam && !in_regs) {
+        // A DMA de OAM passa pelo barramento interno: o bit 5 do status vem
+        // do byte de memoria lido no mesmo ciclo.
+        const uint8_t m = bus_read(addr);
+        sys_.int_bus = m;
+        return bus_read(reg);
+    }
     const uint8_t r = bus_read(reg);
     if (in_regs) return r;
     const uint8_t m = bus_read(addr);
