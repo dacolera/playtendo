@@ -17,12 +17,20 @@ constexpr int kSpriteFlagLag = 1;
 // full_palette caem no mesmo dot, e o NMI entra no mesmo ponto do laco em
 // todos os quadros do ciclo de 6 criado pelo pulo do quadro impar).
 constexpr int16_t kPowerOnDot = 5;
+// Paleta ao ligar: a SRAM da paleta nao e zerada. Valores lidos por blargg
+// no NES dele (fonte do teste power_up_palette, 2005), os mesmos que o
+// NESdev cita em "PPU power up state". Variam de console para console.
+constexpr uint8_t kPowerOnPalette[32] = {
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+};
 } // namespace
 
 void Ppu::power_on() {
     st_ = PpuState{};
     st_.scanline = 0;
     st_.dot = kPowerOnDot;
+    std::memcpy(st_.palette, kPowerOnPalette, sizeof st_.palette);
     st_.ready = warmup_ ? 0 : 1;
 }
 

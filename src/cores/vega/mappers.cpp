@@ -674,6 +674,64 @@ public:
 
 } // namespace
 
+// ---------------------------------------------------------------- 28: Action 53
+// Multicart de homebrew (NESdev, "Action 53 mapper"). $5000-$5FFF escolhe o
+// registrador (bits 7 e 0), $8000-$FFFF grava nele, sem conflito de barramento.
+// $00: banco da CHR RAM (bits 1-0) e bit 4 = bit 0 do espelhamento de uma tela;
+// $01: banco interno de PRG (bits 3-0), bit 4 idem; $80: espelhamento (1-0),
+// modo de PRG (3-2) e tamanho do banco externo (5-4); $81: banco externo.
+struct Action53State {
+    uint8_t sel = 0, chr = 0, inner = 0, mode = 0, outer = 0xFF;
+    uint8_t pad_[3] = {};
+};
+class Action53 final : public MapperWith<Action53State> {
+public:
+    Action53(const CartInfo& i, std::span<const uint8_t> p, std::span<const uint8_t> c) : MapperWith(i, p, c) {
+        // A placa tem 32 KB de CHR RAM.
+        if (chr_is_ram_ && chr_.size() < 32768) chr_.assign(32768, 0);
+        // Ao ligar os ultimos 16 KB ficam em $C000; o resto nao e definido.
+        update();
+    }
+    void cpu_write(uint16_t addr, uint8_t v) override {
+        if (addr >= 0x5000 && addr < 0x6000) {
+            s_.sel = v & 0x81;
+            return;
+        }
+        if (addr < 0x8000) return Mapper::cpu_write(addr, v);
+        switch (s_.sel) {
+        case 0x00:
+            s_.chr = v & 3;
+            if (!(s_.mode & 2)) s_.mode = uint8_t((s_.mode & ~1) | ((v >> 4) & 1));
+            break;
+        case 0x01:
+            s_.inner = v & 0x0F;
+            if (!(s_.mode & 2)) s_.mode = uint8_t((s_.mode & ~1) | ((v >> 4) & 1));
+            break;
+        case 0x80: s_.mode = v & 0x3F; break;
+        case 0x81: s_.outer = v; break;
+        }
+        update();
+    }
+
+private:
+    int bank16(int a14) const {
+        int mode = s_.mode >> 2;
+        if (((mode ^ a14) & 3) == 2) mode = 0;  // banco fixo do modo UNROM: como NROM
+        int cur = s_.inner;
+        if (!(mode & 2)) cur = (cur << 1) | a14;  // modo de 32 KB
+        const int mask = (2 << ((mode >> 2) & 3)) - 1;
+        return (cur & mask) | ((s_.outer << 1) & ~mask);
+    }
+    void update() {
+        set_prg16(0, bank16(0));
+        set_prg16(1, bank16(1));
+        set_chr8(s_.chr);
+        static constexpr Mirroring kMir[4] = {Mirroring::SingleA, Mirroring::SingleB, Mirroring::Vertical,
+                                              Mirroring::Horizontal};
+        set_mirroring(kMir[s_.mode & 3]);
+    }
+};
+
 std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const uint8_t> prg,
                                           std::span<const uint8_t> chr) {
     if (info.mapper == 248) {  // numero errado dado a jogos da placa 115
@@ -693,6 +751,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
     case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: case 192: case 194: case 249: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
+    case 28: return std::make_unique<Action53>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
     case 11: return std::make_unique<ColorDreams>(info, prg, chr);
