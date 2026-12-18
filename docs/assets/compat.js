@@ -13,6 +13,8 @@ const STATUS = {
   nofw: { label: "Falta firmware", color: "var(--copro)", hint: "O chip precisa de um firmware que não estava presente" },
 };
 const ORDER = ["ok", "frozen", "black", "jam", "crash", "unsupported", "copro", "nofw"];
+const EMU = { vega: "Vega", atlas: "Atlas", mesen2: "Mesen2", mesen: "Mesen (libretro)", nestopia: "Nestopia UE",
+  fceumm: "FCEUmm", bsnes: "bsnes", snes9x: "Snes9x", "mesen-s": "Mesen-S" };
 const SOURCE = { biblioteca: "Biblioteca", emuelec: "Coleção extra", fds: "Disk System" };
 
 const el = (tag, attrs = {}, ...kids) => {
@@ -57,23 +59,32 @@ function renderSummary(d, root) {
   const cards = el("div", { class: "cards" }, card);
 
   const t = d.tests || {};
+  const ranked = (by, total, ours) => vsTable(Object.entries(by)
+    .sort((a, b) => b[1] - a[1] || (a[0] === ours ? -1 : b[0] === ours ? 1 : 0))
+    .map(([k, v]) => [EMU[k] || k, `${v} / ${total}`, k === ours]));
   if (t.accuracycoin) {
     const a = t.accuracycoin;
     cards.append(el("div", { class: "card" }, el("h3", {}, "AccuracyCoin"),
-      el("div", { class: "sub" }, `${a.total} testes de precisão do NES`),
-      vsTable([["Vega", `${a.ours} / ${a.total}`, true], ["Mesen2", `${a.mesen} / ${a.total}`, false]])));
+      el("div", { class: "sub" }, `${a.total} testes de precisão do NES que rodam sem desligar o console`),
+      ranked(a.by, a.total, "vega")));
   }
   if (t.nes_suite) {
     const s = t.nes_suite;
+    const body = s.by ? ranked(s.by, s.total, "vega")
+      : vsTable([["Vega", `${s.ours} / ${s.total}`, true], ["Mesen2", `${s.mesen} / ${s.total}`, false]]);
     cards.append(el("div", { class: "card" }, el("h3", {}, "ROMs de teste do NES"),
-      el("div", { class: "sub" }, `${s.total} testes com resultado automático (blargg e afins)`),
-      vsTable([["Vega", `${s.ours} / ${s.total}`, true], ["Mesen2", `${s.mesen} / ${s.total}`, false]])));
+      el("div", { class: "sub" }, `${s.total} testes com resultado automático (protocolo blargg), quantos cada emulador passa`), body));
   }
   if (t.snes_suite) {
     const s = t.snes_suite;
-    cards.append(el("div", { class: "card" }, el("h3", {}, "ROMs de teste do SNES"),
-      el("div", { class: "big" }, `${s.same} / ${s.total}`),
-      el("div", { class: "sub" }, "telas idênticas, pixel a pixel, às do Mesen2 (referência)")));
+    const card = el("div", { class: "card" }, el("h3", {}, "ROMs de teste do SNES"));
+    if (s.by) {
+      card.append(el("div", { class: "sub" }, `${s.total} testes: tela final igual à do Mesen2 (mesmo desenho; diferenças só de paleta não contam)`), ranked(s.by, s.total, "atlas"));
+    } else {
+      card.append(el("div", { class: "big" }, `${s.same} / ${s.total}`),
+        el("div", { class: "sub" }, "telas idênticas, pixel a pixel, às do Mesen2 (referência)"));
+    }
+    cards.append(card);
   }
   root.append(cards);
 }

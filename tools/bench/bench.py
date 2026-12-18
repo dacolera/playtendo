@@ -12,6 +12,11 @@ Uso:
   bench.py ours    SISTEMA BUILD TRABALHO   roda o nosso core
   bench.py mesen   TRABALHO                 roda o Mesen2 no conteiner
   bench.py report  TRABALHO                 compara e escreve report.tsv
+  bench.py retro   TRABALHO CORE...         roda cores libretro (retro_host)
+  bench.py matrix  TRABALHO CORE...         cruza nosso core, Mesen2 e libretro
+
+CORE: nome do arquivo em BENCH/cores sem "_libretro.so" (nestopia, fceumm,
+mesen, bsnes, snes9x, mesen-s).
 
 LISTA: TSV com rom (relativa a PLAYTENDO_TESTROMS), quadros e, opcional,
 entradas no formato BOTOES@INI-FIM separadas por espaco.
@@ -133,6 +138,38 @@ def mesen(work):
     subprocess.run(cmd, check=False)
 
 
+def retro(work, cores):
+    """Roda os jobs em cada core libretro dentro do conteiner, com o mesmo
+    numero de quadros e as mesmas entradas do nosso core."""
+    work = os.path.abspath(work)
+    meta = json.load(open(os.path.join(work, "jobs.json")))
+    rel = "/w/" + os.path.relpath(work, BENCH.rsplit("/bench", 1)[0])
+    for core in cores:
+        lines = []
+        for j in meta["jobs"]:
+            out = "%s/%s.lr-%s" % (rel, j["id"], core)  # lr-: nao colide com .mesen.txt
+            cmd = ["/w/bench/retro_host", "/w/bench/cores/%s_libretro.so" % core, "/w/testroms/" + j["rom"],
+                   "--frames", str(j["frames"]), "--png", out + ".png", "--dir", "/w/bench/sysdir"]
+            for h in j["holds"]:
+                cmd += ["--hold", h]
+            if meta["system"] == "nes":
+                cmd += ["--peek", "6000:100"]
+            lines.append("timeout 600 " + " ".join("'%s'" % c for c in cmd) + " > '%s.txt' 2>&1" % out)
+        script = os.path.join(work, "retro_%s.sh" % core)
+        open(script, "w").write("\n".join(lines) + "\n")
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", BENCH.rsplit("/bench", 1)[0] + ":/w", IMAGE,
+                        "sh", "-c", "tr '\\n' '\\0' < '%s/retro_%s.sh' | xargs -0 -P %d -n 1 sh -c" %
+                        (rel, core, os.cpu_count() // 2)], check=False)
+        print("%s: %d jobs" % (core, len(meta["jobs"])))
+
+
+def parse_peek(path):
+    for line in open(path, errors="replace"):
+        if line.startswith("PEEK "):
+            return bytes(int(x, 16) if x != "--" else 0 for x in line.split()[1:])
+    return None
+
+
 # ---------------------------------------------------------------- comparacao
 
 def load_png(path):
@@ -248,6 +285,72 @@ def report(work):
     print("igual %(igual)d, difere %(difere)d, faltou %(faltou)d" % stats)
 
 
+def matrix(work, cores):
+    """Para cada job: resultado blargg (NES) e estrutura da tela de cada
+    emulador. Escreve matrix.tsv e imprime o placar."""
+    meta = json.load(open(os.path.join(work, "jobs.json")))
+    nes = meta["system"] == "nes"
+    names = ["vega" if nes else "atlas", "mesen2"] + list(cores)
+    rows, passed, verdict_total = [], {n: 0 for n in names}, 0
+    same_ref = {n: 0 for n in names}
+    for j in meta["jobs"]:
+        base = os.path.join(work, j["id"])
+        res, screens = {}, {}
+        for n in names:
+            try:
+                if n == names[0]:
+                    size, px = load_png(base + ".ours.png")
+                    mem = parse_dump(base + ".ours.txt") if nes else None
+                elif n == "mesen2":
+                    size, px, mem = parse_mesen(base + ".mesen.txt")
+                else:
+                    size, px = load_png(base + ".lr-" + n + ".png")
+                    mem = parse_peek(base + ".lr-" + n + ".txt") if nes else None
+                screens[n] = normalize(size, px)
+                res[n] = blargg(mem) if nes else None
+            except Exception:  # noqa: BLE001
+                screens[n], res[n] = None, None
+        if nes and any(res.values()):
+            # Core que nao expoe $6000 (o Nestopia so mapeia a RAM do
+            # cartucho quando o header a declara): herda o resultado de quem
+            # terminou com a tela identica.
+            def struct(n):
+                sc = screens[n]
+                return canonical(sc[1]) if sc else None
+            for n in names:
+                if res[n] is None and screens[n]:
+                    for m in names:
+                        if m != n and res[m] and screens[m] and screens[m][0] == screens[n][0] and struct(m) == struct(n):
+                            res[n] = res[m][:2] + " (pela tela)"
+                            break
+            verdict_total += 1
+            for n in names:
+                passed[n] += bool(res[n]) and res[n].startswith("00 ")
+        ref = screens.get("mesen2")
+        row = {"rom": j["rom"]}
+        for n in names:
+            sc = screens[n]
+            same = "-"
+            if sc and ref:
+                w, h = min(sc[0][0], ref[0][0]), min(sc[0][1], ref[0][1])
+                st = (sc[0][1] - h) // 2 if sc[0][1] - h <= 16 else 0
+                rt = (ref[0][1] - h) // 2 if ref[0][1] - h <= 16 else 0
+                same = canonical(crop_to(sc[0], sc[1], w, h, st)) == canonical(crop_to(ref[0], ref[1], w, h, rt))
+                same_ref[n] += same
+            row[n] = (res[n][:2] if res[n] else "") + ("=" if same is True else "x" if same is False else "-")
+        rows.append(row)
+    with open(os.path.join(work, "matrix.tsv"), "w") as f:
+        f.write("rom\t" + "\t".join(names) + "\n")
+        for r in rows:
+            f.write(r["rom"] + "\t" + "\t".join(r[n] for n in names) + "\n")
+    json.dump({"system": meta["system"], "jobs": len(rows), "verdict_total": verdict_total,
+               "passed": passed if nes else {}, "same_as_mesen2": {n: same_ref[n] for n in names if n != "mesen2"}},
+              open(os.path.join(work, "matrix.json"), "w"), indent=1)
+    if nes:
+        print("blargg (passou / %d com resultado): " % verdict_total + ", ".join("%s %d" % (n, passed[n]) for n in names))
+    print("tela igual ao Mesen2 (de %d): " % len(rows) + ", ".join("%s %d" % (n, same_ref[n]) for n in names if n != "mesen2"))
+
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__)
@@ -261,6 +364,10 @@ def main():
         mesen(sys.argv[2])
     elif cmd == "report":
         report(sys.argv[2])
+    elif cmd == "retro":
+        retro(sys.argv[2], sys.argv[3:])
+    elif cmd == "matrix":
+        matrix(sys.argv[2], sys.argv[3:])
     else:
         print(__doc__)
         return 2
