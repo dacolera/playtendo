@@ -10,7 +10,7 @@ Uso:
       --vega biblioteca=SWEEP_DIR --vega emuelec=SWEEP_DIR --vega fds=SWEEP_DIR \\
       --atlas biblioteca=SWEEP_DIR --atlas emuelec=SWEEP_DIR \\
       --nes-report RUN/report.tsv --snes-identical N --snes-total M \\
-      --accuracycoin VEGA/MESEN/TOTAL
+      --accuracycoin TOTAL:vega=N,mesen2=N,...
 """
 import argparse
 import csv
@@ -121,6 +121,8 @@ def main():
     ap.add_argument("--vega", action="append", default=[])
     ap.add_argument("--atlas", action="append", default=[])
     ap.add_argument("--nes-report")
+    ap.add_argument("--nes-matrix", help="matrix.json do bench (Vega, Mesen2 e cores libretro)")
+    ap.add_argument("--snes-matrix", help="matrix.json do bench (Atlas, Mesen2 e cores libretro)")
     ap.add_argument("--snes-identical", type=int)
     ap.add_argument("--snes-total", type=int)
     ap.add_argument("--accuracycoin")
@@ -142,9 +144,17 @@ def main():
             if a.nes_report:
                 data["tests"]["nes_suite"] = nes_suite(a.nes_report)
             if a.accuracycoin:
-                v, m, t = (int(x) for x in a.accuracycoin.split("/"))
-                data["tests"]["accuracycoin"] = {"ours": v, "mesen": m, "total": t}
-        if core == "atlas" and a.snes_identical is not None:
+                # TOTAL:emulador=n,emulador=n  (ex.: 147:vega=134,nestopia=147)
+                total, rest = a.accuracycoin.split(":", 1)
+                by = {k: int(v) for k, v in (kv.split("=") for kv in rest.split(","))}
+                data["tests"]["accuracycoin"] = {"total": int(total), "by": by}
+        if core == "vega" and a.nes_matrix:
+            m = json.load(open(a.nes_matrix))
+            data["tests"]["nes_suite"] = {"total": m["verdict_total"], "by": m["passed"]}
+        if core == "atlas" and a.snes_matrix:
+            m = json.load(open(a.snes_matrix))
+            data["tests"]["snes_suite"] = {"total": m["jobs"], "by": m["same_as_mesen2"]}
+        elif core == "atlas" and a.snes_identical is not None:
             data["tests"]["snes_suite"] = {"same": a.snes_identical, "total": a.snes_total}
         with open(os.path.join(a.out, core + ".json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))

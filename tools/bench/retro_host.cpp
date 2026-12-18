@@ -4,7 +4,7 @@
 // um bloco de memoria do core.
 //
 // Uso: retro_host CORE.so ROM --frames N --png ARQ [--hold BOTOES@INI-FIM]...
-//                 [--opt chave=valor]... [--mem save|system:ARQ]
+//                 [--opt chave=valor]... [--mem save|system:ARQ] [--peek ADDR:LEN]
 //
 // As declaracoes da API libretro abaixo foram escritas a partir da
 // especificacao publica da interface (numeros e assinaturas), sem copiar o
@@ -43,6 +43,18 @@ struct Variable {
     const char* value;
 };
 
+// Mapa de memoria que o core publica (endereco da CPU -> ponteiro).
+struct MemDesc {
+    uint64_t flags;
+    void* ptr;
+    size_t offset, start, select, disconnect, len;
+    const char* addrspace;
+};
+struct MemMap {
+    const MemDesc* descriptors;
+    unsigned count;
+};
+
 using EnvFn = bool (*)(unsigned, void*);
 using VideoFn = void (*)(const void*, unsigned, unsigned, size_t);
 using AudioFn = void (*)(int16_t, int16_t);
@@ -52,7 +64,7 @@ using StateFn = int16_t (*)(unsigned, unsigned, unsigned, unsigned);
 
 // Comandos de ambiente usados (os demais respondem "nao suportado").
 constexpr unsigned kGetCanDupe = 3, kGetSystemDir = 9, kSetPixelFormat = 10, kGetVariable = 15,
-                   kGetVariableUpdate = 17, kGetSaveDir = 31, kGetCoreOptionsVersion = 52;
+                   kGetVariableUpdate = 17, kGetSaveDir = 31, kSetMemoryMaps = 36, kGetCoreOptionsVersion = 52;
 constexpr unsigned kMemSave = 0, kMemSystem = 2;
 constexpr unsigned kDeviceJoypad = 1;
 
@@ -63,7 +75,46 @@ std::vector<uint32_t> g_fb;
 unsigned g_w = 0, g_h = 0;
 uint16_t g_pad = 0;
 
+bool g_trace = false;
+std::vector<MemDesc> g_maps;
+
+// Tira de v os bits marcados em mask, juntando os restantes (como o
+// "disconnect" da especificacao).
+size_t squeeze(size_t v, size_t mask) {
+    size_t out = 0, bit = 0;
+    for (unsigned i = 0; i < sizeof(size_t) * 8; ++i) {
+        if (mask & (size_t(1) << i)) continue;
+        if (v & (size_t(1) << i)) out |= size_t(1) << bit;
+        ++bit;
+    }
+    return out;
+}
+
+// Le um byte do barramento da CPU pelos mapas do core; -1 se nao mapeado.
+int peek_cpu(size_t addr) {
+    for (const auto& d : g_maps) {
+        if (!d.ptr) continue;
+        size_t rel;
+        if (d.select) {
+            if ((addr & d.select) != (d.start & d.select)) continue;
+            rel = squeeze(addr - d.start, d.disconnect);
+        } else {
+            if (addr < d.start || addr >= d.start + d.len) continue;
+            rel = squeeze(addr - d.start, d.disconnect);
+        }
+        if (d.len) rel %= d.len;
+        return static_cast<const uint8_t*>(d.ptr)[d.offset + rel];
+    }
+    return -1;
+}
+
+bool env_impl(unsigned cmd, void* data);
 bool env(unsigned cmd, void* data) {
+    const bool ok = env_impl(cmd, data);
+    if (g_trace) std::fprintf(stderr, "env %u%s -> %d\n", cmd & 0xFFFF, cmd & 0x10000 ? " (exp)" : "", ok);
+    return ok;
+}
+bool env_impl(unsigned cmd, void* data) {
     switch (cmd & 0xFFFF) {
     case kGetCanDupe: *static_cast<bool*>(data) = true; return true;
     case kGetSystemDir:
@@ -77,6 +128,16 @@ bool env(unsigned cmd, void* data) {
     }
     case kGetVariableUpdate: *static_cast<bool*>(data) = false; return true;
     case kGetCoreOptionsVersion: *static_cast<unsigned*>(data) = 0; return true;
+    case kSetMemoryMaps: {
+        const auto* m = static_cast<const MemMap*>(data);
+        g_maps.assign(m->descriptors, m->descriptors + m->count);
+        if (g_trace)
+            for (const auto& d : g_maps)
+                std::fprintf(stderr, "map flags=%llx ptr=%p off=%zx start=%zx select=%zx disc=%zx len=%zx %s\n",
+                             (unsigned long long)d.flags, d.ptr, d.offset, d.start, d.select, d.disconnect, d.len,
+                             d.addrspace ? d.addrspace : "");
+        return true;
+    }
     default: return false;
     }
 }
@@ -160,8 +221,10 @@ int main(int argc, char** argv) {
     }
     unsigned frames = 600;
     std::string png, mem_kind, mem_file;
+    size_t peek_addr = 0, peek_len = 0;
     std::vector<Hold> holds;
     g_dir = "/tmp";
+    g_trace = std::getenv("RETRO_TRACE") != nullptr;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = unsigned(std::strtoul(argv[++i], nullptr, 10));
@@ -176,6 +239,12 @@ int main(int argc, char** argv) {
             const size_t c = kv.find(':');
             mem_kind = kv.substr(0, c);
             mem_file = kv.substr(c + 1);
+        } else if (a == "--peek" && i + 1 < argc) {
+            // --peek ADDR:LEN (hexa): imprime "PEEK xx xx ..." no fim.
+            const std::string kv = argv[++i];
+            peek_addr = std::strtoul(kv.c_str(), nullptr, 16);
+            const size_t c = kv.find(':');
+            peek_len = c == std::string::npos ? 1 : std::strtoul(kv.c_str() + c + 1, nullptr, 16);
         } else if (a == "--hold" && i + 1 < argc) {
             const std::string h = argv[++i];
             const size_t at = h.find('@'), dash = h.find('-', at);
@@ -189,23 +258,31 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "dlopen: %s\n", dlerror());
         return 2;
     }
+    // Mesma ordem do RetroArch: ambiente, retro_init e so depois os demais
+    // callbacks (o core Mesen guarda o de video num objeto criado no init).
     sym<void (*)(EnvFn)>(lib, "retro_set_environment")(env);
+    if (g_trace) std::fprintf(stderr, "stage init\n");
+    sym<void (*)()>(lib, "retro_init")();
     sym<void (*)(VideoFn)>(lib, "retro_set_video_refresh")(video);
     sym<void (*)(AudioFn)>(lib, "retro_set_audio_sample")(audio);
     sym<void (*)(AudioBatchFn)>(lib, "retro_set_audio_sample_batch")(audio_batch);
     sym<void (*)(PollFn)>(lib, "retro_set_input_poll")(poll);
     sym<void (*)(StateFn)>(lib, "retro_set_input_state")(state);
-    sym<void (*)()>(lib, "retro_init")();
 
     SystemInfo si{};
     sym<void (*)(SystemInfo*)>(lib, "retro_get_system_info")(&si);
     std::ifstream f(argv[2], std::ios::binary);
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), {});
     GameInfo gi{argv[2], si.need_fullpath ? nullptr : rom.data(), si.need_fullpath ? 0 : rom.size(), nullptr};
+    if (g_trace) std::fprintf(stderr, "stage load_game\n");
     if (!sym<bool (*)(const GameInfo*)>(lib, "retro_load_game")(&gi)) {
         std::fprintf(stderr, "o core recusou a ROM\n");
         return 3;
     }
+    // O frontend sempre pede a geometria e o timing antes do primeiro quadro.
+    struct AvInfo { unsigned bw, bh, mw, mh; float aspect; double fps, rate; } av{};
+    sym<void (*)(AvInfo*)>(lib, "retro_get_system_av_info")(&av);
+    if (g_trace) std::fprintf(stderr, "stage run %ux%u %.3f fps\n", av.bw, av.bh, av.fps);
     auto run = sym<void (*)()>(lib, "retro_run");
     for (unsigned fr = 0; fr < frames; ++fr) {
         g_pad = 0;
@@ -221,6 +298,15 @@ int main(int argc, char** argv) {
         auto* p = static_cast<const uint8_t*>(sym<void* (*)(unsigned)>(lib, "retro_get_memory_data")(id));
         const size_t n = sym<size_t (*)(unsigned)>(lib, "retro_get_memory_size")(id);
         if (p && n) std::ofstream(mem_file, std::ios::binary).write(reinterpret_cast<const char*>(p), std::streamsize(n));
+    }
+    if (peek_len) {
+        std::printf("PEEK");
+        for (size_t k = 0; k < peek_len; ++k) {
+            const int b = peek_cpu(peek_addr + k);
+            if (b < 0) std::printf(" --");
+            else std::printf(" %02x", b);
+        }
+        std::printf("\n");
     }
     std::printf("RETRO %ux%u frames=%u core=%s\n", g_w, g_h, frames, si.library_name ? si.library_name : "?");
     // Alguns cores travam no retro_deinit sem frontend completo; o processo termina aqui.
