@@ -16,6 +16,7 @@ struct NesCart {
     char mirroring = 'H';  // H, V ou 4
     bool battery = false;
     int vs = -1;           // Vs. System: byte 13 do NES 2.0 (PPU e hardware); -1 = nao e Vs.
+    int timing = -1;       // regiao (byte 12 do NES 2.0): 0 NTSC, 1 PAL, 3 Dendy; -1 = sem dado
 };
 
 std::optional<NesCart> find_nes_cart(std::string_view sha1_hex);

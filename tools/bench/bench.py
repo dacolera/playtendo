@@ -112,7 +112,10 @@ def run_ours_one(system, build, work, j):
     for h in j["holds"]:
         cmd += ["--hold", h]
     if system == "nes":
-        cmd += ["--dump", "6000:100"]
+        # Mesmas condicoes de partida do Mesen2 da referencia: RAM interna
+        # zerada (RamPowerOnState AllZeros; o padrao do Vega e $FF) e a trava
+        # do PPU no primeiro quadro (RestrictPpuAccessOnFirstFrame).
+        cmd += ["--dump", "6000:100", "--ram", "00", "--ppu-warmup"]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout
     except subprocess.TimeoutExpired:

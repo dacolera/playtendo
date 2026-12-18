@@ -5,7 +5,9 @@
 # vs: so para Vs. System, o byte 13 do NES 2.0 em hexa (nibble baixo = PPU:
 #     0 2C03, 2-5 2C04-0001 a -0004, 8-B 2C05-01 a -04; alto = hardware). PPU por
 #     jogo segundo a pagina "PPU palettes" do NESdev (listas do MAME).
-# sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source	vs
+# region: P (PAL), D (Dendy) ou N (NTSC) quando a ROM so roda nessa regiao;
+#     vazio = decide o header ou o nome do arquivo.
+# sha1	title	mapper	submapper	prg_kb	chr_kb	mirroring	battery	prg_ram_kb	source	vs	region
 adfe24b8cfb6411ddea238058d027ec0458fa3c4	Adventures of Lolo (USA)	1	0	32	32	H	0	0	probe
 4f6f7340b707eb50f1bd989157a201fc98a29fed	Bases Loaded (USA)	1	0	256	64	H	0	0	probe
 a856db911542dc835db7ce67dad3e159bd7a637f	Boulder Dash (USA)	1	0	32	32	H	0	0	probe
@@ -36,3 +38,4 @@ be1a1ae2d6b8f3984346409f760800c717b88a1f	Dreamworld Pogie (Unknown) (Proto 2) (U
 02266dadcefb0f809c4201b6c3b2f4ee27e7ae12	Mystery World Dizzy (Europe) (En,Pt,Pl) (Unl)	71	0	256	0	V	0	0	probe
 b094d9d20a193bf28bd57a1154eada84f9f6c9cc	Street Fighter II - The World Warrior (Unl)	189	0	128	128	H	0	0	header
 fcb1ef7398b842ebd28c3227852d7a132ce7b887	Zoda's Revenge - StarTropics II (USA)	4	1	256	256	H	1	0	header
+cb69e8acda28b487cd4e9254b603272f428416eb	Retrocoders - Years Behind (PAL demo)	1	0	64	0	H	0	0	header		P
