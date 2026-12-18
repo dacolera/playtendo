@@ -296,7 +296,7 @@ void AtlasCore::advance(unsigned clocks) {
         if (sys_.hclock == kHdmaAt && sys_.vcounter < ppu_.vdisp_end) {
             // So os canais ligados agora pedem o HDMA da linha; durante um DMA
             // geral ele entra entre os bytes, sem esperar pela CPU.
-            if (dma_active_) advance(hdma_run() + 18);
+            if (dma_active_) advance(hdma_run(10) + 18);
             else if (sys_.hdmaen) sys_.hdma_pending = sys_.xfer_delay = 1;
         }
         if (sys_.hclock == kHdmaInitAt && sys_.vcounter == 0) {
@@ -326,7 +326,7 @@ void AtlasCore::advance(unsigned clocks) {
 // ciclo H afeta a partir do pixel H/4 - 22 + kPpuLead. Com isso o HDMA
 // (H=1104) ja cai depois do fim da linha, como no console.
 void AtlasCore::ppu_catch_up() {
-    ppu_.render_to(sys_.vcounter, int(sys_.hclock / 4) - 22 + kPpuLead);
+    ppu_.render_to(sys_.vcounter, int((sys_.hclock + xfer_ofs_) / 4) - 22 + kPpuLead);
 }
 
 void AtlasCore::new_line() {
@@ -548,8 +548,12 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
 
 void AtlasCore::bbus_write(uint8_t reg, uint8_t value) {
     if (reg < 0x40) {
-        ppu_catch_up();
-        return ppu_.write(reg, value, sys_.hclock, sys_.vcounter);
+        // INIDISP (blank e brilho) atua na saida do pixel, nao na busca dos
+        // tiles: vale a partir do pixel H/4 - 21, sem o adiantamento.
+        const uint16_t h = uint16_t(sys_.hclock + xfer_ofs_);
+        if (reg == 0x00) ppu_.render_to(sys_.vcounter, int(h / 4) - 21);
+        else ppu_catch_up();
+        return ppu_.write(reg, value, h, sys_.vcounter);
     }
     if (reg < 0x80) {
         sync_apu();
@@ -795,9 +799,13 @@ void AtlasCore::xfer_synced(int kind, unsigned speed) {
     advance(speed - elapsed % speed);
 }
 
-unsigned AtlasCore::hdma_run() {
+unsigned AtlasCore::hdma_run(unsigned base) {
     if (!sys_.hdmaen) return 0;
     unsigned cost = 0;
+    struct Ofs {
+        uint16_t& o;
+        ~Ofs() { o = 0; }
+    } ofs_guard{xfer_ofs_};
     bool any = false;
     for (int ch = 0; ch < 8; ++ch) {
         DmaChannel& d = dma_[ch];
@@ -812,6 +820,7 @@ unsigned AtlasCore::hdma_run() {
             for (unsigned i = 0; i < kDmaLen[mode]; ++i) {
                 const uint8_t breg = uint8_t(d.bbad + kDmaOff[mode][i]);
                 const uint32_t aaddr = indirect ? ((uint32_t(d.dasb) << 16) | d.das++) : ((uint32_t(d.a1b) << 16) | d.a2a++);
+                xfer_ofs_ = uint16_t(base + cost);
                 if (!to_a) bbus_write(breg, dma_a_read(aaddr));
                 else dma_a_write(aaddr, bbus_read(breg));
                 cost += 8;

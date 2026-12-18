@@ -135,7 +135,7 @@ private:
     void dma_a_write(uint32_t addr, uint8_t value);
 
     unsigned run_dma(uint8_t mask);
-    unsigned hdma_run();
+    unsigned hdma_run(unsigned base = 0);
     unsigned hdma_init();
     void xfer_synced(int kind, unsigned speed);
     void math_step();
@@ -163,6 +163,9 @@ private:
     // transferencia de HDMA no mesmo canal cancela o DMA dele.
     // Um DMA comeca e termina dentro de uma escrita em $420B: fora do estado.
     uint8_t dma_active_ = 0;
+    // Clocks ja gastos pelo HDMA que roda num bloco so (o relogio anda no
+    // fim): as escritas na PPU acontecem nesse ponto da linha.
+    uint16_t xfer_ofs_ = 0;
     std::vector<int16_t> audio_carry_;  // audio de quadros ainda nao entregues
     Msu1 msu_;
     bool msu_on_ = false;

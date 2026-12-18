@@ -107,6 +107,19 @@ private:
     uint8_t obj_first_ = 0, obj_last_ = 0;
     // Pixel principal anterior (ja com color math) e se ele aceitava color
     // math: no hires o pixel da subtela e misturado com ele.
+    // Dots da linha em que a tela estava ligada: a avaliacao de sprites
+    // (dots 0-255) e a busca dos tiles deles (272-339) da linha seguinte
+    // param durante o forced blank.
+    static constexpr int kLineDots = 342;
+    uint8_t dot_on_[kLineDots] = {}, prev_on_[kLineDots] = {};
+    uint16_t dot_line_ = 0xFFFF, dot_mark_ = 0;
+    void track_blank(uint16_t h, uint16_t v);
+    bool dot_on(int d) const {
+        return (dot_line_ == cur_line_ && d < dot_mark_) ? dot_on_[d] != 0 : !forced_blank();
+    }
+    // Linha da ultima busca de cada coluna de tiles por BG: no forced blank a
+    // busca nao acontece e a coluna mostra o que ficou da busca anterior.
+    mutable uint16_t fetch_line_[4][33] = {};
     uint16_t hires_prev_main_ = 0;
     uint8_t hires_prev_math_ = 0;
     int render_x_ = 0;

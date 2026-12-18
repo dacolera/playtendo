@@ -116,9 +116,27 @@ uint8_t Ppu::read(uint16_t reg, uint8_t cpu_mdr, uint16_t h, uint16_t v) {
     }
 }
 
+// Marca os dots da linha v ate H com o estado atual do forced blank (chamado
+// antes de cada escrita em INIDISP).
+void Ppu::track_blank(uint16_t h, uint16_t v) {
+    const uint8_t on = !forced_blank();
+    if (v != dot_line_) {
+        if (dot_mark_ < kLineDots && dot_line_ != 0xFFFF) std::memset(dot_on_ + dot_mark_, on, kLineDots - dot_mark_);
+        dot_line_ = v;
+        dot_mark_ = 0;
+    }
+    // O dot em curso ainda usa o estado antigo.
+    const uint16_t dot = uint16_t(std::min<int>(h / 4 + 1, kLineDots));
+    if (dot > dot_mark_) {
+        std::memset(dot_on_ + dot_mark_, on, dot - dot_mark_);
+        dot_mark_ = dot;
+    }
+}
+
 void Ppu::write(uint16_t reg, uint8_t value, uint16_t h, uint16_t v) {
     switch (reg & 0x3F) {
     case 0x00:
+        track_blank(h, v);
         // Sair do forced blank na primeira linha do vblank recarrega a OAM.
         if ((r.inidisp & 0x80) && !(value & 0x80) && v == vdisp_end) r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);
         r.inidisp = value;

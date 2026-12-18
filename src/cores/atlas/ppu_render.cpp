@@ -74,6 +74,7 @@ void Ppu::frame_start() {
     frame_hires_ = false;
     frame_interlace_ = interlace();
     cur_line_ = 0xFFFF;
+    dot_line_ = 0xFFFF;  // mascara de dots vale so para o quadro em curso
     mosaic_y0_ = 1;
 }
 
@@ -99,6 +100,13 @@ void Ppu::begin_line(uint16_t line) {
     // termina com o tamanho que tinha antes de uma troca.
     const int size = (r.mosaic >> 4) + 1;
     if (line == 1 || line - mosaic_y0_ >= size) mosaic_y0_ = line;
+    const uint8_t on = !forced_blank();
+    if (dot_line_ == line - 1) {
+        std::memcpy(prev_on_, dot_on_, dot_mark_);
+        std::memset(prev_on_ + dot_mark_, on, kLineDots - dot_mark_);
+    } else {
+        std::memset(prev_on_, on, kLineDots);
+    }
     evaluate_sprites(line);
 }
 
@@ -109,10 +117,30 @@ void Ppu::evaluate_sprites(uint16_t line) {
     const uint16_t first = (r.oamadd & 0x8000) ? uint16_t((r.oamadd >> 1) & 0x7F) : 0;
 
     // Varredura de alcance: ate 32 sprites, do mais prioritario em diante.
+    // Dots 0-255 da linha anterior: no par a PPU le o sprite, no impar testa
+    // o alcance e passa ao proximo. No forced blank nada acontece (a varredura
+    // retoma do mesmo sprite); se a tela liga num dot impar, o teste usa o que
+    // ficou lido de antes e o sprite da vez fica de fora.
+    uint8_t order[128];
+    int evaluated = 0, idx = 0;
+    bool fetched = false;
+    for (int d = 0; d < 256; ++d) {
+        if (!prev_on_[d]) {
+            fetched = false;
+            continue;
+        }
+        if (!(d & 1)) {
+            fetched = true;
+        } else {
+            if (fetched) order[evaluated++] = uint8_t(idx);
+            idx = (idx + 1) & 127;
+            fetched = false;
+        }
+    }
     uint8_t list[32];
     int count = 0;
-    for (int i = 0; i < 128; ++i) {
-        const int n = (first + i) & 127;
+    for (int i = 0; i < evaluated; ++i) {
+        const int n = (first + order[i]) & 127;
         const uint8_t* e = &m.oam[n * 4];
         const uint8_t hi = uint8_t(m.oam[512 + (n >> 2)] >> ((n & 3) * 2));
         const int w = kObjSize[sz][hi >> 1 & 1][0], h = kObjSize[sz][hi >> 1 & 1][1];
@@ -155,8 +183,9 @@ void Ppu::evaluate_sprites(uint16_t line) {
                 r.time_over = 1;
                 return;
             }
+            const int fetch_dot = 273 + 2 * slivers;  // segundo ciclo da busca
             ++slivers;
-            if (x == -256) continue;
+            if (x == -256 || !prev_on_[std::min(fetch_dot, kLineDots - 1)]) continue;
             const int col = (attr & 0x40) ? (w / 8 - 1 - t) : t;
             const uint16_t name = uint16_t((tile & 0x100) | ((((tile >> 4) + (row >> 3)) & 15) << 4) |
                                            (((tile & 15) + col) & 15));
@@ -223,9 +252,18 @@ Ppu::Pixel Ppu::bg_pixel(int bg, int hx, bool hires) const {
         }
     }
 
+    // A coluna de tiles c e buscada nos dots 8c a 8c+7; buscada com a tela
+    // desligada, ela repete os dados da ultima busca.
+    int line = cur_line_;
+    {
+        const int col = (fx + (hofs & 7)) >> 3;
+        if (dot_on(col * 8)) fetch_line_[bg][col] = cur_line_;
+        else if (!fetch_line_[bg][col]) return {0, 0, 0};
+        else line = fetch_line_[bg][col];
+    }
     const bool mosaic = (r.mosaic >> bg) & 1;
     const int msize = (r.mosaic >> 4) + 1;
-    int sx = hx, line = cur_line_;
+    int sx = hx;
     if (mosaic) {
         const int bx = fx - fx % msize;
         sx = hires ? bx * 2 : bx;
