@@ -160,8 +160,8 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
         break;
     case 4:
         if (rendering_spr() && (st_.scanline < 240 || st_.scanline == pre_line_)) {
-            // Escrita durante a renderizacao nao grava; so avanca os 6 bits altos.
-            st_.oam_addr = uint8_t(st_.oam_addr + 4);
+            // Escrita durante a renderizacao nao grava; avanca os 6 bits altos e zera os 2 baixos.
+            st_.oam_addr = uint8_t((st_.oam_addr + 4) & 0xFC);
         } else {
             st_.oam[st_.oam_addr++] = v;
         }
