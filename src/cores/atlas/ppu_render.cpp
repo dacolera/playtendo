@@ -112,7 +112,8 @@ void Ppu::begin_line(uint16_t line) {
 
 void Ppu::evaluate_sprites(uint16_t line) {
     for (auto& o : obj_line_) o.on = 0;
-    const uint8_t sz = r.obsel >> 5;
+    const uint8_t sz_eval = obsel_eval_ >> 5, sz = r.obsel >> 5;
+    obsel_eval_ = r.obsel;
     const bool obj_interlace = r.setini & 0x02;
     const uint16_t first = (r.oamadd & 0x8000) ? uint16_t((r.oamadd >> 1) & 0x7F) : 0;
 
@@ -143,7 +144,7 @@ void Ppu::evaluate_sprites(uint16_t line) {
         const int n = (first + order[i]) & 127;
         const uint8_t* e = &m.oam[n * 4];
         const uint8_t hi = uint8_t(m.oam[512 + (n >> 2)] >> ((n & 3) * 2));
-        const int w = kObjSize[sz][hi >> 1 & 1][0], h = kObjSize[sz][hi >> 1 & 1][1];
+        const int w = kObjSize[sz_eval][hi >> 1 & 1][0], h = kObjSize[sz_eval][hi >> 1 & 1][1];
         int x = e[0] | ((hi & 1) << 8);
         if (x >= 256) x -= 512;
         const int vis_h = obj_interlace ? h / 2 : h;
@@ -160,8 +161,8 @@ void Ppu::evaluate_sprites(uint16_t line) {
     obj_last_ = count ? list[count - 1] : 0;
 
     // Busca de tiles: da ultima para a primeira da lista, 34 faixas no maximo.
-    const uint16_t base = uint16_t((r.obsel & 7) << 13);
-    const uint16_t second = uint16_t((((r.obsel >> 3) & 3) + 1) << 12);
+    const bool split = obsel_split_line_ == line - 1;
+    obsel_split_line_ = 0xFFFF;
     int slivers = 0;
     for (int k = count - 1; k >= 0; --k) {
         const int n = list[k];
@@ -184,6 +185,10 @@ void Ppu::evaluate_sprites(uint16_t line) {
                 return;
             }
             const int fetch_dot = 273 + 2 * slivers;  // segundo ciclo da busca
+            // O endereco do sliver sai no dot 271 + 2s, com o OBSEL de entao.
+            const uint8_t os = (split && 271 + 2 * slivers <= obsel_split_dot_) ? obsel_old_ : r.obsel;
+            const uint16_t base = uint16_t((os & 7) << 13);
+            const uint16_t second = uint16_t((((os >> 3) & 3) + 1) << 12);
             ++slivers;
             if (x == -256 || !prev_on_[std::min(fetch_dot, kLineDots - 1)]) continue;
             const int col = (attr & 0x40) ? (w / 8 - 1 - t) : t;

@@ -141,7 +141,17 @@ void Ppu::write(uint16_t reg, uint8_t value, uint16_t h, uint16_t v) {
         if ((r.inidisp & 0x80) && !(value & 0x80) && v == vdisp_end) r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);
         r.inidisp = value;
         break;
-    case 0x01: r.obsel = value; break;
+    case 0x01:
+        // Numa linha que avalia sprites para a seguinte (0 ate a penultima
+        // visivel), a escrita depois do dot 255 ja nao entra nessa avaliacao.
+        if (v + 1u >= vdisp_end || h / 4 < 256) obsel_eval_ = value;
+        else if (obsel_split_line_ != v) {
+            obsel_old_ = r.obsel;
+            obsel_split_line_ = v;
+            obsel_split_dot_ = uint16_t(h / 4);
+        }
+        r.obsel = value;
+        break;
     case 0x02:
         r.oamadd = uint16_t((r.oamadd & 0xFF00) | value);
         r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);

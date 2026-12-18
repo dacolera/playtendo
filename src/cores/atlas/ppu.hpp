@@ -120,6 +120,13 @@ private:
     // Linha da ultima busca de cada coluna de tiles por BG: no forced blank a
     // busca nao acontece e a coluna mostra o que ficou da busca anterior.
     mutable uint16_t fetch_line_[4][33] = {};
+    // OBSEL visto pela avaliacao de alcance (dots 0-255 da linha anterior,
+    // antes do HDMA dela); a busca dos tiles usa o valor atual.
+    uint8_t obsel_eval_ = 0;
+    // Escrita em OBSEL durante a busca dos tiles (dots 270-339): ate o dot
+    // dela a busca usa o valor antigo.
+    uint8_t obsel_old_ = 0;
+    uint16_t obsel_split_line_ = 0xFFFF, obsel_split_dot_ = 0;
     uint16_t hires_prev_main_ = 0;
     uint8_t hires_prev_math_ = 0;
     int render_x_ = 0;

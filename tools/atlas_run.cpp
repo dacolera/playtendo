@@ -7,6 +7,7 @@
 //   --aram ADDR:LEN   despeja a RAM do SMP (hex)
 //   --dsp             imprime os 128 registradores do DSP no fim
 //   --ppu             imprime os registradores da PPU no fim
+//   --vram            imprime a VRAM (64 KB em hexa) no fim
 //   --sweep           aperta Start/A em ciclos e classifica: ok, black, frozen,
 //                     copro (cartucho com coprocessador ainda sem suporte)
 //                     nofw (coprocessador que precisa de firmware ausente)
@@ -72,7 +73,7 @@ int main(int argc, char** argv) {
     }
     uint64_t frames = 600;
     std::string png, wav;
-    bool sweep = false, ppu_regs = false, dsp_regs = false;
+    bool sweep = false, ppu_regs = false, dsp_regs = false, vram_dump = false;
     std::vector<int16_t> audio;
     bool text = false, regs = false, info = false, state_check = false;
     int ram_init = -1;
@@ -86,6 +87,7 @@ int main(int argc, char** argv) {
         else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
         else if (a == "--sweep") sweep = true;
         else if (a == "--ppu") ppu_regs = true;
+        else if (a == "--vram") vram_dump = true;
         else if (a == "--dsp") dsp_regs = true;
         else if (a == "--text") text = true;
         else if (a == "--regs") regs = true;
@@ -234,6 +236,14 @@ int main(int argc, char** argv) {
             std::printf("DSP %X0:", row);
             for (int k = 0; k < 16; ++k) std::printf(" %02X", core.dsp().read(uint8_t(row * 16 + k)));
             std::printf("\n");
+        }
+    }
+    if (vram_dump) {  // 64 KB em hexa, 64 bytes por linha, byte baixo primeiro
+        const auto& vram = core.ppu().m.vram;
+        for (size_t i = 0; i < 0x10000; ++i) {
+            const uint16_t w = vram[i >> 1];
+            std::printf("%02X", (i & 1) ? (w >> 8) : (w & 0xFF));
+            if ((i & 63) == 63) std::printf("\n");
         }
     }
     if (ppu_regs) {

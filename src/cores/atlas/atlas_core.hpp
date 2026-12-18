@@ -51,7 +51,10 @@ struct SystemState {
     // inicializacao do HDMA e DMA geral (mascara de $420B). O primeiro inicio
     // de ciclo depois do pedido so passa o aviso adiante (xfer_delay).
     uint8_t hdma_pending = 0, hinit_pending = 0, dma_pending = 0, xfer_delay = 0;
-    uint8_t pad_[11] = {};
+    // Relogio mestre & 7 no inicio da linha: o refresh da DRAM e o HDMA init
+    // andam com o alinhamento da CPU.
+    uint8_t line_phase = 0;
+    uint8_t pad_[10] = {};
     // Relogio do SMP (1,024 MHz) contra o mestre: resto da conversao e
     // ciclos que o SMP ainda deve executar para alcancar a CPU.
     int64_t apu_accum = 0, apu_debt = 0;
