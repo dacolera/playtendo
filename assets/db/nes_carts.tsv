@@ -31,3 +31,8 @@ d232f7be509e3b745d9e9803da945c3faba37a70	Ninja Jajamaru Kun (VS)	99	0	32	16	4	0	
 c145803b5fee71172a890606a44c6d5df6d2fa8f	Star Luster (VS)	99	0	32	16	4	0	2	header	0
 1ff8696e82ea1ece787a17d26b26a04a76708657	Tennis (VS)	99	0	32	16	4	0	2	header	0
 9eb3b75e7b45df51b8bcd29df84689a7e8557f4f	Castlevania (VS)	2	0	128	0	V	0	2	header	3
+fd4b9a3d25a10d34290c00f8985e6f88033e3d15	Chessmaster, The (USA) (Rev A)	1	0	128	32	H	0	8	probe
+be1a1ae2d6b8f3984346409f760800c717b88a1f	Dreamworld Pogie (Unknown) (Proto 2) (Unl)	71	0	128	0	V	0	0	probe
+02266dadcefb0f809c4201b6c3b2f4ee27e7ae12	Mystery World Dizzy (Europe) (En,Pt,Pl) (Unl)	71	0	256	0	V	0	0	probe
+b094d9d20a193bf28bd57a1154eada84f9f6c9cc	Street Fighter II - The World Warrior (Unl)	189	0	128	128	H	0	0	header
+fcb1ef7398b842ebd28c3227852d7a132ce7b887	Zoda's Revenge - StarTropics II (USA)	4	1	256	256	H	1	0	header
