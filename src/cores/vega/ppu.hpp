@@ -65,7 +65,8 @@ struct PpuState {
     // Renderizacao efetiva (bits 3-4 de $2001) vista pelo fundo e pelos
     // sprites, e dots ate a escrita valer para cada um.
     uint8_t rend = 0, rend_delay = 0, rend_spr = 0, rend_spr_delay = 0;
-    uint8_t pad2_[2] = {};
+    uint8_t v_delay = 0;
+    uint8_t pad2_[1] = {};
 };
 
 // Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.
@@ -131,7 +132,7 @@ public:
 private:
     bool rendering() const { return st_.rend; }
     bool rendering_spr() const { return st_.rend_spr; }
-    static constexpr uint8_t kRendOnDelayBg = 4, kRendOffDelayBg = 3, kRendDelaySpr = 3;
+    static constexpr uint8_t kRendOnDelayBg = 4, kRendOffDelayBg = 3, kRendDelaySpr = 3, kVCopyDelay = 4;
     uint8_t io_latch_read();
     void io_refresh(uint8_t mask, uint8_t value);
 

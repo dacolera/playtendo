@@ -20,7 +20,7 @@ void Ppu::power_on() {
 
 void Ppu::reset() {
     st_.ctrl = st_.mask = 0;
-    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = 0;
+    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = st_.v_delay = 0;
     st_.w = 0;
     st_.read_buffer = 0;
     st_.odd_frame = 0;
@@ -182,9 +182,10 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
             st_.t = uint16_t((st_.t & 0x00FF) | ((v & 0x3F) << 8));
         } else {
             st_.t = uint16_t((st_.t & 0xFF00) | v);
-            st_.v = st_.t;
-            if (!(rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)))
-                bus_.ppu_addr_bus(st_.v & 0x3FFF);
+            // A copia de t para v chega alguns dots depois da escrita; uma
+            // escrita no meio de uma leitura de dois dots gera um endereco
+            // hibrido (AccuracyCoin, Hybrid Addresses).
+            st_.v_delay = kVCopyDelay;
         }
         st_.w ^= 1;
         break;
@@ -494,12 +495,15 @@ void Ppu::render_dot() {
     if ((d >= 1 && d <= 256) || (d >= 321 && d <= 336)) {
         switch (d & 7) {
         case 1: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break;
-        case 2: st_.nt_byte = mem_read(st_.fetch_addr); break;
+        // A leitura dura dois dots: o byte baixo fica no latch octal desde o
+        // dot anterior, mas os 6 bits altos saem de v no dot da leitura.
+        // Uma escrita em $2006 no meio gera um endereco hibrido.
+        case 2: st_.nt_byte = mem_read(uint16_t((st_.fetch_addr & 0x00FF) | ((0x2000 | (st_.v & 0x0F00)) & 0x3F00))); break;
         case 3:
             set_fetch(uint16_t(0x23C0 | (st_.v & 0x0C00) | ((st_.v >> 4) & 0x38) | ((st_.v >> 2) & 0x07)));
             break;
         case 4: {
-            const uint8_t at = mem_read(st_.fetch_addr);
+            const uint8_t at = mem_read(uint16_t((st_.fetch_addr & 0x00FF) | 0x2300 | (st_.v & 0x0C00)));
             const int shift = ((st_.v >> 4) & 4) | (st_.v & 2);
             st_.at_byte = uint8_t((at >> shift) & 3);
             break;
@@ -548,6 +552,11 @@ void Ppu::render_sprites() {
 }
 
 void Ppu::tick() {
+    if (st_.v_delay && --st_.v_delay == 0) {
+        st_.v = st_.t;
+        if (!(rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)))
+            bus_.ppu_addr_bus(st_.v & 0x3FFF);
+    }
     if (st_.rend_delay && --st_.rend_delay == 0) st_.rend = (st_.mask & 0x18) != 0;
     if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) st_.rend_spr = (st_.mask & 0x18) != 0;
     if (st_.rd_delay && --st_.rd_delay == 0) st_.read_buffer = mem_read(st_.rd_addr);
