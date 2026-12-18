@@ -86,6 +86,12 @@ private:
 
     uint16_t vram_translate(uint16_t a) const;
     bool vram_access(uint16_t v) const { return forced_blank() || v >= vdisp_end; }
+    // Fora do vblank, do blank forcado, da linha 0 e do hblank (H < 88 ou
+    // H >= 1096) a CGRAM esta com a PPU: o acesso da CPU cai no endereco que
+    // a PPU esta lendo, nao em CGADD (que avanca do mesmo jeito).
+    bool cgram_access(uint16_t h, uint16_t v) const {
+        return forced_blank() || v == 0 || v >= vdisp_end || h < 88 || h >= 1096;
+    }
     void vram_prefetch() { r.vlatch = m.vram[vram_translate(r.vaddr) & 0x7FFF]; }
     uint16_t vram_step() const;
     bool pal_ = false;
@@ -95,6 +101,10 @@ private:
     struct ObjPixel { uint16_t color; uint8_t prio; uint8_t math; uint8_t on; };
     ObjPixel obj_line_[256] = {};
     uint16_t cur_line_ = 0xFFFF, mosaic_y0_ = 1;
+    uint8_t cg_internal_ = 0;  // ultimo endereco da CGRAM lido pela PPU
+    // Sprites da linha em renderizacao: o primeiro avaliado (rotacao de
+    // prioridade) e o ultimo encontrado (o primeiro buscado depois do dot 255).
+    uint8_t obj_first_ = 0, obj_last_ = 0;
     int render_x_ = 0;
     bool frame_hires_ = false, frame_interlace_ = false;
     std::vector<uint32_t> fb_ = std::vector<uint32_t>(512 * 478, 0);

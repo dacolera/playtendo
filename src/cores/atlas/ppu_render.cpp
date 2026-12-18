@@ -128,6 +128,8 @@ void Ppu::evaluate_sprites(uint16_t line) {
         }
         list[count++] = uint8_t(n);
     }
+    obj_first_ = uint8_t(first);
+    obj_last_ = count ? list[count - 1] : 0;
 
     // Busca de tiles: da ultima para a primeira da lista, 34 faixas no maximo.
     const uint16_t base = uint16_t((r.obsel & 7) << 13);
