@@ -20,6 +20,7 @@ void Ppu::power_on() {
 
 void Ppu::reset() {
     st_.ctrl = st_.mask = 0;
+    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = 0;
     st_.w = 0;
     st_.read_buffer = 0;
     st_.odd_frame = 0;
@@ -103,10 +104,10 @@ uint8_t Ppu::read_reg(uint16_t addr) {
     case 4: {
         uint8_t r;
         const bool visible = st_.scanline < 240;
-        if (rendering() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
-        else if (rendering() && (visible || st_.scanline == pre_line_) && st_.dot >= 1) r = st_.oam_latch;
+        if (rendering_spr() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
+        else if (rendering_spr() && (visible || st_.scanline == pre_line_) && st_.dot >= 1) r = st_.oam_latch;
         else r = st_.oam[st_.oam_addr];
-        if ((st_.oam_addr & 3) == 2 && !(rendering() && (visible || st_.scanline == pre_line_)))
+        if ((st_.oam_addr & 3) == 2 && !(rendering_spr() && (visible || st_.scanline == pre_line_)))
             r &= 0xE3;
         io_refresh(0xFF, r);
         return r;
@@ -147,12 +148,18 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
     case 1:
         if (!st_.ready) return;
         st_.mask = v;
+        // Ligar ou desligar a renderizacao vale alguns dots depois da
+        // escrita (o NESdev cita 3-4). O fundo demora um dot a mais para
+        // ligar do que para desligar, e os sinais de sprite tem atraso
+        // proprio. Os valores sao os que o AccuracyCoin confirma.
+        st_.rend_delay = (v & 0x18) ? kRendOnDelayBg : kRendOffDelayBg;
+        st_.rend_spr_delay = kRendDelaySpr;
         break;
     case 3:
         st_.oam_addr = v;
         break;
     case 4:
-        if (rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)) {
+        if (rendering_spr() && (st_.scanline < 240 || st_.scanline == pre_line_)) {
             // Escrita durante a renderizacao nao grava; so avanca os 6 bits altos.
             st_.oam_addr = uint8_t(st_.oam_addr + 4);
         } else {
@@ -235,46 +242,51 @@ void Ppu::inc_y() {
 void Ppu::bg_fetch() {
     const int d = st_.dot;
     // Deslocamento e recarga dos registradores.
+    // A entrada serial dos registradores: 0 no plano baixo, 1 no alto e o
+    // latch de atributo nos de atributo. So aparece quando uma recarga e
+    // perdida (renderizacao desligada no dot da carga).
     if ((d >= 2 && d <= 257) || (d >= 322 && d <= 337)) {
-        st_.bg_lo <<= 1;
-        st_.bg_hi <<= 1;
-        st_.at_lo <<= 1;
-        st_.at_hi <<= 1;
+        st_.bg_lo = uint16_t(st_.bg_lo << 1);
+        st_.bg_hi = uint16_t((st_.bg_hi << 1) | 1);
+        st_.at_lo = uint16_t((st_.at_lo << 1) | (st_.at_byte & 1));
+        st_.at_hi = uint16_t((st_.at_hi << 1) | ((st_.at_byte >> 1) & 1));
     }
     if (((d >= 9 && d <= 257) || d == 329 || d == 337) && (d & 7) == 1) {
         st_.bg_lo = uint16_t((st_.bg_lo & 0xFF00) | st_.pt_lo);
         st_.bg_hi = uint16_t((st_.bg_hi & 0xFF00) | st_.pt_hi);
         st_.at_lo = uint16_t((st_.at_lo & 0xFF00) | ((st_.at_byte & 1) ? 0xFF : 0x00));
         st_.at_hi = uint16_t((st_.at_hi & 0xFF00) | ((st_.at_byte & 2) ? 0xFF : 0x00));
+        // Os latches de padrao se esvaziam na carga: se a busca seguinte nao
+        // acontecer (renderizacao desligada), a proxima carga traz 0 no plano
+        // baixo e 1 no alto, como a entrada serial.
+        st_.pt_lo = 0x00;
+        st_.pt_hi = 0xFF;
     }
 }
 
 void Ppu::output_pixel() {
     const int px = st_.dot - 1;
     uint8_t color;
-    if (!rendering()) {
+    int slot = -1;
+    if (!rendering() && !rendering_spr()) {
+        // Os contadores de sprite que ja comecaram seguem contando.
+        sprite_dot(false, slot);
         // Com a renderizacao desligada, se v aponta para a paleta, essa cor sai.
         const uint16_t a = st_.v & 0x3FFF;
         color = (a >= 0x3F00) ? palette_read(a) : palette_read(0);
     } else {
         uint8_t bg = 0;
-        if ((st_.mask & 0x08) && (px >= 8 || (st_.mask & 0x02))) {
+        if (rendering() && (st_.mask & 0x08) && (px >= 8 || (st_.mask & 0x02))) {
             const int bit = 15 - st_.x;
             const uint8_t p = uint8_t(((st_.bg_lo >> bit) & 1) | (((st_.bg_hi >> bit) & 1) << 1));
             if (p) bg = uint8_t(p | ((((st_.at_lo >> bit) & 1) | (((st_.at_hi >> bit) & 1) << 1)) << 2));
         }
         uint8_t sp = 0, sp_front = 0, sp_is_zero = 0;
-        if ((st_.mask & 0x10) && (px >= 8 || (st_.mask & 0x04))) {
-            for (int i = 0; i < st_.sp_count; ++i) {
-                const int off = px - st_.sp_x[i];
-                if (off < 0 || off > 7) continue;
-                const uint8_t p = uint8_t(((st_.sp_lo[i] >> (7 - off)) & 1) | (((st_.sp_hi[i] >> (7 - off)) & 1) << 1));
-                if (!p) continue;
-                sp = uint8_t(0x10 | ((st_.sp_attr[i] & 3) << 2) | p);
-                sp_front = !(st_.sp_attr[i] & 0x20);
-                sp_is_zero = (i == 0) && st_.sp_zero_line;
-                break;
-            }
+        const uint8_t spx = sprite_dot(rendering_spr(), slot);
+        if (spx && (st_.mask & 0x10) && (px >= 8 || (st_.mask & 0x04))) {
+            sp = spx;
+            sp_front = !(st_.sp_attr[slot] & 0x20);
+            sp_is_zero = (slot == 0) && st_.sp_zero_line;
         }
         if (sp_is_zero && bg && px != 255) st_.status |= 0x40;
         uint8_t idx;
@@ -286,6 +298,38 @@ void Ppu::output_pixel() {
     }
     if (render_ && out_)
         out_[st_.scanline * kWidth + px] = uint16_t(color | (emphasis() << 6));
+}
+
+// Um dot visivel (linhas 0-239, dots 1-256) dos oito shifters de sprite.
+// Contando, o contador de X decrementa ate zerar, com ou sem renderizacao;
+// ao zerar, o slot passa a desenhar. Desenhando, o slot poe o bit mais alto
+// para fora e desloca, mas so com a renderizacao ligada. O sinal do dot 339
+// chega antes do dot 1; com o ultimo dot da pre-render pulado, chega um dot
+// tarde: o primeiro pixel sai em X=0 e os outros 7 no lugar de sempre.
+uint8_t Ppu::sprite_dot(bool shift, int& slot) {
+    if (st_.dot == 1 && st_.spr_start == 1) st_.sp_counting = 0xFF;
+    uint8_t out = 0;
+    slot = -1;
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t bit = uint8_t(1u << i);
+        if (st_.sp_counting & bit) {
+            if (st_.sp_x[i]) {
+                st_.sp_x[i]--;
+                continue;
+            }
+            st_.sp_counting &= uint8_t(~bit);
+        }
+        if (!shift) continue;
+        const uint8_t p = uint8_t(((st_.sp_lo[i] >> 7) & 1) | (((st_.sp_hi[i] >> 7) & 1) << 1));
+        st_.sp_lo[i] = uint8_t(st_.sp_lo[i] << 1);
+        st_.sp_hi[i] = uint8_t(st_.sp_hi[i] << 1);
+        if (p && slot < 0) {
+            out = uint8_t(0x10 | ((st_.sp_attr[i] & 3) << 2) | p);
+            slot = i;
+        }
+    }
+    if (st_.dot == 1 && st_.spr_start == 2) st_.sp_counting = 0xFF;
+    return out;
 }
 
 void Ppu::sprite_eval() {
@@ -361,10 +405,7 @@ void Ppu::sprite_eval() {
                 if (st_.eval_sec >= 32) st_.oam2_ovf = 1;
             }
         }
-        if (d == 256) {
-            st_.next_count = st_.eval_count;
-            st_.next_zero = st_.eval_sprite0;
-        }
+        if (d == 256) st_.next_zero = st_.eval_sprite0;
     }
 }
 
@@ -410,7 +451,9 @@ void Ppu::sprite_fetch() {
     case 6: {
         const int h = (st_.ctrl & 0x20) ? 16 : 8;
         const uint8_t y = st_.fetch_y, tile = st_.fetch_tile, attr = st_.sp_attr[slot];
-        int row = (st_.scanline == pre_line_) ? 0 : st_.scanline - y;
+        // A faixa usa so os 8 bits baixos da linha: a pre-render (261) vale
+        // como linha 5 e carrega o que ficou na OAM2.
+        int row = (st_.scanline & 0xFF) - y;
         if (row < 0 || row >= h) row = 0;
         if (attr & 0x80) row = h - 1 - row;
         uint16_t a;
@@ -422,8 +465,10 @@ void Ppu::sprite_fetch() {
     case 5:
     case 7: {
         uint8_t p = mem_read(st_.fetch_addr);
-        const bool used = slot < st_.next_count;
-        if (!used) p = 0;
+        // Objeto fora da faixa (inclusive as entradas $FF da OAM2) carrega
+        // pixels transparentes.
+        const int r = (st_.scanline & 0xFF) - st_.fetch_y;
+        if (r < 0 || r >= ((st_.ctrl & 0x20) ? 16 : 8)) p = 0;
         if (st_.sp_attr[slot] & 0x40) {
             p = uint8_t(((p * 0x0802u & 0x22110u) | (p * 0x8020u & 0x88440u)) * 0x10101u >> 16);
         }
@@ -437,6 +482,11 @@ void Ppu::sprite_fetch() {
 void Ppu::render_dot() {
     const int d = st_.dot;
     const bool pre = st_.scanline == pre_line_;
+    if (!rendering()) {
+        if (!pre && d >= 1 && d <= 256) output_pixel();
+        render_sprites();
+        return;
+    }
 
     if ((d >= 1 && d <= 257) || (d >= 321 && d <= 337)) bg_fetch();
     if (!pre && d >= 1 && d <= 256) output_pixel();
@@ -471,7 +521,18 @@ void Ppu::render_dot() {
     if (d == 337 || d == 339) set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF)));
     if (d == 338 || d == 340) mem_read(st_.fetch_addr);
 
+    render_sprites();
+}
+
+// Parte de sprites do dot: avaliacao, busca e OAM2. Segue o flag de
+// renderizacao visto pelos sprites, que muda alguns dots depois do fundo.
+void Ppu::render_sprites() {
+    if (!rendering_spr()) return;
+    const int d = st_.dot;
+    const bool pre = st_.scanline == pre_line_;
     if (!pre && d >= 1 && d <= 256) sprite_eval();
+    // Na pre-render a avaliacao nao roda, mas o latch de sprite 0 zera no dot 65.
+    if (pre && d == 65) st_.next_zero = 0;
     if (d >= 257 && d <= 320) sprite_fetch();
     // OAM2: o fim da busca avanca o endereco mais uma vez (dot 321); dos dots
     // 321 a 340 o PPU le a OAM2 nesse endereco. Os dots 63, 255 e 339 com
@@ -482,22 +543,24 @@ void Ppu::render_dot() {
         st_.oam2_addr = 0;
         st_.oam2_ovf = 0;
     }
-    if (d == 320) {
-        st_.sp_count = pre ? 0 : st_.next_count;
-        st_.sp_zero_line = pre ? 0 : st_.next_zero;
-    }
+    if (d == 257) st_.sp_zero_line = st_.next_zero;  // a busca comeca com o resultado da avaliacao
+    if (d == 339) st_.spr_start = (pre && st_.skip_dot) ? 2 : 1;
 }
 
 void Ppu::tick() {
+    if (st_.rend_delay && --st_.rend_delay == 0) st_.rend = (st_.mask & 0x18) != 0;
+    if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) st_.rend_spr = (st_.mask & 0x18) != 0;
     if (st_.rd_delay && --st_.rd_delay == 0) st_.read_buffer = mem_read(st_.rd_addr);
     const int line = st_.scanline;
     if (line < 240 || line == pre_line_) {
-        if (rendering()) {
+        if (rendering() || rendering_spr()) {
             render_dot();
         } else if (line < 240 && st_.dot >= 1 && st_.dot <= 256) {
             output_pixel();
         }
     }
+
+    if (st_.dot == 1) st_.spr_start = 0;  // o sinal do dot 339 so vale uma vez
 
     if (line == vbl_line_ && st_.dot == 1) {
         if (!st_.suppress_vbl) st_.status |= 0x80;
@@ -513,7 +576,9 @@ void Ppu::tick() {
 
     // Avanca o dot. Quadro impar com renderizacao pula o ultimo dot da pre.
     // A decisao sai dois dots antes do pulo: ligar o fundo depois disso nao pula.
-    if (line == pre_line_ && st_.dot == 337) st_.skip_dot = odd_skip_ && st_.odd_frame && rendering();
+    // A decisao usa o valor escrito em $2001, sem o atraso de propagacao da
+    // renderizacao (calibrado pelo even_odd_timing do blargg).
+    if (line == pre_line_ && st_.dot == 337) st_.skip_dot = odd_skip_ && st_.odd_frame && (st_.mask & 0x18);
     if (line == pre_line_ && st_.dot == 339 && st_.skip_dot) st_.dot = 340;
     if (++st_.dot > 340) {
         st_.dot = 0;
