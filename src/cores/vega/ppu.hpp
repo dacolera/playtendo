@@ -50,15 +50,23 @@ struct PpuState {
     uint8_t eval_n = 0, eval_m = 0, eval_sec = 0, eval_count = 0, eval_done = 0;
     uint8_t eval_sprite0 = 0;
     uint8_t sp_lo[8] = {}, sp_hi[8] = {}, sp_attr[8] = {}, sp_x[8] = {};
-    uint8_t sp_count = 0, sp_zero_line = 0;
-    uint8_t next_count = 0, next_zero = 0;
+    // Shifters de sprite: sp_x e o contador de X, sp_lo/sp_hi deslocam.
+    // sp_counting: bit i = slot i contando (senao desenha e desloca).
+    // spr_start: o dot 339 com renderizacao manda contar no dot 1 seguinte
+    // (1) ou um dot depois (2, quando o ultimo dot da pre-render e pulado).
+    uint8_t sp_counting = 0, sp_zero_line = 0;
+    uint8_t spr_start = 0, next_zero = 0;
 
     uint8_t palette[32] = {};
     uint8_t rd_delay = 0;       // dots ate a busca de $2007 encher o buffer
     uint8_t oam2_addr = 0;      // endereco da OAM secundaria (5 bits)
     uint8_t oam2_ovf = 0;       // estourou: o endereco congela ate o proximo reset
     uint8_t fetch_y = 0, fetch_tile = 0; // bytes lidos da OAM2 na busca de sprites
-    uint8_t pad1_[2] = {};
+    // Renderizacao efetiva (bits 3-4 de $2001) vista pelo fundo e pelos
+    // sprites, e dots ate a escrita valer para cada um.
+    uint8_t rend = 0, rend_delay = 0, rend_spr = 0, rend_spr_delay = 0;
+    uint8_t v_delay = 0;
+    uint8_t pad2_[1] = {};
 };
 
 // Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.
@@ -122,7 +130,9 @@ public:
     const PpuState& state() const { return st_; }
 
 private:
-    bool rendering() const { return st_.mask & 0x18; }
+    bool rendering() const { return st_.rend; }
+    bool rendering_spr() const { return st_.rend_spr; }
+    static constexpr uint8_t kRendOnDelayBg = 4, kRendOffDelayBg = 3, kRendDelaySpr = 3, kVCopyDelay = 4;
     uint8_t io_latch_read();
     void io_refresh(uint8_t mask, uint8_t value);
 
@@ -140,6 +150,8 @@ private:
     void sprite_eval();
     void set_fetch(uint16_t addr);
     void sprite_fetch();
+    void render_sprites();
+    uint8_t sprite_dot(bool shift, int& slot);
     void output_pixel();
 
     PpuBus& bus_;
