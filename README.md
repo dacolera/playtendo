@@ -4,24 +4,40 @@ Emulador unificado NES / SNES / N64 para PS5 (homebrew), com cores escritos do z
 em C++20, pipeline Vulkan e perfis automáticos por hash de ROM. Especificação
 completa em [`docs/SPEC.md`](docs/SPEC.md).
 
-## Estado atual
+## Compatibilidade
 
-| Módulo | Status |
-| --- | --- |
-| `src/core_interface/icore.hpp` | Contrato v2: 4 controles, timing, firmwares, saves, vibração |
-| `src/database/hash_scanner` | Pronto: CRC32, SHA-1, normalização iNES/SMC/N64, com testes |
-| `assets/db/schema.sql` | Schema da spec + índice por CRC32 |
-| `tools/romhash` | Gera CRC32/SHA-1 de dumps para alimentar o `games.db` |
-| `cmake/toolchains/ps5.cmake` | Placeholder, SDK ainda não definido |
-| `platform_ps5`, `gfx_vulkan`, `cores/{vega,atlas,pandora}` | Vazios |
+Listas de jogos testados, com filtros e a comparação das suítes de teste com o
+Mesen2, publicadas no GitHub Pages:
+
+- [Site do projeto](https://dacolera.github.io/playtendo/)
+- [Vega (NES): compatibilidade](https://dacolera.github.io/playtendo/compat/vega.html)
+- [Atlas (SNES): compatibilidade](https://dacolera.github.io/playtendo/compat/atlas.html)
+
+Os dados saem das varreduras automáticas (`tools/vega_sweep.sh`,
+`tools/atlas_sweep.sh`) e das suítes de `tools/bench`, convertidos por
+`tools/compat/build_compat.py` para `docs/compat/data/`. Nenhuma ROM, BIOS ou
+imagem de jogo vai para o repositório.
 
 ## Cores
 
-| Console | Core | Pasta |
-| --- | --- | --- |
-| NES | Vega | `src/cores/vega` |
-| SNES | Atlas | `src/cores/atlas` |
-| Nintendo 64 | Pandora | `src/cores/pandora` |
+| Console | Core | Pasta | Estado |
+| --- | --- | --- | --- |
+| NES / Famicom | Vega | `src/cores/vega` | CPU, PPU e APU ciclo a ciclo; centenas de mappers, UNIF, Famicom Disk System, Vs. System, áudio de expansão (VRC6, VRC7, MMC5, N163, Sunsoft 5B, FDS) |
+| SNES / Super Famicom | Atlas | `src/cores/atlas` | CPU, PPU, SMP e DSP; coprocessadores Super FX, SA-1, DSP-1 a 4 e ST010/011 (uPD7725/96050), Cx4, S-DD1, OBC1, ST018 (ARM) e MSU-1 |
+| Nintendo 64 | Pandora | `src/cores/pandora` | Começa quando Vega e Atlas igualarem ou superarem o melhor concorrente em tudo |
+
+Todos seguem o contrato `src/core_interface/icore.hpp` (4 controles, timing,
+firmwares, saves, save states, vibração e mídia externa) e priorizam emulação de
+baixo nível: alto nível só quando a de baixo nível for impossível.
+
+## Estado das outras partes
+
+| Módulo | Status |
+| --- | --- |
+| `src/database` | Hash de ROM (CRC32, SHA-1, normalização iNES/SMC/N64) e banco de placas do NES por SHA-1 (`assets/db/nes_carts.tsv`) |
+| `tools/` | `vega_run` e `atlas_run` (execução sem tela, capturas, traces, varreduras), `vega_probe` (detecção de placa), `romhash`, `bench` (comparação com Mesen2 e cores libretro) |
+| `cmake/toolchains/ps5.cmake` | Placeholder, SDK ainda não definido |
+| `platform_ps5`, `gfx_vulkan` | Vazios |
 
 ## Build de host (Linux)
 
@@ -33,6 +49,8 @@ cmake -S . -B build -G Ninja      # ou: CC="zig cc" CXX="zig c++" cmake ...
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/romhash caminho/da/rom.z64
+./build/vega_run jogo.nes --frames 600 --png tela.png
+./build/atlas_run jogo.sfc --frames 600 --png tela.png
 ```
 
 ## Regras de identificação de ROM

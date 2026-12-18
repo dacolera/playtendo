@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vega, compatibilidade do NES</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap"><a class="brand" href="../index.html">playtendo</a><nav><a href="../index.html">Início</a><a href="../compat/vega.html" aria-current="page">Vega (NES)</a><a href="../compat/atlas.html">Atlas (SNES)</a><a href="https://github.com/dacolera/playtendo">GitHub</a></nav></div></header>
+<main class="wrap">
+<h1>Vega: compatibilidade do NES</h1>
+<p class="lede">Core de NES e Famicom do playtendo, escrito do zero em C++20 com emulação de baixo nível (ciclo a ciclo). Inclui Famicom Disk System, Vs. System e centenas de placas. <span id="stamp" class="muted"></span></p>
+<div id="app" data-core="vega"></div>
+<h2>Como a lista é feita</h2>
+<div class="card">
+<p style="margin-top:0">Cada arquivo roda 2.400 (3.600 no Disk System) quadros sem tela, com Start e A apertados em ciclos para passar das telas de título. No fim, a última imagem e o histórico de quadros decidem o status:</p>
+<dl class="defs">
+<dt>Inicia</dt><dd>imagem com movimento e mais de uma cor no fim da varredura. Quer dizer que o jogo carrega e responde; não garante que esteja perfeito do começo ao fim.</dd>
+<dt>Tela parada</dt><dd>a imagem não mudou nos últimos 30 s. Muitas vezes é só um menu esperando outra tecla, então vale conferir à mão.</dd>
+<dt>Tela preta</dt><dd>uma cor só por 10 s ou mais no fim.</dd>
+<dt>CPU travada</dt><dd>o jogo executou uma instrução que trava o 6502 (às vezes é a própria ROM com defeito).</dd>
+<dt>Placa sem suporte</dt><dd>mapper ou placa do cartucho ainda não emulado.</dd>
+</dl>
+<p class="muted" style="margin-bottom:0">As suítes de teste comparam com o Mesen2, o emulador de referência em precisão para NES. Hoje não existe teste da suíte que o Mesen2 passe e o Vega falhe.</p>
+</div>
+</main>
+<footer><div class="wrap">playtendo, BSD 3-Clause. Nenhuma ROM, BIOS ou imagem de jogo é distribuída: as páginas listam só o nome do arquivo testado e o resultado automático.</div></footer>
+<script src="../assets/compat.js"></script>
+</body>
+</html>

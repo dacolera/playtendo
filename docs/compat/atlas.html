@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas, compatibilidade do SNES</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap"><a class="brand" href="../index.html">playtendo</a><nav><a href="../index.html">Início</a><a href="../compat/vega.html">Vega (NES)</a><a href="../compat/atlas.html" aria-current="page">Atlas (SNES)</a><a href="https://github.com/dacolera/playtendo">GitHub</a></nav></div></header>
+<main class="wrap">
+<h1>Atlas: compatibilidade do SNES</h1>
+<p class="lede">Core de SNES e Super Famicom do playtendo, escrito do zero em C++20 com emulação de baixo nível, incluindo os coprocessadores dos cartuchos (Super FX, SA-1, DSP, Cx4, S-DD1, MSU-1 e outros). <span id="stamp" class="muted"></span></p>
+<div id="app" data-core="atlas"></div>
+<h2>Como a lista é feita</h2>
+<div class="card">
+<p style="margin-top:0">Cada arquivo roda 2.400 quadros sem tela, com Start e A apertados em ciclos para passar das telas de título. No fim, a última imagem e o histórico de quadros decidem o status:</p>
+<dl class="defs">
+<dt>Inicia</dt><dd>imagem com movimento e mais de uma cor no fim da varredura. Quer dizer que o jogo carrega e responde; não garante que esteja perfeito do começo ao fim.</dd>
+<dt>Tela parada</dt><dd>a imagem não mudou nos últimos 30 s. Muitas vezes é só um menu esperando outra tecla, então vale conferir à mão.</dd>
+<dt>Tela preta</dt><dd>uma cor só por 10 s ou mais no fim.</dd>
+<dt>Chip sem suporte</dt><dd>o cartucho usa um coprocessador ainda não emulado.</dd>
+<dt>Falha</dt><dd>o emulador encerrou ou estourou o tempo.</dd>
+</dl>
+<p class="muted" style="margin-bottom:0">A suíte de teste compara cada tela, pixel a pixel, com a do Mesen2, o emulador de referência em precisão para SNES. A coluna Chip vem do cabeçalho do cartucho.</p>
+</div>
+</main>
+<footer><div class="wrap">playtendo, BSD 3-Clause. Nenhuma ROM, BIOS ou imagem de jogo é distribuída: as páginas listam só o nome do arquivo testado e o resultado automático.</div></footer>
+<script src="../assets/compat.js"></script>
+</body>
+</html>

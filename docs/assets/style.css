@@ -1,0 +1,95 @@
+:root {
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --text: #1d1d1b;
+  --muted: #62625d;
+  --line: #e3e2dc;
+  --accent: #3b5bdb;
+  --ok: #2f9e44;
+  --frozen: #e8a317;
+  --black: #5c5f66;
+  --jam: #e8590c;
+  --crash: #c92a2a;
+  --unsupported: #9c36b5;
+  --copro: #1c7ed6;
+  --radius: 10px;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141414;
+    --surface: #1d1d1d;
+    --text: #ececea;
+    --muted: #a3a39d;
+    --line: #2f2f2d;
+    --accent: #7b93f5;
+    --black: #8d9199;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+a { color: var(--accent); }
+header.top {
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+header.top .wrap { display: flex; align-items: center; gap: 24px; padding-top: 14px; padding-bottom: 14px; }
+header.top .brand { font-weight: 700; font-size: 18px; color: var(--text); text-decoration: none; }
+header.top nav { display: flex; gap: 18px; }
+header.top nav a { color: var(--muted); text-decoration: none; }
+header.top nav a[aria-current="page"] { color: var(--text); font-weight: 600; }
+.wrap { max-width: 1100px; margin: 0 auto; padding: 0 20px; }
+main.wrap { padding-top: 28px; padding-bottom: 60px; }
+h1 { font-size: 28px; margin: 0 0 6px; }
+h2 { font-size: 18px; margin: 32px 0 12px; }
+.lede { color: var(--muted); margin: 0 0 24px; max-width: 760px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+}
+.card h3 { margin: 0 0 4px; font-size: 15px; }
+.card .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.card .sub { color: var(--muted); font-size: 13px; }
+.card a.more { display: inline-block; margin-top: 10px; font-weight: 600; }
+.bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 12px 0 8px; background: var(--line); }
+.bar span { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); }
+.legend i, .pill i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
+.vs { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.vs td, .vs th { padding: 6px 0; border-bottom: 1px solid var(--line); text-align: left; }
+.vs td.n { text-align: right; font-weight: 600; }
+.vs tr.us td { color: var(--text); }
+.vs tr.them td { color: var(--muted); }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0 12px; }
+.filters input, .filters select {
+  font: inherit;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+.filters input[type="search"] { flex: 1 1 240px; }
+.count { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+.table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: auto; max-height: 70vh; }
+table.games { width: 100%; border-collapse: collapse; }
+table.games th, table.games td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.games td.name { white-space: normal; }
+table.games th { position: sticky; top: 0; background: var(--surface); font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+table.games th[aria-sort="ascending"]::after { content: " \25B2"; font-size: 10px; }
+table.games th[aria-sort="descending"]::after { content: " \25BC"; font-size: 10px; }
+table.games tr:last-child td { border-bottom: 0; }
+.pill { font-size: 13px; white-space: nowrap; }
+.muted { color: var(--muted); }
+dl.defs { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; font-size: 14px; }
+dl.defs dt { font-weight: 600; }
+dl.defs dd { margin: 0; color: var(--muted); }
+footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding: 18px 0 40px; }
