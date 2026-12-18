@@ -7,6 +7,7 @@
 #include <cstring>
 #include <utility>
 
+#include "fds.hpp"
 #include "palette.hpp"
 
 namespace playtendo::vega {
@@ -46,11 +47,47 @@ void VegaCore::apply_region() {
 
 VegaCore::~VegaCore() = default;
 
-void VegaCore::set_firmware(Firmware, std::span<const uint8_t>) {}
+void VegaCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
+    if (id == Firmware::FdsBios) fds_bios_.assign(data.begin(), data.end());
+}
+
+int VegaCore::disk_sides() const {
+    return fds_ ? static_cast<const FdsMapper&>(*mapper_).side_count() : 0;
+}
+int VegaCore::disk_side() const { return fds_ ? static_cast<const FdsMapper&>(*mapper_).side() : -1; }
+// Troca automatica de lado (conveniencia da plataforma, desligada por padrao):
+// as rotinas de disco da BIOS recebem, depois do JSR, o endereco do ID de 10
+// bytes do disco esperado (os bytes $0F-$18 do bloco 1). Os bytes 6 e 7 sao o
+// lado e o numero do disco; $FF aceita qualquer um.
+void VegaCore::disk_auto_swap() {
+    const CpuState& c = cpu_.state();
+    switch (c.pc) {
+    case 0xE1F8: case 0xE237: case 0xE239: case 0xE2B7: case 0xE2BB: case 0xE301: case 0xE305: break;
+    default: return;
+    }
+    const uint16_t ret = uint16_t(ram_[0x100 | uint8_t(c.s + 1)] | (ram_[0x100 | uint8_t(c.s + 2)] << 8));
+    const uint16_t id = uint16_t(peek(uint16_t(ret + 1)) | (peek(uint16_t(ret + 2)) << 8));
+    const uint8_t side = peek(uint16_t(id + 6)), disk = peek(uint16_t(id + 7));
+    auto& m = static_cast<FdsMapper&>(*mapper_);
+    const int cur = m.side();
+    const int want_disk = disk == 0xFF ? (cur < 0 ? 0 : cur / 2) : disk;
+    const int want_side = side == 0xFF ? (cur < 0 ? 0 : cur & 1) : (side & 1);
+    const int want = want_disk * 2 + want_side;
+    if (want != cur && want < m.side_count()) m.insert(want);
+}
+
+void VegaCore::insert_disk(int side) {
+    if (fds_) static_cast<FdsMapper&>(*mapper_).insert(side);
+}
 
 bool VegaCore::load_rom(std::span<const uint8_t> rom_data) {
     region_count_ = 0;
-    if (is_unif(rom_data)) {
+    fds_ = is_fds_image(rom_data);
+    if (fds_) {
+        // Famicom Disk System: sem a BIOS do adaptador nao ha como rodar (LLE).
+        mapper_ = create_fds(rom_data, fds_bios_);
+        if (mapper_) static_cast<FdsMapper&>(*mapper_).set_auto(disk_auto_);
+    } else if (is_unif(rom_data)) {
         std::vector<uint8_t> image;
         if (!unif_to_ines(rom_data, image)) return false;
         mapper_ = create_mapper(image);
@@ -429,6 +466,7 @@ void VegaCore::run_frame(const InputFrame& input, bool render_video) {
     // Limite de seguranca: um quadro NTSC tem ~29781 ciclos de CPU.
     for (int guard = 0; guard < 200000; ++guard) {
         if (trace_out_) trace_line();
+        if (fds_ && disk_auto_ && cpu_.state().pc >= 0xE1F8 && cpu_.state().pc <= 0xE305) disk_auto_swap();
         cpu_.step();
         if (ppu_.take_frame_done()) break;
     }

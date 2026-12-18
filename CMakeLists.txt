@@ -53,6 +53,7 @@ add_library(playtendo_vega STATIC
   src/cores/vega/mmc5.cpp
   src/cores/vega/unif.cpp
   src/cores/vega/mappers_more.cpp
+  src/cores/vega/fds.cpp
   src/cores/vega/mappers_jy.cpp
   src/cores/vega/mappers_sachen.cpp
   src/cores/vega/palette.cpp
@@ -118,6 +119,9 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(test_vega_vrc7 tests/test_vega_vrc7.cpp)
   target_link_libraries(test_vega_vrc7 PRIVATE playtendo_vega)
   add_test(NAME vega_vrc7 COMMAND test_vega_vrc7)
+  add_executable(test_vega_fds tests/test_vega_fds.cpp)
+  target_link_libraries(test_vega_fds PRIVATE playtendo_vega)
+  add_test(NAME vega_fds COMMAND test_vega_fds)
   add_executable(test_atlas_msu1 tests/test_atlas_msu1.cpp)
   target_link_libraries(test_atlas_msu1 PRIVATE playtendo_atlas)
   add_test(NAME atlas_msu1 COMMAND test_atlas_msu1)
