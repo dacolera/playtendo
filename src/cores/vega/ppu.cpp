@@ -641,6 +641,12 @@ void Ppu::tick() {
             const int row = d <= 64 ? (d >> 1) : d <= 320 ? st_.oam2_addr : 0;
             st_.oam_corrupt = uint8_t(0x80 | (row & 31));
         }
+        // Religar no meio de uma linha renderizada: a troca para o endereco
+        // da OAM2 acontece com o relogio alto (pre-carga) e nada e regravado.
+        // So a passagem do vblank para a pre-render troca o endereco no meio
+        // do acesso, que e quando a corrupcao pendente acontece.
+        if (!st_.rend_spr && on && st_.dot > 1 && (st_.scanline < 240 || st_.scanline == pre_line_))
+            st_.oam_corrupt = 0;
         st_.rend_spr = on;
     }
     // Maquina de $2007: ALE dois dots antes da leitura (um dot ocioso no meio).
