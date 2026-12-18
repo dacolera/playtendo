@@ -8,7 +8,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string_view>
 
 namespace playtendo {
 
@@ -67,6 +69,24 @@ enum class Firmware : uint8_t {
     Count
 };
 
+// Midia auxiliar que acompanha a ROM (MSU-1: dados .msu e faixas -N.pcm). O
+// core nao abre arquivos: a plataforma entrega um provedor que localiza o
+// arquivo irmao pelo sufixo e le blocos dele. Leituras devem ser rapidas
+// (arquivo em memoria ou com cache): acontecem dentro de run_frame.
+class MediaFile {
+public:
+    virtual ~MediaFile() = default;
+    virtual uint64_t size() const = 0;
+    // Le ate n bytes a partir de offset; devolve quantos leu.
+    virtual size_t read(uint64_t offset, uint8_t* dst, size_t n) = 0;
+};
+class MediaProvider {
+public:
+    virtual ~MediaProvider() = default;
+    // Sufixo relativo ao nome da ROM sem extensao, por exemplo ".msu" ou "-3.pcm".
+    virtual std::unique_ptr<MediaFile> open(std::string_view suffix) = 0;
+};
+
 class ICore {
 public:
     virtual ~ICore() = default;
@@ -78,6 +98,10 @@ public:
     // arquivo). Chamar antes de load_rom. Quando o proprio cartucho informa a
     // regiao (header NES 2.0, por exemplo), o core segue o cartucho.
     virtual void set_region(Region /*region*/) {}
+
+    // Provedor de midia auxiliar (opcional). Chamar antes de load_rom; o
+    // provedor deve viver enquanto o core existir.
+    virtual void set_media(MediaProvider* /*media*/) {}
 
     // Inicializacao e carregamento. A ROM pode vir com header de dump.
     virtual bool load_rom(std::span<const uint8_t> rom_data) = 0;

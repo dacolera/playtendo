@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/png.hpp"
+#include "file_media.hpp"
 #include "cores/atlas/atlas_core.hpp"
 
 using namespace playtendo;
@@ -126,6 +127,8 @@ int main(int argc, char** argv) {
     std::ifstream f(argv[1], std::ios::binary);
     std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     atlas::AtlasCore core;
+    tools::SiblingFiles media(argv[1]);  // MSU-1: ROM.msu e ROM-N.pcm ao lado da ROM
+    core.set_media(&media);
     if (ram_init >= 0) core.set_ram_init(uint8_t(ram_init));
     // Firmwares dos coprocessadores (nao distribuiveis): lidos da pasta em
     // PLAYTENDO_FIRMWARE, com nomes fixos.

@@ -69,6 +69,7 @@ add_library(playtendo_atlas STATIC
   src/cores/atlas/cpu.cpp
   src/cores/atlas/arm.cpp
   src/cores/atlas/cx4.cpp
+  src/cores/atlas/msu1.cpp
   src/cores/atlas/st018.cpp
   src/cores/atlas/sdd1.cpp
   src/cores/atlas/gsu.cpp
@@ -117,6 +118,9 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(test_vega_vrc7 tests/test_vega_vrc7.cpp)
   target_link_libraries(test_vega_vrc7 PRIVATE playtendo_vega)
   add_test(NAME vega_vrc7 COMMAND test_vega_vrc7)
+  add_executable(test_atlas_msu1 tests/test_atlas_msu1.cpp)
+  target_link_libraries(test_atlas_msu1 PRIVATE playtendo_atlas)
+  add_test(NAME atlas_msu1 COMMAND test_atlas_msu1)
 
   # Testes com ROMs de teste publicas (fora do repositorio): PLAYTENDO_TESTROMS.
   add_executable(test_vega_nestest tests/test_vega_nestest.cpp)

@@ -142,6 +142,7 @@ bool AtlasCore::load_rom(std::span<const uint8_t> rom_data) {
     if (cart_.coproc == Coproc::Dsp) setup_dsp();
     else dsp_on_ = false;
     sdd1_on_ = cart_.coproc == Coproc::Sdd1;
+    msu_on_ = msu_.attach(media_);
     st018_on_ = cart_.coproc == Coproc::St018 && st018_.load(firmware_[size_t(Firmware::SnesSt018)]);
     cx4_on_ = cart_.coproc == Coproc::Cx4 && cx4_.load(firmware_[size_t(Firmware::SnesCx4)]);
     // A BW-RAM do SA-1 e a RAM do cartucho; sem tamanho no header, 2 KB.
@@ -162,6 +163,7 @@ void AtlasCore::reset(bool hard_reset) {
         cpu_.power();
         smp_.power();
         dsp_.power();
+        msu_.power();
         if (sa1_on_) sa1_.power(pal_);
         if (gsu_on_) gsu_.power(gsu_version());
         if (dsp_on_) upd_.power();
@@ -194,6 +196,8 @@ void AtlasCore::reset(bool hard_reset) {
         if (st018_on_) st018_.power();
     }
     sys_.frame_done = 0;
+    audio_carry_.clear();
+    audio_carry_.reserve(32768);  // sem alocacao em run_frame
     cpu_.reset();
 }
 
@@ -309,7 +313,9 @@ void AtlasCore::new_line() {
         ppu_.r.field = sys_.field;
         sys_.rdnmi = 0;
         update_nmi_line();
-        sys_.frame_done = 1;
+        // Contador: um DMA longo dentro de um so passo da CPU pode cruzar mais
+        // de um fim de quadro, e cada quadro tem de sair num run_frame.
+        if (sys_.frame_done < 255) sys_.frame_done++;
         ppu_.frame_start();
     }
     ppu_.render_to(sys_.vcounter, 0);  // avaliacao de sprites no inicio da linha
@@ -405,6 +411,7 @@ uint8_t AtlasCore::bus_read(uint32_t addr) {
         if (a < 0x2000) return wram_[a];
         if (a >= 0x2100 && a < 0x2200) return bbus_read(uint8_t(a));
         if (st018_on_ && (a & 0xFF00) == 0x3800) return st018_.read(uint16_t(a));
+        if (msu_on_ && (a & 0xFFF8) == 0x2000) return msu_.read(uint16_t(a));
         if (a < 0x4000) return chip_on() ? chip_read(addr) : sys_.mdr;
         if (a < 0x4200) {
             if (a == 0x4016) {
@@ -452,6 +459,7 @@ void AtlasCore::bus_write(uint32_t addr, uint8_t value) {
             return;
         }
         if (a >= 0x2100 && a < 0x2200) return bbus_write(uint8_t(a), value);
+        if (msu_on_ && (a & 0xFFF8) == 0x2000) return msu_.write(uint16_t(a), value);
         if (a < 0x4000) {
             if (chip_on()) chip_write(addr, value);
             else if (st018_on_ && (a & 0xFF00) == 0x3800) st018_.write(uint16_t(a), value);
@@ -667,8 +675,9 @@ void AtlasCore::run_dma(uint8_t mask) {
     // Alinha ao proximo multiplo de 8 ciclos e paga o custo de inicio.
     advance(unsigned((8 - (sys_.master & 7)) & 7));
     advance(8);
+    dma_active_ = mask;
     for (int ch = 0; ch < 8; ++ch) {
-        if (!(mask & (1 << ch))) continue;
+        if (!(dma_active_ & (1 << ch))) continue;
         DmaChannel& d = dma_[ch];
         advance(8);
         const uint8_t mode = d.dmap & 7;
@@ -695,7 +704,8 @@ void AtlasCore::run_dma(uint8_t mask) {
             if (!fixed) d.a1t = uint16_t(dec ? d.a1t - 1 : d.a1t + 1);
             ++i;
             d.das--;
-        } while (d.das != 0);
+        } while (d.das != 0 && (dma_active_ & (1 << ch)));
+        dma_active_ &= uint8_t(~(1 << ch));
         if (packed) sdd1_.dma_end(unsigned(ch));
     }
 }
@@ -724,6 +734,7 @@ void AtlasCore::hdma_init() {
         }
         d.hdma_do = 1;
         if (!d.ntrl) d.hdma_done = 1;
+        dma_active_ &= uint8_t(~(1 << ch));
     }
     advance(cost);
 }
@@ -737,6 +748,7 @@ void AtlasCore::hdma_run() {
         if (!(sys_.hdmaen & (1 << ch)) || d.hdma_done) continue;
         any = true;
         cost += 8;
+        dma_active_ &= uint8_t(~(1 << ch));  // o HDMA no canal encerra o DMA geral dele
         const uint8_t mode = d.dmap & 7;
         const bool indirect = d.dmap & 0x40, to_a = d.dmap & 0x80;
         if (d.hdma_do) {
@@ -782,11 +794,20 @@ void AtlasCore::sync_apu() {
 void AtlasCore::run_frame(const InputFrame& input, bool /*render_video*/) {
     input_ = input;
     audio_.clear();
-    sys_.frame_done = 0;
     dsp_.out.clear();
-    while (!sys_.frame_done) cpu_.step();
-    sync_apu();
-    audio_.assign(dsp_.out.begin(), dsp_.out.end());
+    if (!sys_.frame_done) {
+        while (!sys_.frame_done) cpu_.step();
+        sync_apu();
+    }
+    sys_.frame_done--;
+    // Quadros que ja passaram dentro do mesmo passo (DMA longo) dividem o
+    // audio gerado: cada um leva a sua parte, o resto fica para o proximo.
+    audio_carry_.insert(audio_carry_.end(), dsp_.out.begin(), dsp_.out.end());
+    size_t take = audio_carry_.size();
+    if (sys_.frame_done) take = (take / (size_t(sys_.frame_done) + 1)) & ~size_t(1);
+    audio_.assign(audio_carry_.begin(), audio_carry_.begin() + long(take));
+    audio_carry_.erase(audio_carry_.begin(), audio_carry_.begin() + long(take));
+    if (msu_on_) msu_.mix(audio_.data(), audio_.size() / 2);
 }
 
 // ---------------------------------------------------------------- estado
@@ -798,7 +819,7 @@ size_t AtlasCore::state_size() const {
            (gsu_on_ ? sizeof(GsuState) + sizeof(gsu_.cache) : 0) + (dsp_on_ ? sizeof(Upd7725State) : 0) +
            (cx4_on_ ? sizeof(Cx4State) : 0) +
            (sdd1_on_ ? sizeof(Sdd1State) : 0) +
-           (st018_on_ ? sizeof(ArmState) + sizeof(St018State) : 0);
+           (st018_on_ ? sizeof(ArmState) + sizeof(St018State) : 0) + (msu_on_ ? sizeof(Msu1State) : 0);
 }
 
 bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
@@ -834,10 +855,12 @@ bool AtlasCore::serialize(std::span<uint8_t> buffer) const {
         put(&st018_.cpu.s, sizeof(ArmState));
         put(&st018_.s, sizeof(St018State));
     }
+    if (msu_on_) put(&msu_.state(), sizeof(Msu1State));
     return true;
 }
 
 bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
+    audio_carry_.clear();
     if (buffer.size() < state_size()) return false;
     const uint8_t* p = buffer.data();
     auto get = [&](void* dst, size_t n) {
@@ -869,6 +892,10 @@ bool AtlasCore::unserialize(std::span<const uint8_t> buffer) {
     if (st018_on_) {
         get(&st018_.cpu.s, sizeof(ArmState));
         get(&st018_.s, sizeof(St018State));
+    }
+    if (msu_on_) {
+        get(&msu_.state(), sizeof(Msu1State));
+        msu_.after_load();
     }
     ppu_.vdisp_end = (ppu_.r.setini & 0x04) ? 240 : 225;
     return true;
