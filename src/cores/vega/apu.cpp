@@ -349,7 +349,9 @@ void Apu::dmc_clock() {
     d.shift >>= 1;
     if (--d.bits_left == 0) {
         d.bits_left = 8;
-        if (d.buffer_full) {
+        // Um byte que a DMA leu no ciclo anterior ainda nao chegou ao buffer
+        // para a unidade de saida: o ciclo de saida comeca em silencio.
+        if (d.buffer_full && !st_.dmc_fill_fresh) {
             d.silence = 0;
             d.shift = d.buffer;
             d.buffer_full = 0;
@@ -392,6 +394,7 @@ void Apu::dmc_dma_complete(uint8_t value) {
     d.dma_pending = 0;
     d.buffer = value;
     d.buffer_full = 1;
+    st_.dmc_fill_fresh = 1;
     d.cur_addr = d.cur_addr == 0xFFFF ? 0x8000 : uint16_t(d.cur_addr + 1);
     // Busca que ja estava a caminho quando o canal foi desligado: o byte
     // entra no buffer, mas a amostra nao recomeca nem gera IRQ.
@@ -468,6 +471,7 @@ void Apu::tick(double expansion) {
     if (st_.dmc.enable_delay && --st_.dmc.enable_delay == 0) dmc_start_if_needed();
 
     st_.odd_cycle ^= 1;
+    st_.dmc_fill_fresh = 0;
 
     // Saida de audio.
     st_.acc += mix() + expansion;
