@@ -8,6 +8,7 @@
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
 #include "cx4.hpp"
+#include "msu1.hpp"
 #include "sdd1.hpp"
 #include "st018.hpp"
 #include "dsp.hpp"
@@ -59,6 +60,7 @@ public:
 
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
     void set_region(Region region) override { region_hint_ = region; }
+    void set_media(MediaProvider* media) override { media_ = media; }
     bool load_rom(std::span<const uint8_t> rom_data) override;
     void reset(bool hard_reset) override;
     AvInfo av_info() const override;
@@ -151,6 +153,14 @@ private:
     bool cx4_on_ = false;
     Sdd1 sdd1_;
     bool sdd1_on_ = false;
+    // Canais com DMA geral pendente ou em andamento; a inicializacao ou a
+    // transferencia de HDMA no mesmo canal cancela o DMA dele.
+    // Um DMA comeca e termina dentro de uma escrita em $420B: fora do estado.
+    uint8_t dma_active_ = 0;
+    std::vector<int16_t> audio_carry_;  // audio de quadros ainda nao entregues
+    Msu1 msu_;
+    bool msu_on_ = false;
+    MediaProvider* media_ = nullptr;
     St018 st018_;
     bool st018_on_ = false;
     bool sa1_on_ = false, gsu_on_ = false, obc1_on_ = false, dsp_on_ = false;
