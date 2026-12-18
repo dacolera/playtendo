@@ -54,7 +54,10 @@ struct SystemState {
     // Relogio mestre & 7 no inicio da linha: o refresh da DRAM e o HDMA init
     // andam com o alinhamento da CPU.
     uint8_t line_phase = 0;
-    uint8_t pad_[10] = {};
+    // Entrelacado visto no fim da linha 0: decide se o quadro tem a linha
+    // extra (uma escrita em SETINI depois disso so vale no proximo).
+    uint8_t frame_interlace = 0;
+    uint8_t pad_[9] = {};
     // Relogio do SMP (1,024 MHz) contra o mestre: resto da conversao e
     // ciclos que o SMP ainda deve executar para alcancar a CPU.
     int64_t apu_accum = 0, apu_debt = 0;
@@ -137,6 +140,7 @@ private:
     uint8_t dma_a_read(uint32_t addr);
     void dma_a_write(uint32_t addr, uint8_t value);
 
+    void dma_checkpoint();
     unsigned run_dma(uint8_t mask);
     unsigned hdma_run(unsigned base = 0);
     unsigned hdma_init();
