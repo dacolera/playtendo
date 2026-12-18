@@ -1,11 +1,13 @@
 #include "ppu.hpp"
 
+#include <cstring>
+
 namespace playtendo::vega {
 namespace {
 constexpr uint32_t kIoDecayFrames = 36; // ~600 ms
 // Dots entre a leitura de $2007 e a busca na VRAM encher o buffer: a leitura
 // seguinte da CPU (3 dots depois) ainda encontra a busca em andamento.
-constexpr uint8_t kReadFillDots = 4;
+constexpr uint8_t kReadFillDots = 5;
 // Numa leitura de $2002 as flags de sprite sao amostradas depois do VBL: elas
 // ja veem o que o PPU faz nos proximos kSpriteFlagLag dots.
 constexpr int kSpriteFlagLag = 1;
@@ -20,7 +22,7 @@ void Ppu::power_on() {
 
 void Ppu::reset() {
     st_.ctrl = st_.mask = 0;
-    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = st_.v_delay = 0;
+    st_.rend = st_.rend_delay = st_.rend_spr = st_.rend_spr_delay = st_.v_delay = st_.rd_inc = st_.oam_corrupt = 0;
     st_.w = 0;
     st_.read_buffer = 0;
     st_.odd_frame = 0;
@@ -104,8 +106,10 @@ uint8_t Ppu::read_reg(uint16_t addr) {
     case 4: {
         uint8_t r;
         const bool visible = st_.scanline < 240;
-        if (rendering_spr() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
-        else if (rendering_spr() && (visible || st_.scanline == pre_line_) && st_.dot >= 1) r = st_.oam_latch;
+        // st_.dot e o proximo dot: o ultimo executado e st_.dot - 1. A
+        // limpeza da OAM2 (dots 1 a 64) devolve $FF.
+        if (rendering_spr() && visible && st_.dot >= 2 && st_.dot <= 65) r = 0xFF;
+        else if (rendering_spr() && (visible || (st_.scanline == pre_line_ && st_.dot >= 1))) r = st_.oam_latch;
         else r = st_.oam[st_.oam_addr];
         if ((st_.oam_addr & 3) == 2 && !(rendering_spr() && (visible || st_.scanline == pre_line_)))
             r &= 0xE3;
@@ -128,7 +132,11 @@ uint8_t Ppu::read_reg(uint16_t addr) {
         if (st_.rd_delay) return r;
         st_.rd_addr = a >= 0x3F00 ? uint16_t(a - 0x1000) : a;
         st_.rd_delay = kReadFillDots;
-        inc_v_after_access();
+        // Durante a renderizacao o incremento de v (o de coarse X e Y) vem
+        // junto com a leitura da maquina, depois das buscas dos dots
+        // seguintes (AccuracyCoin, $2007 Stress Test). Fora dela, na hora.
+        if (rendering() && (st_.scanline < 240 || st_.scanline == pre_line_)) st_.rd_inc = 1;
+        else inc_v_after_access();
         return r;
     }
     default:
@@ -163,7 +171,9 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
             // Escrita durante a renderizacao nao grava; avanca os 6 bits altos e zera os 2 baixos.
             st_.oam_addr = uint8_t((st_.oam_addr + 4) & 0xFC);
         } else {
-            st_.oam[st_.oam_addr++] = v;
+            // Os bits 2-4 do byte de atributo nao existem na OAM.
+            st_.oam[st_.oam_addr] = (st_.oam_addr & 3) == 2 ? uint8_t(v & 0xE3) : v;
+            st_.oam_addr++;
         }
         break;
     case 5:
@@ -357,7 +367,16 @@ void Ppu::sprite_eval() {
         const uint8_t val = st_.oam_latch;
         const int diff = st_.scanline - val;
         const bool in_range = diff >= 0 && diff < h;
-        if (st_.eval_done) {
+        const bool copying = !st_.eval_done && st_.eval_count < 8;
+        if (st_.eval_done >= 3) {
+            const unsigned a = (unsigned(st_.eval_n) * 4 + st_.eval_m + 1) & 0xFF;
+            st_.eval_n = uint8_t(a >> 2);
+            st_.eval_m = uint8_t(a & 3);
+            st_.eval_done--;
+        } else if (st_.eval_done == 2) {
+            st_.eval_m = 0;
+            st_.eval_done = 1;
+        } else if (st_.eval_done) {
             st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
         } else if (st_.eval_count < 8) {
             // O endereco da OAM e um contador de 8 bits. Cada byte lido passa
@@ -392,8 +411,14 @@ void Ppu::sprite_eval() {
             // Secundaria cheia: busca de overflow com o defeito do hardware
             // (m avanca junto com n, sem vai-um).
             if (in_range) {
+                // Objeto de overflow: o endereco anda +1 por tres leituras,
+                // volta ao byte 0 do objeto e dai segue so com n (m = 0) ate
+                // n dar a volta (conforme o $2004 Stress Test do AccuracyCoin).
                 st_.status |= 0x20;
-                st_.eval_done = 1;
+                const unsigned a = (unsigned(st_.eval_n) * 4 + st_.eval_m + 1) & 0xFF;
+                st_.eval_n = uint8_t(a >> 2);
+                st_.eval_m = uint8_t(a & 3);
+                st_.eval_done = 4;
             } else {
                 st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
                 st_.eval_m = uint8_t((st_.eval_m + 1) & 3);
@@ -406,15 +431,50 @@ void Ppu::sprite_eval() {
                 if (st_.eval_sec >= 32) st_.oam2_ovf = 1;
             }
         }
+        // Sem copia (OAM2 cheia ou avaliacao encerrada), a escrita na OAM2
+        // vira leitura: o latch recebe OAM2[endereco].
+        // No dot 256 a leitura ainda usa o endereco de antes do reset do
+        // dot 255.
+        if (!copying) {
+            const uint8_t a = d == 256 ? uint8_t(st_.eval_sec < 32 ? st_.eval_sec : 0) : st_.oam2_addr;
+            st_.oam_latch = st_.sec_oam[a & 31];
+        }
         if (d == 256) st_.next_zero = st_.eval_sprite0;
     }
 }
 
 // Fase de endereco de uma busca: o PPU poe o endereco no barramento um dot
 // antes da leitura. Mappers que observam A12 (MMC3 e clones) veem a borda aqui.
+//
+// AD0-AD7 servem de endereco baixo (guardado no latch octal quando ALE
+// sobe) e de dados. Se a leitura da maquina de $2007 cai no mesmo dot que o
+// ALE da cadencia de busca, o latch fica com o que ja estava nos pinos (o
+// ultimo dado lido): a maquina le de (alto novo | dado antigo) e a leitura
+// seguinte da cadencia herda o latch corrompido (AccuracyCoin, ALE + Read).
 void Ppu::set_fetch(uint16_t addr) {
+    if (sm_now_ == 2) {
+        addr = uint16_t((addr & 0xFF00) | st_.dbus);
+        st_.read_buffer = st_.dbus = mem_read(addr);
+        sm_done_ = true;
+    } else if (sm_now_ == 1) {
+        sm_done_ = true;  // a cadencia tem prioridade no ALE
+    }
     st_.fetch_addr = addr;
     bus_.ppu_addr_bus(addr);
+}
+
+// Leitura da cadencia de busca. Se a maquina de $2007 le no mesmo dot, o
+// buffer recebe o mesmo valor.
+uint8_t Ppu::cad_read(uint16_t addr) {
+    const uint8_t v = mem_read(addr);
+    st_.dbus = v;
+    if (sm_now_ == 2) {
+        st_.read_buffer = v;
+        sm_done_ = true;
+    } else if (sm_now_ == 1) {
+        sm_done_ = true;
+    }
+    return v;
 }
 
 void Ppu::oam2_inc() {
@@ -445,9 +505,9 @@ void Ppu::sprite_fetch() {
     }
     switch (sub) {
     case 0: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break; // NT descartada
-    case 1: mem_read(st_.fetch_addr); break;
+    case 1: cad_read(st_.fetch_addr); break;
     case 2: set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF))); break; // AT descartada
-    case 3: mem_read(st_.fetch_addr); break;
+    case 3: cad_read(st_.fetch_addr); break;
     case 4:
     case 6: {
         const int h = (st_.ctrl & 0x20) ? 16 : 8;
@@ -465,7 +525,7 @@ void Ppu::sprite_fetch() {
     }
     case 5:
     case 7: {
-        uint8_t p = mem_read(st_.fetch_addr);
+        uint8_t p = cad_read(st_.fetch_addr);
         // Objeto fora da faixa (inclusive as entradas $FF da OAM2) carrega
         // pixels transparentes.
         const int r = (st_.scanline & 0xFF) - st_.fetch_y;
@@ -498,12 +558,12 @@ void Ppu::render_dot() {
         // A leitura dura dois dots: o byte baixo fica no latch octal desde o
         // dot anterior, mas os 6 bits altos saem de v no dot da leitura.
         // Uma escrita em $2006 no meio gera um endereco hibrido.
-        case 2: st_.nt_byte = mem_read(uint16_t((st_.fetch_addr & 0x00FF) | ((0x2000 | (st_.v & 0x0F00)) & 0x3F00))); break;
+        case 2: st_.nt_byte = cad_read(uint16_t((st_.fetch_addr & 0x00FF) | ((0x2000 | (st_.v & 0x0F00)) & 0x3F00))); break;
         case 3:
             set_fetch(uint16_t(0x23C0 | (st_.v & 0x0C00) | ((st_.v >> 4) & 0x38) | ((st_.v >> 2) & 0x07)));
             break;
         case 4: {
-            const uint8_t at = mem_read(uint16_t((st_.fetch_addr & 0x00FF) | 0x2300 | (st_.v & 0x0C00)));
+            const uint8_t at = cad_read(uint16_t((st_.fetch_addr & 0x00FF) | 0x2300 | (st_.v & 0x0C00)));
             const int shift = ((st_.v >> 4) & 4) | (st_.v & 2);
             st_.at_byte = uint8_t((at >> shift) & 3);
             break;
@@ -511,21 +571,23 @@ void Ppu::render_dot() {
         case 5:
             set_fetch(uint16_t(((st_.ctrl & 0x10) << 8) | (st_.nt_byte << 4) | ((st_.v >> 12) & 7)));
             break;
-        case 6: st_.pt_lo = mem_read(st_.fetch_addr); break;
-        case 7: set_fetch(uint16_t(st_.fetch_addr + 8)); break;
+        case 6: st_.pt_lo = cad_read(st_.fetch_addr); break;
+        case 7: set_fetch(uint16_t(st_.fetch_addr | 8)); break; // plano alto: mesmo endereco com A3
         case 0:
-            st_.pt_hi = mem_read(st_.fetch_addr);
+            st_.pt_hi = cad_read(st_.fetch_addr);
             inc_coarse_x();
             break;
         }
     }
     if (d == 256) inc_y();
-    if (d == 257) st_.v = uint16_t((st_.v & ~0x041F) | (st_.t & 0x041F));
     if (pre && d >= 280 && d <= 304) st_.v = uint16_t((st_.v & ~0x7BE0) | (st_.t & 0x7BE0));
     if (d == 337 || d == 339) set_fetch(uint16_t(0x2000 | (st_.v & 0x0FFF)));
-    if (d == 338 || d == 340) mem_read(st_.fetch_addr);
+    if (d == 338 || d == 340) cad_read(st_.fetch_addr);
 
     render_sprites();
+    // A busca de nametable do dot 257 (inicio da busca de sprites) ainda usa
+    // o v de antes da copia horizontal.
+    if (d == 257) st_.v = uint16_t((st_.v & ~0x041F) | (st_.t & 0x041F));
 }
 
 // Parte de sprites do dot: avaliacao, busca e OAM2. Segue o flag de
@@ -534,6 +596,18 @@ void Ppu::render_sprites() {
     if (!rendering_spr()) return;
     const int d = st_.dot;
     const bool pre = st_.scanline == pre_line_;
+    // Corrupcao da OAM: no primeiro dot com a OAM2 em uso, o acesso ainda
+    // pega a linha da OAM primaria (OAMADDR) e, ao trocar para a linha da
+    // OAM2, os bitlines ja carregados regravam a linha inteira: os 8 bytes
+    // da primaria e o byte da OAM2 dessa linha viram copia da linha lida.
+    if (d == 1 && (st_.oam_corrupt & 0x80)) {
+        const int dst = st_.oam_corrupt & 31, src = st_.oam_addr >> 3;
+        if (dst != src) {
+            std::memcpy(&st_.oam[dst * 8], &st_.oam[src * 8], 8);
+            st_.sec_oam[dst] = st_.sec_oam[src];
+        }
+        st_.oam_corrupt = 0;
+    }
     if (!pre && d >= 1 && d <= 256) sprite_eval();
     // Na pre-render a avaliacao nao roda, mas o latch de sprite 0 zera no dot 65.
     if (pre && d == 65) st_.next_zero = 0;
@@ -558,8 +632,24 @@ void Ppu::tick() {
             bus_.ppu_addr_bus(st_.v & 0x3FFF);
     }
     if (st_.rend_delay && --st_.rend_delay == 0) st_.rend = (st_.mask & 0x18) != 0;
-    if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) st_.rend_spr = (st_.mask & 0x18) != 0;
-    if (st_.rd_delay && --st_.rd_delay == 0) st_.read_buffer = mem_read(st_.rd_addr);
+    if (st_.rend_spr_delay && --st_.rend_spr_delay == 0) {
+        const bool on = (st_.mask & 0x18) != 0;
+        // Desligar no meio de uma linha renderizada deixa a OAM2 parada numa
+        // linha; ao religar, essa linha e corrompida (ver render_sprites).
+        if (st_.rend_spr && !on && (st_.scanline < 240 || st_.scanline == pre_line_)) {
+            const int d = st_.dot;
+            const int row = d <= 64 ? (d >> 1) : d <= 320 ? st_.oam2_addr : 0;
+            st_.oam_corrupt = uint8_t(0x80 | (row & 31));
+        }
+        st_.rend_spr = on;
+    }
+    // Maquina de $2007: ALE dois dots antes da leitura (um dot ocioso no meio).
+    sm_now_ = 0;
+    sm_done_ = false;
+    if (st_.rd_delay) {
+        --st_.rd_delay;
+        sm_now_ = st_.rd_delay == 2 ? 1 : st_.rd_delay == 0 ? 2 : 0;
+    }
     const int line = st_.scanline;
     if (line < 240 || line == pre_line_) {
         if (rendering() || rendering_spr()) {
@@ -568,6 +658,10 @@ void Ppu::tick() {
             output_pixel();
         }
     }
+
+    if (sm_now_ == 2 && !sm_done_) st_.read_buffer = st_.dbus = mem_read(st_.rd_addr);
+    if (sm_now_ == 2 && st_.rd_inc) { st_.rd_inc = 0; inc_v_after_access(); }
+    sm_now_ = 0;
 
     if (st_.dot == 1) st_.spr_start = 0;  // o sinal do dot 339 so vale uma vez
 

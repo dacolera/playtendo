@@ -30,7 +30,7 @@ struct SystemState {
     uint8_t pad_shift[2] = {};
     uint8_t pad_latched[2] = {};
     uint8_t pad_out = 0;         // bit 0 escrito em $4016, ainda nao visto na saida OUT0
-    uint8_t pad1_ = 0;
+    uint8_t int_bus = 0;         // barramento interno do 2A03 (ultimo byte da CPU)
 };
 
 // Contadores para ferramentas (deteccao de placa em dumps sem header).
