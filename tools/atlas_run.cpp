@@ -215,7 +215,9 @@ int main(int argc, char** argv) {
         else if (!core.coproc_ready()) status = "nofw";
         else if (ncolors == 1 && still >= 600) status = "black";
         else if (still >= 1800) status = "frozen";
-        std::printf("SWEEP status=%s still=%llu colors=%d chip=%02X\n", status, (unsigned long long)still, ncolors, chip);
+        static constexpr const char* kCoproc[] = {"none", "SA-1", "Super-FX", "OBC1", "DSP", "Cx4", "S-DD1", "ST018", "unsupported"};
+        std::printf("SWEEP status=%s still=%llu colors=%d chip=%02X copro=%s\n", status, (unsigned long long)still, ncolors,
+                    chip, kCoproc[int(core.cart().coproc)]);
     }
     if (state_check) {
         end_a.resize(core.state_size());
