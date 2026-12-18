@@ -389,6 +389,7 @@ void Ppu::render_to(uint16_t line, int x_end) {
 
         // Tela principal com as camadas da coluna mh e sub com as da coluna sh
         // (iguais fora do modo 5/6).
+        const bool hires_mix = true_hires || hires;
         auto compose = [&](int mh, int sh, uint32_t& main_out, uint32_t& sub_out) {
             int ml, sl;
             uint16_t mc = m.cgram[0], sc = r.coldata;
@@ -423,7 +424,28 @@ void Ppu::render_to(uint16_t line, int x_end) {
                 res = uint16_t(rr | (gg << 5) | (bb << 10));
             }
             main_out = to_rgb(res);
-            sub_out = to_rgb(sub_display);
+            if (hires_mix) {
+                // A metade da subtela passa pelo mesmo color math, tendo como
+                // segundo operando o pixel principal anterior.
+                uint16_t a = clip_black ? 0 : sub_display;
+                if (allowed && (x == 0 ? layer_math : hires_prev_math_)) {
+                    const bool use_prev = (r.cgwsel & 0x02) && !sub_backdrop;
+                    const uint16_t b = use_prev ? (x == 0 ? uint16_t(0) : hires_prev_main_) : r.coldata;
+                    const bool halve = (r.cgadsub & 0x40) && !clip_black && ((r.cgwsel & 0x02) ? !sub_backdrop : true);
+                    auto op = [&](unsigned p, unsigned q) -> unsigned {
+                        int v = (r.cgadsub & 0x80) ? int(p) - int(q) : int(p + q);
+                        if (halve) v >>= 1;
+                        return unsigned(std::clamp(v, 0, 31));
+                    };
+                    a = uint16_t(op(a & 31, b & 31) | (op((a >> 5) & 31, (b >> 5) & 31) << 5) |
+                                 (op((a >> 10) & 31, (b >> 10) & 31) << 10));
+                }
+                hires_prev_main_ = res;
+                hires_prev_math_ = layer_math;
+                sub_out = to_rgb(a);
+            } else {
+                sub_out = to_rgb(sub_display);
+            }
         };
 
         uint32_t m0, s0;

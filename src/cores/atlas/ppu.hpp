@@ -105,6 +105,10 @@ private:
     // Sprites da linha em renderizacao: o primeiro avaliado (rotacao de
     // prioridade) e o ultimo encontrado (o primeiro buscado depois do dot 255).
     uint8_t obj_first_ = 0, obj_last_ = 0;
+    // Pixel principal anterior (ja com color math) e se ele aceitava color
+    // math: no hires o pixel da subtela e misturado com ele.
+    uint16_t hires_prev_main_ = 0;
+    uint8_t hires_prev_math_ = 0;
     int render_x_ = 0;
     bool frame_hires_ = false, frame_interlace_ = false;
     std::vector<uint32_t> fb_ = std::vector<uint32_t>(512 * 478, 0);
