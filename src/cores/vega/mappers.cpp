@@ -322,6 +322,7 @@ public:
     }
     void ppu_addr(uint16_t addr) override { watch_a12(addr); }
     bool mmc6() const { return info_.mapper == 4 && info_.submapper == 1; }
+    bool t9552_on() const { return info_.mapper == 249 || (info_.mapper == 4 && info_.submapper == 5); }
 
     // Registros extras das placas derivadas do MMC3. Devolve true se a
     // escrita foi consumida.
@@ -351,6 +352,10 @@ public:
             break;
         case 262:
             if ((addr & 0xC100) != 0x4100 || addr >= 0x6000) return false;
+            s_.ex[0] = v;
+            break;
+        case 249:
+            if ((addr & 0xF000) != 0x5000) return false;
             s_.ex[0] = v;
             break;
         case 189:
@@ -447,6 +452,29 @@ private:
         const bool mmc3a = info_.mapper == 114 || info_.mapper == 182;
         if (s_.irq_counter == 0 && s_.irq_enabled && !(mmc3a && s_.irq_latch == 0)) s_.irq_flag = 1;
     }
+    // 249 e 4.5 (Waixing T9552): $5000 escolhe como as saidas de endereco do
+    // MMC3 chegam a ROM (tabelas da pagina T9552 da NESdev; linha i = linha
+    // A(base+i) da ROM, valor = saida do MMC3 que a alimenta). O arquivo do
+    // 249 guarda os bancos na ordem vista com o padrao 0; o do 4.5, com o 2.
+    int t9552(int bank, bool chr) const {
+        static constexpr uint8_t kPrg[4][4] = {{16, 17, 15, 14}, {17, 16, 14, 15}, {14, 15, 16, 17}, {15, 14, 17, 16}};
+        static constexpr uint8_t kChr[8][6] = {{15, 12, 16, 17, 14, 13}, {14, 15, 13, 12, 17, 16},
+                                               {12, 13, 14, 15, 16, 17}, {16, 14, 12, 13, 17, 15},
+                                               {15, 13, 17, 16, 12, 14}, {14, 12, 15, 16, 17, 13},
+                                               {13, 16, 14, 15, 12, 17}, {12, 15, 16, 17, 13, 14}};
+        const int stored = info_.mapper == 249 ? 0 : 2;
+        // Banco de 8 KB: bit k = A(13+k); banco de 1 KB: bit k = A(10+k).
+        const int lsb = chr ? 10 : 13, base = chr ? 12 : 14, n = chr ? 6 : 4;
+        const uint8_t* cur = chr ? kChr[s_.ex[0] & 7] : kPrg[s_.ex[0] & 3];
+        const uint8_t* st = chr ? kChr[stored] : kPrg[stored];
+        const int field = ((1 << n) - 1) << (base - lsb);
+        int rom = 0, file = bank & ~field;
+        for (int i = 0; i < n; ++i)
+            if (bank & (1 << (cur[i] - lsb))) rom |= 1 << (base + i - lsb);
+        for (int i = 0; i < n; ++i)
+            if (rom & (1 << (base + i - lsb))) file |= 1 << (st[i] - lsb);
+        return file;
+    }
     void update() {
         if (info_.mapper == 262) set_mirroring(Mirroring::FourScreen);  // 4 KB de VRAM na placa
         else if (info_.mirroring != Mirroring::FourScreen)
@@ -480,6 +508,14 @@ private:
         }
         set_prg8(1, (s_.regs[7] & prg_mask) | prg_or);
         set_prg8(3, last);
+        if (t9552_on()) {
+            const int n = int(prg_rom_.size() / 0x2000);
+            for (int w = 0; w < 4; ++w) {
+                int b = w == 0 ? ((s_.select & 0x40) ? n - 2 : s_.regs[6]) : w == 1 ? s_.regs[7]
+                      : w == 2 ? ((s_.select & 0x40) ? s_.regs[6] : n - 2) : n - 1;
+                set_prg8(w, t9552(b & (n - 1), false));
+            }
+        }
         // Banco de 1 KB em cada janela de $0000-$1FFF.
         const int inv = (s_.select & 0x80) ? 4 : 0;
         int bank[8];
@@ -519,6 +555,7 @@ private:
                 static constexpr int kBit[8] = {3, 3, 2, 2, 0, 0, 1, 1};
                 b = (b & 0xFF) | (((s_.ex[0] >> kBit[slot]) & 1) << 8);
             }
+            if (t9552_on() && !chr_is_ram_) b = t9552(b, true);
             set_chr1(slot, b);
         }
         // TxSROM: cada nametable usa o bit 7 do banco da janela correspondente
@@ -654,7 +691,7 @@ std::unique_ptr<Mapper> create_mapper_for(const CartInfo& info, std::span<const 
     case 1: case 105: return std::make_unique<Mmc1>(info, prg, chr);
     case 2: return std::make_unique<Uxrom>(info, prg, chr);
     case 3: return std::make_unique<Cnrom>(info, prg, chr);
-    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: case 192: case 194: return std::make_unique<Mmc3>(info, prg, chr);
+    case 4: case 37: case 47: case 74: case 250: case 114: case 115: case 182: case 187: case 189: case 123: case 215: case 262: case 263: case 118: case 119: case 245: case 192: case 194: case 249: return std::make_unique<Mmc3>(info, prg, chr);
     case 7: return std::make_unique<Axrom>(info, prg, chr);
     case 9: return std::make_unique<Mmc24>(info, prg, chr, false);
     case 10: return std::make_unique<Mmc24>(info, prg, chr, true);
