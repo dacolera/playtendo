@@ -104,8 +104,10 @@ uint8_t Ppu::read_reg(uint16_t addr) {
     case 4: {
         uint8_t r;
         const bool visible = st_.scanline < 240;
-        if (rendering_spr() && visible && st_.dot >= 1 && st_.dot <= 64) r = 0xFF;
-        else if (rendering_spr() && (visible || st_.scanline == pre_line_) && st_.dot >= 1) r = st_.oam_latch;
+        // st_.dot e o proximo dot: o ultimo executado e st_.dot - 1. A
+        // limpeza da OAM2 (dots 1 a 64) devolve $FF.
+        if (rendering_spr() && visible && st_.dot >= 2 && st_.dot <= 65) r = 0xFF;
+        else if (rendering_spr() && (visible || (st_.scanline == pre_line_ && st_.dot >= 1))) r = st_.oam_latch;
         else r = st_.oam[st_.oam_addr];
         if ((st_.oam_addr & 3) == 2 && !(rendering_spr() && (visible || st_.scanline == pre_line_)))
             r &= 0xE3;
@@ -167,7 +169,9 @@ void Ppu::write_reg(uint16_t addr, uint8_t v) {
             // Escrita durante a renderizacao nao grava; avanca os 6 bits altos e zera os 2 baixos.
             st_.oam_addr = uint8_t((st_.oam_addr + 4) & 0xFC);
         } else {
-            st_.oam[st_.oam_addr++] = v;
+            // Os bits 2-4 do byte de atributo nao existem na OAM.
+            st_.oam[st_.oam_addr] = (st_.oam_addr & 3) == 2 ? uint8_t(v & 0xE3) : v;
+            st_.oam_addr++;
         }
         break;
     case 5:
@@ -361,7 +365,16 @@ void Ppu::sprite_eval() {
         const uint8_t val = st_.oam_latch;
         const int diff = st_.scanline - val;
         const bool in_range = diff >= 0 && diff < h;
-        if (st_.eval_done) {
+        const bool copying = !st_.eval_done && st_.eval_count < 8;
+        if (st_.eval_done >= 3) {
+            const unsigned a = (unsigned(st_.eval_n) * 4 + st_.eval_m + 1) & 0xFF;
+            st_.eval_n = uint8_t(a >> 2);
+            st_.eval_m = uint8_t(a & 3);
+            st_.eval_done--;
+        } else if (st_.eval_done == 2) {
+            st_.eval_m = 0;
+            st_.eval_done = 1;
+        } else if (st_.eval_done) {
             st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
         } else if (st_.eval_count < 8) {
             // O endereco da OAM e um contador de 8 bits. Cada byte lido passa
@@ -396,8 +409,14 @@ void Ppu::sprite_eval() {
             // Secundaria cheia: busca de overflow com o defeito do hardware
             // (m avanca junto com n, sem vai-um).
             if (in_range) {
+                // Objeto de overflow: o endereco anda +1 por tres leituras,
+                // volta ao byte 0 do objeto e dai segue so com n (m = 0) ate
+                // n dar a volta (conforme o $2004 Stress Test do AccuracyCoin).
                 st_.status |= 0x20;
-                st_.eval_done = 1;
+                const unsigned a = (unsigned(st_.eval_n) * 4 + st_.eval_m + 1) & 0xFF;
+                st_.eval_n = uint8_t(a >> 2);
+                st_.eval_m = uint8_t(a & 3);
+                st_.eval_done = 4;
             } else {
                 st_.eval_n = uint8_t((st_.eval_n + 1) & 63);
                 st_.eval_m = uint8_t((st_.eval_m + 1) & 3);
@@ -409,6 +428,14 @@ void Ppu::sprite_eval() {
                 st_.oam2_addr = uint8_t(st_.eval_sec & 31);
                 if (st_.eval_sec >= 32) st_.oam2_ovf = 1;
             }
+        }
+        // Sem copia (OAM2 cheia ou avaliacao encerrada), a escrita na OAM2
+        // vira leitura: o latch recebe OAM2[endereco].
+        // No dot 256 a leitura ainda usa o endereco de antes do reset do
+        // dot 255.
+        if (!copying) {
+            const uint8_t a = d == 256 ? uint8_t(st_.eval_sec < 32 ? st_.eval_sec : 0) : st_.oam2_addr;
+            st_.oam_latch = st_.sec_oam[a & 31];
         }
         if (d == 256) st_.next_zero = st_.eval_sprite0;
     }
