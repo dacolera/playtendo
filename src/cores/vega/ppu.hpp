@@ -66,7 +66,9 @@ struct PpuState {
     // sprites, e dots ate a escrita valer para cada um.
     uint8_t rend = 0, rend_delay = 0, rend_spr = 0, rend_spr_delay = 0;
     uint8_t v_delay = 0;
-    uint8_t pad2_[1] = {};
+    uint8_t dbus = 0;            // ultimo valor lido nos pinos AD0-AD7
+    uint8_t rd_inc = 0;          // a leitura de $2007 ainda vai incrementar v
+    uint8_t pad3_[7] = {};
 };
 
 // Variantes do PPU: 2C02 (NTSC), 2C07 (PAL) e o clone UMC dos Dendy.
@@ -149,6 +151,10 @@ private:
     void bg_fetch();
     void sprite_eval();
     void set_fetch(uint16_t addr);
+    uint8_t cad_read(uint16_t addr);
+    // Maquina de estados de $2007 no dot corrente: 1 = ALE, 2 = leitura.
+    uint8_t sm_now_ = 0;
+    bool sm_done_ = false;
     void sprite_fetch();
     void render_sprites();
     uint8_t sprite_dot(bool shift, int& slot);
