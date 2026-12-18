@@ -236,6 +236,12 @@ uint8_t VegaCore::cpu_read(uint16_t addr) {
 
 void VegaCore::cpu_write(uint16_t addr, uint8_t value) {
     sys_.int_bus = value;
+    // A DMA abortada so ocupa o ciclo de parada; se a parada cai numa
+    // escrita da CPU, ela nao acontece.
+    if (sys_.dmc_dma_pending && apu_.dmc_dma_aborted()) {
+        sys_.dmc_dma_pending = 0;
+        apu_.dmc_dma_cancel();
+    }
     begin_cycle(false);
     bus_write(addr, value);
     end_cycle(false);

@@ -203,7 +203,7 @@ void Apu::write(uint16_t addr, uint8_t v) {
         }
         st_.dmc.irq_flag = 0;
         if (!(v & 0x10)) {
-            if (st_.dmc.bytes_left) st_.dmc_stop_age = 1;
+            if (st_.dmc.bytes_left) { st_.dmc_stop_age = 1; st_.dmc_stop_implicit = 0; }
             st_.dmc.bytes_left = 0;
         } else if (st_.dmc.bytes_left == 0) {
             st_.dmc.cur_addr = st_.dmc.sample_addr;
@@ -366,9 +366,13 @@ void Apu::dmc_start_if_needed() {
     // pedido no ciclo seguinte a escrita ainda busca; no 2o ou 3o ciclo a DMA
     // para a CPU por um ciclo e e abortada.
     if (!d.buffer_full && !d.bytes_left && st_.dmc_stop_age && !d.dma_pending) {
+        // A recarga inesperada so existe na parada por $4015; no fim
+        // implicito da amostra o 2A03 anterior a 1990 nao busca nada.
         if (st_.dmc_stop_age <= 2) {
-            d.dma_pending = 1;
-            bus_.request_dmc_dma();
+            if (!st_.dmc_stop_implicit) {
+                d.dma_pending = 1;
+                bus_.request_dmc_dma();
+            }
         } else if (st_.dmc_stop_age <= 4) {
             d.dma_pending = 1;
             st_.dmc_abort = 1;
@@ -396,8 +400,13 @@ void Apu::dmc_dma_complete(uint8_t value) {
         if (d.loop) {
             d.cur_addr = d.sample_addr;
             d.bytes_left = d.sample_len;
-        } else if (d.irq_enabled) {
-            d.irq_flag = 1;
+        } else {
+            // Fim da amostra sem loop: parada implicita. Se o buffer esvaziar
+            // logo depois, a DMA de recarga e agendada e abortada como na
+            // parada por $4015 (abort implicito).
+            st_.dmc_stop_age = 1;
+            st_.dmc_stop_implicit = 1;
+            if (d.irq_enabled) d.irq_flag = 1;
         }
     }
 }

@@ -57,7 +57,8 @@ struct ApuState {
     uint8_t len_reload_pending[4] = {}, len_reload_value[4] = {};
     uint8_t halt_pending[4] = {}, halt_value[4] = {};
     uint8_t fc_irq_clear = 0;     // leitura de $4015: limpa o flag no proximo ciclo get
-    uint8_t pad1_[4] = {};
+    uint8_t dmc_stop_implicit = 0; // a parada foi o fim de uma amostra sem loop
+    uint8_t pad1_[3] = {};
     // Saida: media por amostra + filtros do circuito de saida do console.
     double acc = 0.0;
     uint32_t acc_count = 0;
