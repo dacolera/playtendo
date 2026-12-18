@@ -333,10 +333,12 @@ void Ppu::render_to(uint16_t line, int x_end) {
 
     auto to_rgb = [&](uint16_t c) -> uint32_t {
         if (blank) return 0;
-        // Brilho mestre: 0 apaga a tela, N de 1 a 15 multiplica por (N+1)/16.
-        // E aplicado sobre o canal ja em 8 bits: a saida do console e
-        // analogica, entao o brilho gera tons entre os 32 niveis do BGR555.
-        auto ch = [&](unsigned v) { return bright ? (((v << 3) | (v >> 2)) * (bright + 1) + 8) / 16 : 0u; };
+        // Brilho mestre: cada canal de 5 bits vai a N/15 do valor, truncando,
+        // antes da expansao para 8 bits (0 apaga, 15 mantem).
+        auto ch = [&](unsigned v) {
+            const unsigned b = v * bright / 15;
+            return (b << 3) | (b >> 2);
+        };
         return (ch(c & 31) << 16) | (ch((c >> 5) & 31) << 8) | ch((c >> 10) & 31);
     };
 
