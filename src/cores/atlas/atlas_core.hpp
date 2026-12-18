@@ -46,7 +46,18 @@ struct SystemState {
     uint8_t nmi_sampled = 0, irq_sampled = 0, hdmaen = 0, mdr = 0;
     uint8_t wrmpya = 0xFF, wrmpyb = 0xFF, wrdivb = 0xFF, math_mode = 0;
     uint8_t math_step = 0, math_b = 0, joy_strobe = 0, frame_done = 0;
-    uint8_t pad_[16] = {};
+    uint8_t irq_cpu = 0;   // pedido de IRQ como a CPU o ve (4 clocks depois do TIMEUP)
+    // Transferencias a espera de um inicio de ciclo da CPU: HDMA da linha,
+    // inicializacao do HDMA e DMA geral (mascara de $420B). O primeiro inicio
+    // de ciclo depois do pedido so passa o aviso adiante (xfer_delay).
+    uint8_t hdma_pending = 0, hinit_pending = 0, dma_pending = 0, xfer_delay = 0;
+    // Relogio mestre & 7 no inicio da linha: o refresh da DRAM e o HDMA init
+    // andam com o alinhamento da CPU.
+    uint8_t line_phase = 0;
+    // Entrelacado visto no fim da linha 0: decide se o quadro tem a linha
+    // extra (uma escrita em SETINI depois disso so vale no proximo).
+    uint8_t frame_interlace = 0;
+    uint8_t pad_[9] = {};
     // Relogio do SMP (1,024 MHz) contra o mestre: resto da conversao e
     // ciclos que o SMP ainda deve executar para alcancar a CPU.
     int64_t apu_accum = 0, apu_debt = 0;
@@ -98,7 +109,7 @@ private:
     uint8_t peek(uint32_t addr) override;
     bool nmi_sampled() const override { return sys_.nmi_sampled; }
     bool irq_sampled() const override { return sys_.irq_sampled; }
-    bool irq_line() const { return sys_.timeup || (sa1_on_ && sa1_.snes_irq()) || (gsu_on_ && gsu_.snes_irq()); }
+    bool irq_line() const { return sys_.irq_cpu || (sa1_on_ && sa1_.snes_irq()) || (gsu_on_ && gsu_.snes_irq()); }
     void nmi_taken() override { sys_.nmi_pending = 0; sys_.nmi_sampled = 0; }
     bool wake_line() const override { return sys_.nmi_pending || irq_line(); }
     uint32_t beam() const override { return (uint32_t(sys_.vcounter) << 16) | (sys_.hclock >> 2); }
@@ -111,7 +122,7 @@ private:
     void ppu_catch_up();
 
     unsigned speed(uint32_t addr) const;
-    void begin_cycle();
+    void begin_cycle(unsigned speed);
     void advance(unsigned clocks);
     uint16_t line_length() const;
     uint16_t line_count() const;
@@ -129,9 +140,11 @@ private:
     uint8_t dma_a_read(uint32_t addr);
     void dma_a_write(uint32_t addr, uint8_t value);
 
-    void run_dma(uint8_t mask);
-    void hdma_init();
-    void hdma_run();
+    void dma_checkpoint();
+    unsigned run_dma(uint8_t mask);
+    unsigned hdma_run(unsigned base = 0);
+    unsigned hdma_init();
+    void xfer_synced(int kind, unsigned speed);
     void math_step();
     void autojoy_latch();
 
@@ -157,6 +170,9 @@ private:
     // transferencia de HDMA no mesmo canal cancela o DMA dele.
     // Um DMA comeca e termina dentro de uma escrita em $420B: fora do estado.
     uint8_t dma_active_ = 0;
+    // Clocks ja gastos pelo HDMA que roda num bloco so (o relogio anda no
+    // fim): as escritas na PPU acontecem nesse ponto da linha.
+    uint16_t xfer_ofs_ = 0;
     std::vector<int16_t> audio_carry_;  // audio de quadros ainda nao entregues
     Msu1 msu_;
     bool msu_on_ = false;

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "ppu.hpp"
 
 #include <cstring>
@@ -82,7 +83,7 @@ uint8_t Ppu::read(uint16_t reg, uint8_t cpu_mdr, uint16_t h, uint16_t v) {
         return r.ppu1_mdr;
     }
     case 0x3B: {
-        const uint16_t w = m.cgram[(r.cgaddr >> 1) & 0xFF];
+        const uint16_t w = m.cgram[cgram_access(h, v) ? ((r.cgaddr >> 1) & 0xFF) : cg_internal_];
         if (!(r.cgaddr & 1)) r.ppu2_mdr = uint8_t(w);
         else r.ppu2_mdr = uint8_t((r.ppu2_mdr & 0x80) | ((w >> 8) & 0x7F));
         r.cgaddr = uint16_t((r.cgaddr + 1) & 0x1FF);
@@ -115,14 +116,42 @@ uint8_t Ppu::read(uint16_t reg, uint8_t cpu_mdr, uint16_t h, uint16_t v) {
     }
 }
 
-void Ppu::write(uint16_t reg, uint8_t value, uint16_t /*h*/, uint16_t v) {
+// Marca os dots da linha v ate H com o estado atual do forced blank (chamado
+// antes de cada escrita em INIDISP).
+void Ppu::track_blank(uint16_t h, uint16_t v) {
+    const uint8_t on = !forced_blank();
+    if (v != dot_line_) {
+        if (dot_mark_ < kLineDots && dot_line_ != 0xFFFF) std::memset(dot_on_ + dot_mark_, on, kLineDots - dot_mark_);
+        dot_line_ = v;
+        dot_mark_ = 0;
+    }
+    // O dot em curso ainda usa o estado antigo.
+    const uint16_t dot = uint16_t(std::min<int>(h / 4 + 1, kLineDots));
+    if (dot > dot_mark_) {
+        std::memset(dot_on_ + dot_mark_, on, dot - dot_mark_);
+        dot_mark_ = dot;
+    }
+}
+
+void Ppu::write(uint16_t reg, uint8_t value, uint16_t h, uint16_t v) {
     switch (reg & 0x3F) {
     case 0x00:
+        track_blank(h, v);
         // Sair do forced blank na primeira linha do vblank recarrega a OAM.
         if ((r.inidisp & 0x80) && !(value & 0x80) && v == vdisp_end) r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);
         r.inidisp = value;
         break;
-    case 0x01: r.obsel = value; break;
+    case 0x01:
+        // Numa linha que avalia sprites para a seguinte (0 ate a penultima
+        // visivel), a escrita depois do dot 255 ja nao entra nessa avaliacao.
+        if (v + 1u >= vdisp_end || h / 4 < 256) obsel_eval_ = value;
+        else if (obsel_split_line_ != v) {
+            obsel_old_ = r.obsel;
+            obsel_split_line_ = v;
+            obsel_split_dot_ = uint16_t(h / 4);
+        }
+        r.obsel = value;
+        break;
     case 0x02:
         r.oamadd = uint16_t((r.oamadd & 0xFF00) | value);
         r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);
@@ -132,6 +161,22 @@ void Ppu::write(uint16_t reg, uint8_t value, uint16_t /*h*/, uint16_t v) {
         r.oamaddr = uint16_t((r.oamadd & 0x1FF) << 1);
         break;
     case 0x04: {
+        if (!forced_blank() && v < vdisp_end) {
+            // Durante a renderizacao a OAM esta com a PPU: a escrita cai no
+            // sprite que ela esta lendo (o avaliado, 2 dots por sprite, ate o
+            // dot 255; depois o buscado) e grava tambem o byte da tabela alta
+            // dessa linha da OAM. OAMADDR avanca do mesmo jeito.
+            const uint16_t a = h <= 1020 ? uint16_t(((obj_first_ + std::min(127, h / 8)) & 127) << 2)
+                                         : uint16_t(obj_last_ << 2);
+            if (!(a & 1)) r.oam_latch = value;
+            else {
+                m.oam[a - 1] = r.oam_latch;
+                m.oam[a] = value;
+            }
+            m.oam[0x200 | ((a & 0x1F0) >> 4)] = value;
+            r.oamaddr = uint16_t((r.oamaddr + 1) & 0x3FF);
+            break;
+        }
         const uint16_t a = r.oamaddr & 0x3FF;
         if (a >= 0x200) {
             m.oam[0x200 | (a & 0x1F)] = value;
@@ -210,7 +255,8 @@ void Ppu::write(uint16_t reg, uint8_t value, uint16_t /*h*/, uint16_t v) {
         if (!(r.cgaddr & 1)) {
             r.cg_latch = value;
         } else {
-            m.cgram[(r.cgaddr >> 1) & 0xFF] = uint16_t(r.cg_latch | ((value & 0x7F) << 8));
+            const unsigned a = cgram_access(h, v) ? ((r.cgaddr >> 1) & 0xFF) : cg_internal_;
+            m.cgram[a] = uint16_t(r.cg_latch | ((value & 0x7F) << 8));
         }
         r.cgaddr = uint16_t((r.cgaddr + 1) & 0x1FF);
         break;

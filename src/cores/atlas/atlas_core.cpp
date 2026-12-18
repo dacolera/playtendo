@@ -20,8 +20,9 @@ constexpr uint8_t kDmaOff[8][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 0, 0, 0}, {0,
 // Lagoon). Sem atraso, o NMI pode ser atendido entre o LDA e o BPL do laco,
 // o handler le $4210 e limpa o flag, e o laco nunca sai. Com 16 clocks ou
 // mais, os dois funcionam em qualquer fase do laco.
-constexpr unsigned kNmiAt = 2, kNmiDelay = 16, kNmiLineAt = kNmiAt + kNmiDelay;
-constexpr unsigned kRefreshAt = 536, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
+constexpr unsigned kResetClocks = 186;
+constexpr unsigned kNmiAt = 2, kNmiDelay = 4, kNmiLineAt = kNmiAt + kNmiDelay;
+constexpr unsigned kRefreshAt = 538, kRefreshLen = 40, kHdmaAt = 1104, kHdmaInitAt = 12;
 constexpr unsigned kAutoJoyLen = 4224;
 constexpr int kPpuLead = 16;
 constexpr int64_t kSmpHz = 1024000, kMasterHzNtsc = 21477272, kMasterHzPal = 21281370;
@@ -175,7 +176,7 @@ void AtlasCore::reset(bool hard_reset) {
         sys_.hdmaen = 0;
         sys_.memsel = 0;
         sys_.wrio = 0xFF;
-        sys_.timeup = sys_.rdnmi = sys_.nmi_line = sys_.nmi_pending = 0;
+        sys_.timeup = sys_.irq_cpu = sys_.rdnmi = sys_.nmi_line = sys_.nmi_pending = 0;
         sys_.htime = sys_.vtime = 0x1FF;
         ppu_.reset();
         smp_.reset();
@@ -198,7 +199,13 @@ void AtlasCore::reset(bool hard_reset) {
     sys_.frame_done = 0;
     audio_carry_.clear();
     audio_carry_.reserve(32768);  // sem alocacao em run_frame
+    // A primeira instrucao comeca 186 clocks depois do reset: a sequencia
+    // do 65816 mais o tempo em que a S-CPU segura o reset. Isso fixa a fase
+    // dos ciclos da CPU em relacao ao relogio mestre (e as linhas).
+    const uint64_t t0 = sys_.master;
     cpu_.reset();
+    const uint64_t spent = sys_.master - t0;
+    if (spent < kResetClocks) advance(unsigned(kResetClocks - spent));
 }
 
 AvInfo AtlasCore::av_info() const {
@@ -232,7 +239,7 @@ uint16_t AtlasCore::line_length() const {
 
 uint16_t AtlasCore::line_count() const {
     const uint16_t base = pal_ ? 312 : 262;
-    return uint16_t(base + ((ppu_.interlace() && !sys_.field) ? 1 : 0));
+    return uint16_t(base + ((sys_.frame_interlace && !sys_.field) ? 1 : 0));
 }
 
 // Posicao do disparo da IRQ na linha: HTIME em dots, ou o inicio da linha
@@ -243,7 +250,15 @@ uint16_t AtlasCore::irq_position() const {
     return uint16_t(sys_.htime * 4 + 14);
 }
 
-void AtlasCore::begin_cycle() {
+void AtlasCore::begin_cycle(unsigned speed) {
+    // Transferencias pendentes comecam no segundo inicio de ciclo da CPU
+    // depois do pedido; uma por vez, nesta ordem de prioridade.
+    if (sys_.hdma_pending | sys_.hinit_pending | sys_.dma_pending) {
+        if (sys_.xfer_delay) sys_.xfer_delay = 0;
+        else if (sys_.hdma_pending) { sys_.hdma_pending = 0; xfer_synced(0, speed); }
+        else if (sys_.hinit_pending) { sys_.hinit_pending = 0; xfer_synced(1, speed); }
+        else xfer_synced(2, speed);
+    }
     // Os pedidos valem para a CPU como estavam no inicio do ciclo.
     sys_.nmi_sampled = sys_.nmi_pending;
     sys_.irq_sampled = irq_line();
@@ -258,12 +273,13 @@ void AtlasCore::advance(unsigned clocks) {
         auto consider = [&](unsigned pos) {
             if (pos > sys_.hclock && pos < next) next = uint16_t(pos);
         };
-        consider(kRefreshAt);
+        const unsigned refresh_at = kRefreshAt - sys_.line_phase, hinit_at = kHdmaInitAt + sys_.line_phase;
+        consider(refresh_at);
         consider(kHdmaAt);
-        if (sys_.vcounter == 0) consider(kHdmaInitAt);
+        if (sys_.vcounter == 0) consider(hinit_at);
         if (sys_.vcounter == ppu_.vdisp_end) { consider(kNmiAt); consider(kNmiLineAt); }
         const uint8_t irq_mode = (sys_.nmitimen >> 4) & 3;
-        if (irq_mode) consider(irq_position());
+        if (irq_mode) { consider(irq_position()); consider(irq_position() + 4u); }
         const unsigned step = std::min<unsigned>(clocks, unsigned(next - sys_.hclock));
         sys_.hclock = uint16_t(sys_.hclock + step);
         sys_.master += step;
@@ -277,9 +293,13 @@ void AtlasCore::advance(unsigned clocks) {
         clocks -= step;
         if (sys_.autojoy_left) sys_.autojoy_left = uint16_t(sys_.autojoy_left > step ? sys_.autojoy_left - step : 0);
 
-        if (sys_.hclock == kRefreshAt) clocks += kRefreshLen;  // CPU parada durante o refresh da DRAM
-        if (sys_.hclock == kHdmaAt && sys_.vcounter < ppu_.vdisp_end) hdma_run();
-        if (sys_.hclock == kHdmaInitAt && sys_.vcounter == 0) hdma_init();
+        if (sys_.hclock == refresh_at) clocks += kRefreshLen;  // CPU parada durante o refresh da DRAM
+        // So os canais ligados agora pedem o HDMA da linha. O pedido espera
+        // um ponto de parada (inicio de ciclo da CPU ou fim de um byte do DMA
+        // geral) e comeca no seguinte.
+        if (sys_.hclock == kHdmaAt && sys_.vcounter < ppu_.vdisp_end && sys_.hdmaen)
+            sys_.hdma_pending = sys_.xfer_delay = 1;
+        if (sys_.hclock == hinit_at && sys_.vcounter == 0) sys_.hinit_pending = sys_.xfer_delay = 1;
         if (sys_.hclock == kNmiAt && sys_.vcounter == ppu_.vdisp_end) sys_.rdnmi = 1;
         if (sys_.hclock == kNmiLineAt && sys_.vcounter == ppu_.vdisp_end) {
             const uint8_t line = (sys_.nmitimen & 0x80) ? 1 : 0;
@@ -290,6 +310,9 @@ void AtlasCore::advance(unsigned clocks) {
             const bool fire = irq_mode == 1 || sys_.vcounter == sys_.vtime;
             if (fire) sys_.timeup = 1;
         }
+        // O flag sai do contador um tique (4 clocks) antes de chegar a linha
+        // de IRQ da CPU.
+        if (irq_mode && sys_.hclock == irq_position() + 4u && sys_.timeup) sys_.irq_cpu = 1;
         if (sys_.hclock >= len) new_line();
     }
     if (sa1_on_) sa1_.run(sys_.master);
@@ -300,12 +323,14 @@ void AtlasCore::advance(unsigned clocks) {
 // ciclo H afeta a partir do pixel H/4 - 22 + kPpuLead. Com isso o HDMA
 // (H=1104) ja cai depois do fim da linha, como no console.
 void AtlasCore::ppu_catch_up() {
-    ppu_.render_to(sys_.vcounter, int(sys_.hclock / 4) - 22 + kPpuLead);
+    ppu_.render_to(sys_.vcounter, int((sys_.hclock + xfer_ofs_) / 4) - 22 + kPpuLead);
 }
 
 void AtlasCore::new_line() {
     ppu_.render_to(sys_.vcounter, 256);
     sys_.hclock = 0;
+    sys_.line_phase = uint8_t(sys_.master & 7);
+    if (sys_.vcounter == 0) sys_.frame_interlace = ppu_.interlace() ? 1 : 0;
     sys_.vcounter++;
     if (sys_.vcounter >= line_count()) {
         sys_.vcounter = 0;
@@ -363,22 +388,24 @@ void AtlasCore::autojoy_latch() {
 // ---------------------------------------------------------------- CpuBus
 
 uint8_t AtlasCore::read(uint32_t addr) {
-    begin_cycle();
-    advance(speed(addr));
+    const unsigned sp = speed(addr);
+    begin_cycle(sp);
+    advance(sp);
     const uint8_t v = bus_read(addr);
     sys_.mdr = v;
     return v;
 }
 
 void AtlasCore::write(uint32_t addr, uint8_t value) {
-    begin_cycle();
-    advance(speed(addr));
+    const unsigned sp = speed(addr);
+    begin_cycle(sp);
+    advance(sp);
     sys_.mdr = value;
     bus_write(addr, value);
 }
 
 void AtlasCore::idle() {
-    begin_cycle();
+    begin_cycle(6);
     advance(6);
 }
 
@@ -520,8 +547,12 @@ uint8_t AtlasCore::bbus_read(uint8_t reg) {
 
 void AtlasCore::bbus_write(uint8_t reg, uint8_t value) {
     if (reg < 0x40) {
-        ppu_catch_up();
-        return ppu_.write(reg, value, sys_.hclock, sys_.vcounter);
+        // INIDISP (blank e brilho) atua na saida do pixel, nao na busca dos
+        // tiles: vale a partir do pixel H/4 - 21, sem o adiantamento.
+        const uint16_t h = uint16_t(sys_.hclock + xfer_ofs_);
+        if (reg == 0x00) ppu_.render_to(sys_.vcounter, int(h / 4) - 21);
+        else ppu_catch_up();
+        return ppu_.write(reg, value, h, sys_.vcounter);
     }
     if (reg < 0x80) {
         sync_apu();
@@ -561,14 +592,21 @@ uint8_t AtlasCore::reg_read(uint16_t a) {
     }
     switch (a) {
     case 0x4210: {
+        // O dado e amostrado 4 clocks antes do fim do ciclo: na linha do NMI,
+        // antes de H=2 o flag ainda nao aparece. A CPU segura o flag por 4
+        // clocks depois de liga-lo (H=2 a 5): uma leitura nesse intervalo o
+        // devolve e nao o apaga.
+        const int at = int(sys_.hclock) - 4;
+        const bool nmi_line = sys_.vcounter == ppu_.vdisp_end;
+        if (nmi_line && at < int(kNmiAt)) return uint8_t((sys_.mdr & 0x70) | 0x02);
         const uint8_t v = uint8_t((sys_.rdnmi << 7) | (sys_.mdr & 0x70) | 0x02);
-        sys_.rdnmi = 0;
+        if (!(nmi_line && at < int(kNmiAt) + 4)) sys_.rdnmi = 0;
         update_nmi_line();
         return v;
     }
     case 0x4211: {
         const uint8_t v = uint8_t((sys_.timeup << 7) | (sys_.mdr & 0x7F));
-        sys_.timeup = 0;
+        sys_.timeup = sys_.irq_cpu = 0;
         return v;
     }
     case 0x4212: {
@@ -613,7 +651,7 @@ void AtlasCore::reg_write(uint16_t a, uint8_t v) {
     switch (a) {
     case 0x4200:
         sys_.nmitimen = v;
-        if (!(v & 0x30)) sys_.timeup = 0;
+        if (!(v & 0x30)) sys_.timeup = sys_.irq_cpu = 0;
         update_nmi_line();
         break;
     case 0x4201:
@@ -642,7 +680,10 @@ void AtlasCore::reg_write(uint16_t a, uint8_t v) {
     case 0x4208: sys_.htime = uint16_t((sys_.htime & 0x0FF) | ((v & 1) << 8)); break;
     case 0x4209: sys_.vtime = uint16_t((sys_.vtime & 0x100) | v); break;
     case 0x420A: sys_.vtime = uint16_t((sys_.vtime & 0x0FF) | ((v & 1) << 8)); break;
-    case 0x420B: if (v) run_dma(v); break;
+    case 0x420B:
+        // O DMA comeca depois do proximo ciclo da CPU (ver begin_cycle).
+        if (v) { sys_.dma_pending |= v; sys_.xfer_delay = 1; }
+        break;
     case 0x420C: sys_.hdmaen = v; break;
     case 0x420D: sys_.memsel = v & 1; break;
     default: break;
@@ -671,15 +712,33 @@ void AtlasCore::dma_a_write(uint32_t addr, uint8_t value) {
     if (dma_a_valid(addr)) bus_write(addr, value);
 }
 
-void AtlasCore::run_dma(uint8_t mask) {
-    // Alinha ao proximo multiplo de 8 ciclos e paga o custo de inicio.
-    advance(unsigned((8 - (sys_.master & 7)) & 7));
-    advance(8);
+// Ponto de parada dentro do DMA geral (depois do inicio, do custo de cada
+// canal e de cada byte): um HDMA pedido entra no segundo ponto depois do
+// pedido, sem sincronia, so com os 8 clocks de inicio.
+void AtlasCore::dma_checkpoint() {
+    if (!(sys_.hdma_pending | sys_.hinit_pending)) return;
+    if (sys_.xfer_delay) {
+        sys_.xfer_delay = 0;
+    } else if (sys_.hdma_pending) {
+        sys_.hdma_pending = 0;
+        if (sys_.hdmaen) advance(8 + hdma_run(8));
+    } else {
+        sys_.hinit_pending = 0;
+        const bool on = sys_.hdmaen != 0;
+        const unsigned c = hdma_init();
+        if (on) advance(8 + c);
+    }
+}
+
+unsigned AtlasCore::run_dma(uint8_t mask) {
+    // O alinhamento e o custo de inicio ficam com xfer_synced.
     dma_active_ = mask;
+    dma_checkpoint();
     for (int ch = 0; ch < 8; ++ch) {
         if (!(dma_active_ & (1 << ch))) continue;
         DmaChannel& d = dma_[ch];
         advance(8);
+        dma_checkpoint();
         const uint8_t mode = d.dmap & 7;
         const bool to_a = d.dmap & 0x80;
         const bool fixed = d.dmap & 0x08, dec = d.dmap & 0x10;
@@ -704,13 +763,15 @@ void AtlasCore::run_dma(uint8_t mask) {
             if (!fixed) d.a1t = uint16_t(dec ? d.a1t - 1 : d.a1t + 1);
             ++i;
             d.das--;
+            dma_checkpoint();
         } while (d.das != 0 && (dma_active_ & (1 << ch)));
         dma_active_ &= uint8_t(~(1 << ch));
         if (packed) sdd1_.dma_end(unsigned(ch));
     }
+    return 0;
 }
 
-void AtlasCore::hdma_init() {
+unsigned AtlasCore::hdma_init() {
     // O inicio do quadro zera os flags de todos os canais; so os ligados
     // carregam a tabela e armam a transferencia. Um canal ligado no meio do
     // quadro segue com o que estiver nos seus registradores.
@@ -718,8 +779,8 @@ void AtlasCore::hdma_init() {
         d.hdma_done = 0;
         d.hdma_do = 0;
     }
-    if (!sys_.hdmaen) return;
-    unsigned cost = 18;
+    if (!sys_.hdmaen) return 0;
+    unsigned cost = 0;
     for (int ch = 0; ch < 8; ++ch) {
         DmaChannel& d = dma_[ch];
         if (!(sys_.hdmaen & (1 << ch))) continue;
@@ -727,55 +788,108 @@ void AtlasCore::hdma_init() {
         d.ntrl = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
         cost += 8;
         if (d.dmap & 0x40) {
+            // Com a tabela vazia ($00) so um byte do endereco indireto e lido.
             const uint8_t lo = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
-            const uint8_t hi = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
-            d.das = uint16_t(lo | (hi << 8));
-            cost += 16;
+            cost += 8;
+            if (d.ntrl) {
+                const uint8_t hi = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
+                d.das = uint16_t(lo | (hi << 8));
+                cost += 8;
+            } else {
+                d.das = uint16_t(lo << 8);
+            }
         }
         d.hdma_do = 1;
         if (!d.ntrl) d.hdma_done = 1;
         dma_active_ &= uint8_t(~(1 << ch));
+        sys_.dma_pending &= uint8_t(~(1 << ch));
     }
-    advance(cost);
+    return cost;
 }
 
-void AtlasCore::hdma_run() {
-    if (!sys_.hdmaen) return;
+// Transferencia que para a CPU (0 HDMA da linha, 1 inicializacao do HDMA,
+// 2 DMA geral): a CPU para no inicio de um ciclo, a transferencia espera
+// chegar a um multiplo de 8 clocks desde que ligou (2 a 8 clocks), paga 8 de
+// inicio, e no fim a CPU espera completar um numero inteiro dos seus ciclos
+// contados desde a parada (2 a 8 clocks).
+void AtlasCore::xfer_synced(int kind, unsigned speed) {
+    if (kind == 0 && !sys_.hdmaen) return;
+    if (kind == 1 && !sys_.hdmaen) {
+        hdma_init();
+        return;
+    }
+    const uint64_t start = sys_.master;
+    advance(8 - unsigned(sys_.master & 7));
+    advance(8);
+    if (kind == 0) advance(hdma_run());
+    else if (kind == 1) advance(hdma_init());
+    else {
+        const uint8_t mask = sys_.dma_pending;
+        sys_.dma_pending = 0;
+        run_dma(mask);
+    }
+    const unsigned elapsed = unsigned(sys_.master - start);
+    advance(speed - elapsed % speed);
+}
+
+unsigned AtlasCore::hdma_run(unsigned base) {
+    if (!sys_.hdmaen) return 0;
     unsigned cost = 0;
-    bool any = false;
+    struct Ofs {
+        uint16_t& o;
+        ~Ofs() { o = 0; }
+    } ofs_guard{xfer_ofs_};
+    // Primeiro as transferencias de todos os canais, depois a atualizacao de
+    // cada um. Todo canal ativo le o proximo byte da tabela (o contador novo,
+    // descartado se o atual nao zerou).
     for (int ch = 0; ch < 8; ++ch) {
         DmaChannel& d = dma_[ch];
         if (!(sys_.hdmaen & (1 << ch)) || d.hdma_done) continue;
-        any = true;
-        cost += 8;
         dma_active_ &= uint8_t(~(1 << ch));  // o HDMA no canal encerra o DMA geral dele
+        sys_.dma_pending &= uint8_t(~(1 << ch));
+        if (!d.hdma_do) continue;
         const uint8_t mode = d.dmap & 7;
         const bool indirect = d.dmap & 0x40, to_a = d.dmap & 0x80;
-        if (d.hdma_do) {
-            for (unsigned i = 0; i < kDmaLen[mode]; ++i) {
-                const uint8_t breg = uint8_t(d.bbad + kDmaOff[mode][i]);
-                const uint32_t aaddr = indirect ? ((uint32_t(d.dasb) << 16) | d.das++) : ((uint32_t(d.a1b) << 16) | d.a2a++);
-                if (!to_a) bbus_write(breg, dma_a_read(aaddr));
-                else dma_a_write(aaddr, bbus_read(breg));
-                cost += 8;
-            }
+        for (unsigned i = 0; i < kDmaLen[mode]; ++i) {
+            const uint8_t breg = uint8_t(d.bbad + kDmaOff[mode][i]);
+            const uint32_t aaddr = indirect ? ((uint32_t(d.dasb) << 16) | d.das++) : ((uint32_t(d.a1b) << 16) | d.a2a++);
+            xfer_ofs_ = uint16_t(base + cost);
+            if (!to_a) bbus_write(breg, dma_a_read(aaddr));
+            else dma_a_write(aaddr, bbus_read(breg));
+            cost += 8;
         }
+    }
+    int last = -1;
+    for (int ch = 0; ch < 8; ++ch)
+        if ((sys_.hdmaen & (1 << ch)) && !dma_[ch].hdma_done) last = ch;
+    for (int ch = 0; ch < 8; ++ch) {
+        DmaChannel& d = dma_[ch];
+        if (!(sys_.hdmaen & (1 << ch)) || d.hdma_done) continue;
+        const bool indirect = d.dmap & 0x40;
         d.ntrl--;
         d.hdma_do = (d.ntrl & 0x80) ? 1 : 0;
+        const uint8_t next = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a);
+        cost += 8;
         if (!(d.ntrl & 0x7F)) {
-            d.ntrl = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
-            cost += 8;
+            d.ntrl = next;
+            d.a2a++;
             if (indirect) {
-                const uint8_t lo = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
-                const uint8_t hi = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
-                d.das = uint16_t(lo | (hi << 8));
-                cost += 16;
+                if (!d.ntrl && ch == last) {
+                    // Fim da tabela no ultimo canal ativo: so o byte alto e lido.
+                    d.das = uint16_t(dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++) << 8);
+                    cost += 8;
+                } else {
+                    const uint8_t lo = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
+                    const uint8_t hi = dma_a_read((uint32_t(d.a1b) << 16) | d.a2a++);
+                    d.das = uint16_t(lo | (hi << 8));
+                    cost += 16;
+                }
             }
             if (!d.ntrl) d.hdma_done = 1;
             d.hdma_do = 1;
         }
     }
-    if (any) advance(cost + 18);
+    return cost;
 }
 
 // ---------------------------------------------------------------- APU

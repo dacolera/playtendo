@@ -127,13 +127,31 @@ def ours(system, build, work):
     print("nosso core: %d jobs" % len(meta["jobs"]))
 
 
+def mesen_no_frameskip(home):
+    """Em velocidade maxima (o --testRunner) o Mesen2 deixa de desenhar os
+    quadros do SNES que chegam menos de 10 ms depois do ultimo desenhado: a
+    tela lida no quadro N pode ser de um quadro anterior, e qual depende do
+    relogio. Com DisableFrameSkipping todo quadro e desenhado."""
+    path = os.path.join(BENCH, home, ".config", "Mesen2", "settings.json")
+    if not os.path.exists(path):
+        print("aviso: %s nao existe; rode o Mesen2 uma vez e repita" % path)
+        return
+    d = json.load(open(path))
+    snes = d.setdefault("Snes", {})
+    if snes.get("DisableFrameSkipping") is not True:
+        snes["DisableFrameSkipping"] = True
+        json.dump(d, open(path, "w"), indent=2)
+
+
 def mesen(work):
     work = os.path.abspath(work)
     rel = os.path.relpath(work, "/media/dacolera/GAMES/playtendo-work")
+    home = os.environ.get("MESEN_HOME", "mesen2home")
+    mesen_no_frameskip(home)
     cmd = ["docker", "run", "--rm", "--network", "none",
            "-v", "/media/dacolera/GAMES/playtendo-work:/w",
            "-v", HERE + ":/bench:ro",
-           "-e", "HOME=/w/bench/" + os.environ.get("MESEN_HOME", "mesen2home"), IMAGE,
+           "-e", "HOME=/w/bench/" + home, IMAGE,
            "/bench/mesen_runner.sh", "/w/bench/mesen2/Mesen", "/w/" + rel]
     subprocess.run(cmd, check=False)
 

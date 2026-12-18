@@ -74,6 +74,7 @@ void Ppu::frame_start() {
     frame_hires_ = false;
     frame_interlace_ = interlace();
     cur_line_ = 0xFFFF;
+    dot_line_ = 0xFFFF;  // mascara de dots vale so para o quadro em curso
     mosaic_y0_ = 1;
 }
 
@@ -99,23 +100,51 @@ void Ppu::begin_line(uint16_t line) {
     // termina com o tamanho que tinha antes de uma troca.
     const int size = (r.mosaic >> 4) + 1;
     if (line == 1 || line - mosaic_y0_ >= size) mosaic_y0_ = line;
+    const uint8_t on = !forced_blank();
+    if (dot_line_ == line - 1) {
+        std::memcpy(prev_on_, dot_on_, dot_mark_);
+        std::memset(prev_on_ + dot_mark_, on, kLineDots - dot_mark_);
+    } else {
+        std::memset(prev_on_, on, kLineDots);
+    }
     evaluate_sprites(line);
 }
 
 void Ppu::evaluate_sprites(uint16_t line) {
     for (auto& o : obj_line_) o.on = 0;
-    const uint8_t sz = r.obsel >> 5;
+    const uint8_t sz_eval = obsel_eval_ >> 5, sz = r.obsel >> 5;
+    obsel_eval_ = r.obsel;
     const bool obj_interlace = r.setini & 0x02;
     const uint16_t first = (r.oamadd & 0x8000) ? uint16_t((r.oamadd >> 1) & 0x7F) : 0;
 
     // Varredura de alcance: ate 32 sprites, do mais prioritario em diante.
+    // Dots 0-255 da linha anterior: no par a PPU le o sprite, no impar testa
+    // o alcance e passa ao proximo. No forced blank nada acontece (a varredura
+    // retoma do mesmo sprite); se a tela liga num dot impar, o teste usa o que
+    // ficou lido de antes e o sprite da vez fica de fora.
+    uint8_t order[128];
+    int evaluated = 0, idx = 0;
+    bool fetched = false;
+    for (int d = 0; d < 256; ++d) {
+        if (!prev_on_[d]) {
+            fetched = false;
+            continue;
+        }
+        if (!(d & 1)) {
+            fetched = true;
+        } else {
+            if (fetched) order[evaluated++] = uint8_t(idx);
+            idx = (idx + 1) & 127;
+            fetched = false;
+        }
+    }
     uint8_t list[32];
     int count = 0;
-    for (int i = 0; i < 128; ++i) {
-        const int n = (first + i) & 127;
+    for (int i = 0; i < evaluated; ++i) {
+        const int n = (first + order[i]) & 127;
         const uint8_t* e = &m.oam[n * 4];
         const uint8_t hi = uint8_t(m.oam[512 + (n >> 2)] >> ((n & 3) * 2));
-        const int w = kObjSize[sz][hi >> 1 & 1][0], h = kObjSize[sz][hi >> 1 & 1][1];
+        const int w = kObjSize[sz_eval][hi >> 1 & 1][0], h = kObjSize[sz_eval][hi >> 1 & 1][1];
         int x = e[0] | ((hi & 1) << 8);
         if (x >= 256) x -= 512;
         const int vis_h = obj_interlace ? h / 2 : h;
@@ -128,10 +157,12 @@ void Ppu::evaluate_sprites(uint16_t line) {
         }
         list[count++] = uint8_t(n);
     }
+    obj_first_ = uint8_t(first);
+    obj_last_ = count ? list[count - 1] : 0;
 
     // Busca de tiles: da ultima para a primeira da lista, 34 faixas no maximo.
-    const uint16_t base = uint16_t((r.obsel & 7) << 13);
-    const uint16_t second = uint16_t((((r.obsel >> 3) & 3) + 1) << 12);
+    const bool split = obsel_split_line_ == line - 1;
+    obsel_split_line_ = 0xFFFF;
     int slivers = 0;
     for (int k = count - 1; k >= 0; --k) {
         const int n = list[k];
@@ -153,8 +184,13 @@ void Ppu::evaluate_sprites(uint16_t line) {
                 r.time_over = 1;
                 return;
             }
+            const int fetch_dot = 273 + 2 * slivers;  // segundo ciclo da busca
+            // O endereco do sliver sai no dot 271 + 2s, com o OBSEL de entao.
+            const uint8_t os = (split && 271 + 2 * slivers <= obsel_split_dot_) ? obsel_old_ : r.obsel;
+            const uint16_t base = uint16_t((os & 7) << 13);
+            const uint16_t second = uint16_t((((os >> 3) & 3) + 1) << 12);
             ++slivers;
-            if (x == -256) continue;
+            if (x == -256 || !prev_on_[std::min(fetch_dot, kLineDots - 1)]) continue;
             const int col = (attr & 0x40) ? (w / 8 - 1 - t) : t;
             const uint16_t name = uint16_t((tile & 0x100) | ((((tile >> 4) + (row >> 3)) & 15) << 4) |
                                            (((tile & 15) + col) & 15));
@@ -221,9 +257,18 @@ Ppu::Pixel Ppu::bg_pixel(int bg, int hx, bool hires) const {
         }
     }
 
+    // A coluna de tiles c e buscada nos dots 8c a 8c+7; buscada com a tela
+    // desligada, ela repete os dados da ultima busca.
+    int line = cur_line_;
+    {
+        const int col = (fx + (hofs & 7)) >> 3;
+        if (dot_on(col * 8)) fetch_line_[bg][col] = cur_line_;
+        else if (!fetch_line_[bg][col]) return {0, 0, 0};
+        else line = fetch_line_[bg][col];
+    }
     const bool mosaic = (r.mosaic >> bg) & 1;
     const int msize = (r.mosaic >> 4) + 1;
-    int sx = hx, line = cur_line_;
+    int sx = hx;
     if (mosaic) {
         const int bx = fx - fx % msize;
         sx = hires ? bx * 2 : bx;
@@ -333,10 +378,12 @@ void Ppu::render_to(uint16_t line, int x_end) {
 
     auto to_rgb = [&](uint16_t c) -> uint32_t {
         if (blank) return 0;
-        // Brilho mestre: 0 apaga a tela, N de 1 a 15 multiplica por (N+1)/16.
-        // E aplicado sobre o canal ja em 8 bits: a saida do console e
-        // analogica, entao o brilho gera tons entre os 32 niveis do BGR555.
-        auto ch = [&](unsigned v) { return bright ? (((v << 3) | (v >> 2)) * (bright + 1) + 8) / 16 : 0u; };
+        // Brilho mestre: cada canal de 5 bits vai a N/15 do valor, truncando,
+        // antes da expansao para 8 bits (0 apaga, 15 mantem).
+        auto ch = [&](unsigned v) {
+            const unsigned b = v * bright / 15;
+            return (b << 3) | (b >> 2);
+        };
         return (ch(c & 31) << 16) | (ch((c >> 5) & 31) << 8) | ch((c >> 10) & 31);
     };
 
@@ -385,6 +432,7 @@ void Ppu::render_to(uint16_t line, int x_end) {
 
         // Tela principal com as camadas da coluna mh e sub com as da coluna sh
         // (iguais fora do modo 5/6).
+        const bool hires_mix = true_hires || hires;
         auto compose = [&](int mh, int sh, uint32_t& main_out, uint32_t& sub_out) {
             int ml, sl;
             uint16_t mc = m.cgram[0], sc = r.coldata;
@@ -419,7 +467,28 @@ void Ppu::render_to(uint16_t line, int x_end) {
                 res = uint16_t(rr | (gg << 5) | (bb << 10));
             }
             main_out = to_rgb(res);
-            sub_out = to_rgb(sub_display);
+            if (hires_mix) {
+                // A metade da subtela passa pelo mesmo color math, tendo como
+                // segundo operando o pixel principal anterior.
+                uint16_t a = clip_black ? 0 : sub_display;
+                if (allowed && (x == 0 ? layer_math : hires_prev_math_)) {
+                    const bool use_prev = (r.cgwsel & 0x02) && !sub_backdrop;
+                    const uint16_t b = use_prev ? (x == 0 ? uint16_t(0) : hires_prev_main_) : r.coldata;
+                    const bool halve = (r.cgadsub & 0x40) && !clip_black && ((r.cgwsel & 0x02) ? !sub_backdrop : true);
+                    auto op = [&](unsigned p, unsigned q) -> unsigned {
+                        int v = (r.cgadsub & 0x80) ? int(p) - int(q) : int(p + q);
+                        if (halve) v >>= 1;
+                        return unsigned(std::clamp(v, 0, 31));
+                    };
+                    a = uint16_t(op(a & 31, b & 31) | (op((a >> 5) & 31, (b >> 5) & 31) << 5) |
+                                 (op((a >> 10) & 31, (b >> 10) & 31) << 10));
+                }
+                hires_prev_main_ = res;
+                hires_prev_math_ = layer_math;
+                sub_out = to_rgb(a);
+            } else {
+                sub_out = to_rgb(sub_display);
+            }
         };
 
         uint32_t m0, s0;

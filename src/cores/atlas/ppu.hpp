@@ -86,6 +86,12 @@ private:
 
     uint16_t vram_translate(uint16_t a) const;
     bool vram_access(uint16_t v) const { return forced_blank() || v >= vdisp_end; }
+    // Fora do vblank, do blank forcado, da linha 0 e do hblank (H < 88 ou
+    // H >= 1096) a CGRAM esta com a PPU: o acesso da CPU cai no endereco que
+    // a PPU esta lendo, nao em CGADD (que avanca do mesmo jeito).
+    bool cgram_access(uint16_t h, uint16_t v) const {
+        return forced_blank() || v == 0 || v >= vdisp_end || h < 88 || h >= 1096;
+    }
     void vram_prefetch() { r.vlatch = m.vram[vram_translate(r.vaddr) & 0x7FFF]; }
     uint16_t vram_step() const;
     bool pal_ = false;
@@ -95,6 +101,34 @@ private:
     struct ObjPixel { uint16_t color; uint8_t prio; uint8_t math; uint8_t on; };
     ObjPixel obj_line_[256] = {};
     uint16_t cur_line_ = 0xFFFF, mosaic_y0_ = 1;
+    uint8_t cg_internal_ = 0;  // ultimo endereco da CGRAM lido pela PPU
+    // Sprites da linha em renderizacao: o primeiro avaliado (rotacao de
+    // prioridade) e o ultimo encontrado (o primeiro buscado depois do dot 255).
+    uint8_t obj_first_ = 0, obj_last_ = 0;
+    // Pixel principal anterior (ja com color math) e se ele aceitava color
+    // math: no hires o pixel da subtela e misturado com ele.
+    // Dots da linha em que a tela estava ligada: a avaliacao de sprites
+    // (dots 0-255) e a busca dos tiles deles (272-339) da linha seguinte
+    // param durante o forced blank.
+    static constexpr int kLineDots = 342;
+    uint8_t dot_on_[kLineDots] = {}, prev_on_[kLineDots] = {};
+    uint16_t dot_line_ = 0xFFFF, dot_mark_ = 0;
+    void track_blank(uint16_t h, uint16_t v);
+    bool dot_on(int d) const {
+        return (dot_line_ == cur_line_ && d < dot_mark_) ? dot_on_[d] != 0 : !forced_blank();
+    }
+    // Linha da ultima busca de cada coluna de tiles por BG: no forced blank a
+    // busca nao acontece e a coluna mostra o que ficou da busca anterior.
+    mutable uint16_t fetch_line_[4][33] = {};
+    // OBSEL visto pela avaliacao de alcance (dots 0-255 da linha anterior,
+    // antes do HDMA dela); a busca dos tiles usa o valor atual.
+    uint8_t obsel_eval_ = 0;
+    // Escrita em OBSEL durante a busca dos tiles (dots 270-339): ate o dot
+    // dela a busca usa o valor antigo.
+    uint8_t obsel_old_ = 0;
+    uint16_t obsel_split_line_ = 0xFFFF, obsel_split_dot_ = 0;
+    uint16_t hires_prev_main_ = 0;
+    uint8_t hires_prev_math_ = 0;
     int render_x_ = 0;
     bool frame_hires_ = false, frame_interlace_ = false;
     std::vector<uint32_t> fb_ = std::vector<uint32_t>(512 * 478, 0);
