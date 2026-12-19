@@ -9,7 +9,10 @@
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
 //   --hash       imprime o CRC32 da imagem do VI no fim
-//   --time       imprime o tempo de CPU da thread da emulacao e o de relogio
+//   --time       imprime o tempo de CPU da thread da emulacao e o de relogio,
+//                fps e o tempo de cada quadro (media, p50, p99, maximo)
+//   --frametimes ARQ grava o tempo de cada quadro (ms, um por linha)
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <cstdlib>
@@ -42,10 +45,11 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
+    std::string frametimes_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true;
     int rdp_threads = -1;
     std::string png, fb_path;
@@ -69,6 +73,7 @@ int main(int argc, char** argv) {
         } else if (a == "--regs") regs = true;
         else if (a == "--hash") hash = true;
         else if (a == "--time") timing = true;
+        else if (a == "--frametimes" && i + 1 < argc) { frametimes_path = argv[++i]; timing = true; }
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
@@ -98,13 +103,39 @@ int main(int argc, char** argv) {
     timespec c0{}, w0{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
     clock_gettime(CLOCK_MONOTONIC, &w0);
-    for (uint64_t i = 0; i < frames; ++i) core.run_frame(in, true);
+    auto secs = [](const timespec& a, const timespec& b) { return double(b.tv_sec - a.tv_sec) + 1e-9 * double(b.tv_nsec - a.tv_nsec); };
+    std::vector<double> ft;  // ms por quadro (relogio)
+    if (timing) ft.reserve(frames);
+    timespec prev = w0;
+    for (uint64_t i = 0; i < frames; ++i) {
+        core.run_frame(in, true);
+        if (timing) {
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            ft.push_back(1000.0 * secs(prev, now));
+            prev = now;
+        }
+    }
     if (timing) {
         timespec c1{}, w1{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
         clock_gettime(CLOCK_MONOTONIC, &w1);
-        auto secs = [](const timespec& a, const timespec& b) { return double(b.tv_sec - a.tv_sec) + 1e-9 * double(b.tv_nsec - a.tv_nsec); };
         std::printf("TIME main_cpu=%.3f wall=%.3f\n", secs(c0, c1), secs(w0, w1));
+        if (!ft.empty()) {
+            double sum = 0;
+            for (double v : ft) sum += v;
+            std::vector<double> sorted = ft;
+            std::sort(sorted.begin(), sorted.end());
+            auto pct = [&](double p) { return sorted[std::min(sorted.size() - 1, size_t(p * double(sorted.size())))]; };
+            std::printf("FPS %.2f\n", double(ft.size()) / secs(w0, w1));
+            std::printf("FRAMETIME avg %.3f p50 %.3f p99 %.3f max %.3f ms\n", sum / double(ft.size()), pct(0.5), pct(0.99), sorted.back());
+        }
+        if (!frametimes_path.empty()) {
+            if (FILE* f = std::fopen(frametimes_path.c_str(), "w")) {
+                for (double v : ft) std::fprintf(f, "%.4f\n", v);
+                std::fclose(f);
+            }
+        }
     }
 
     std::printf("PANDORA cic=%s instr=%llu pc=%08X sp_running=%d\n", cic_name(core.cic()),
