@@ -122,6 +122,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
         const uint32_t op = uint32_t(s.cmd[0] >> 56) & 0x3F;
         if (s.cmd_len >= cmd_words(op)) {
             if (async) {
+                ++cmd_seq_;
                 pre_command(s.cmd, op);
                 batch_.insert(batch_.end(), s.cmd, s.cmd + s.cmd_len);
                 irq |= op == 0x29;  // SYNC_FULL
@@ -1260,6 +1261,9 @@ void Rdp::set_async(bool on, uint8_t* ld_marks, uint8_t* st_marks, uint32_t page
     ld_marks_ = ld_marks;
     st_marks_ = st_marks;
     mark_pages_ = pages;
+    wseq_.assign(pages, 0);
+    cmd_seq_ = exec_seq_ = 0;
+    done_seq_.store(0, std::memory_order_relaxed);
     marked_ = false;
     marked_list_.clear();
     refresh_pre();
@@ -1285,6 +1289,12 @@ void Rdp::async_loop() {
             const uint32_t op = uint32_t(work_[i] >> 56) & 0x3F;
             execute(&work_[i], op);
             i += cmd_words(op);
+            // Progresso por comando, para quem espera so um bloco (sync_load).
+            done_seq_.store(++exec_seq_, std::memory_order_seq_cst);
+            if (waiting_.load(std::memory_order_seq_cst)) {
+                { std::lock_guard<std::mutex> lk(qm_); }
+                done_cv_.notify_all();
+            }
         }
         done_.fetch_add(work_.size(), std::memory_order_release);
         work_.clear();
@@ -1296,6 +1306,26 @@ void Rdp::async_loop() {
 }
 
 // Espera a fila acabar (girando um pouco, depois dormindo) e limpa as marcas.
+void Rdp::sync_load(uint32_t block) {
+    if (!marked_ || block >= mark_pages_ || !ld_marks_[block]) return;
+    const uint32_t target = wseq_[block];
+    auto reached = [&] { return int32_t(done_seq_.load(std::memory_order_acquire) - target) >= 0; };
+    if (!reached()) {
+        for (int spin = 0; spin < (1 << 12) && !reached(); ++spin) {
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        if (!reached()) {
+            waiting_.store(true, std::memory_order_seq_cst);
+            std::unique_lock<std::mutex> lk(qm_);
+            done_cv_.wait(lk, reached);
+            waiting_.store(false, std::memory_order_relaxed);
+        }
+    }
+    ld_marks_[block] = 0;  // nada pendente escreve mais ali
+}
+
 void Rdp::sync_slow() {
     if (done_.load(std::memory_order_acquire) != submitted_) {
         for (int spin = 0; spin < (1 << 12) && done_.load(std::memory_order_acquire) != submitted_; ++spin) {
@@ -1328,9 +1358,8 @@ void Rdp::sync_slow() {
 }
 
 // Marca os blocos de 64 bytes de [lo, hi) (enderecos de 24 bits do RDP, que dao a volta).
-void Rdp::mark(uint64_t lo, uint64_t hi, bool written) {
-    if (hi <= lo) return;
-    uint32_t p0, p1;
+bool Rdp::mark_blocks(uint64_t lo, uint64_t hi, uint32_t& p0, uint32_t& p1) const {
+    if (hi <= lo) return false;
     if (hi - lo >= 0x1000000 || (lo >> 24) != ((hi - 1) >> 24)) {
         p0 = 0;
         p1 = mark_pages_;
@@ -1339,9 +1368,17 @@ void Rdp::mark(uint64_t lo, uint64_t hi, bool written) {
         p1 = (uint32_t((hi - 1) & 0xFFFFFF) >> kMarkShift) + 1;
         if (p1 > mark_pages_) p1 = mark_pages_;
     }
-    if (p0 >= p1) return;
+    return p0 < p1;
+}
+
+void Rdp::mark(uint64_t lo, uint64_t hi, bool written) {
+    uint32_t p0, p1;
+    if (!mark_blocks(lo, hi, p0, p1)) return;
     std::memset(st_marks_ + p0, 1, p1 - p0);
-    if (written) std::memset(ld_marks_ + p0, 1, p1 - p0);
+    if (written) {
+        std::memset(ld_marks_ + p0, 1, p1 - p0);
+        mark_writer(p0, p1);
+    }
     if (marked_list_.size() <= 256) marked_list_.emplace_back(p0, p1);
     marked_ = true;
 }
@@ -1404,7 +1441,11 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         const uint64_t bpp = p.ci_size == 3 ? 4 : 2;
         auto put = [&](uint64_t base, uint64_t b, uint64_t (&range)[2]) {
             const uint64_t lo = base + uint64_t(y0) * w * b, hi = base + uint64_t(y1 + 1) * w * b;
-            if (lo >= range[0] && hi <= range[1]) return;  // ja marcado
+            if (lo >= range[0] && hi <= range[1]) {  // ja marcado: so o ultimo escritor muda
+                uint32_t p0, p1;
+                if (mark_blocks(lo, hi, p0, p1)) mark_writer(p0, p1);
+                return;
+            }
             mark(lo, hi, true);
             if (hi >= range[0] && lo <= range[1]) {
                 range[0] = std::min(range[0], lo);

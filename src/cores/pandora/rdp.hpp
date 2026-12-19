@@ -75,6 +75,9 @@ public:
     void sync() {
         if (marked_ || done_.load(std::memory_order_acquire) != submitted_) sync_slow();
     }
+    // A CPU vai ler o bloco de 64 bytes `block` (marcado em ld_marks): espera
+    // so o ultimo comando pendente que escreve nele, nao a fila inteira.
+    void sync_load(uint32_t block);
     // Depois de trocar s por fora (savestate): o acompanhamento recomeca dele.
     void state_changed() { sync(); refresh_pre(); }
     ~Rdp();
@@ -159,6 +162,8 @@ private:
     };
     void pre_command(const uint64_t* w, uint32_t op);
     void mark(uint64_t lo, uint64_t hi, bool written);
+    bool mark_blocks(uint64_t lo, uint64_t hi, uint32_t& p0, uint32_t& p1) const;
+    void mark_writer(uint32_t p0, uint32_t p1) { std::fill(wseq_.begin() + p0, wseq_.begin() + p1, cmd_seq_); }
     bool marked_range(uint32_t lo, uint32_t hi) const;
     void sync_slow();
     void refresh_pre();
@@ -175,6 +180,11 @@ private:
     std::condition_variable qcv_, done_cv_;
     uint64_t submitted_ = 0;           // palavras enviadas (so a thread principal)
     std::atomic<uint64_t> done_{0};    // palavras executadas
+    // Comandos numerados na ordem da fila (com volta em 32 bits): o ultimo que
+    // escreve em cada bloco marcado e quantos a thread do RDP ja terminou.
+    std::vector<uint32_t> wseq_;
+    uint32_t cmd_seq_ = 0, exec_seq_ = 0;
+    std::atomic<uint32_t> done_seq_{0};
     std::atomic<bool> waiting_{false};
     bool stop_ = false;
     std::unique_ptr<WorkerPool> pool_;
