@@ -1,6 +1,7 @@
 #include "pandora_core.hpp"
 #include "save_db.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cstring>
 #include <thread>
@@ -392,6 +393,20 @@ void PandoraCore::render_field() {
     const bool aa_on = ((vi_.ctrl >> 8) & 3) <= 1;
     const bool divot_on = aa_on && (vi_.ctrl & 0x10);
     const bool dither_on = vi_.ctrl & 0x10000;
+    // Gamma (bit 3) e gamma dither (bit 2) no fim de tudo: cada canal vira
+    // 2 * raiz inteira de (c * 64), com ruido de 6 bits somado antes da raiz
+    // quando os dois estao ligados; so o dither soma 0 ou 1 abaixo de 255.
+    const uint32_t gamma_mode = (vi_.ctrl >> 2) & 3;
+    static const std::array<uint8_t, 16384> gamma_tab = [] {
+        std::array<uint8_t, 16384> t{};
+        uint32_t r = 0;
+        for (uint32_t i = 0; i < t.size(); ++i) {
+            while ((r + 1) * (r + 1) <= i) ++r;
+            t[i] = uint8_t(2 * r);
+        }
+        return t;
+    }();
+    const uint32_t noise_seed = uint32_t(sys_.now) ^ uint32_t(sys_.now >> 32);
     const uint8_t* hid = rdp_.hidden();
     const uint32_t src_rows = uint32_t(std::min<uint64_t>(((uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10) + 3,
                                                           fb_w ? (rdram_.size() - std::min<size_t>(origin, rdram_.size())) / (uint64_t(fb_w) * bpp) : 0));
@@ -519,6 +534,22 @@ void PandoraCore::render_field() {
             }
             const uint32_t xfrac = lerp ? (sx >> 5) & 31 : 0;
             out[x] = xfrac ? mix(c0, c1, xfrac) : c0;
+        }
+        if (gamma_mode) {
+            for (uint32_t x = 0; x < w; ++x) {
+                // Ruido por pixel sem estado compartilhado (as linhas rodam em paralelo).
+                uint32_t n = (uint32_t(yi) * 0x85EBCA6Bu) ^ (x * 0xC2B2AE35u) ^ noise_seed;
+                n ^= n >> 15; n *= 0x2C1B3C6Du; n ^= n >> 12;
+                uint32_t c = out[x], r = 0;
+                for (int sh = 16; sh >= 0; sh -= 8, n >>= 6) {
+                    uint32_t v = (c >> sh) & 0xFF;
+                    if (gamma_mode == 3) v = gamma_tab[v * 64 + (n & 63)];
+                    else if (gamma_mode == 2) v = gamma_tab[v * 64];
+                    else if (v < 255) v += n & 1;
+                    r |= v << sh;
+                }
+                out[x] = r;
+            }
         }
     });
 }
