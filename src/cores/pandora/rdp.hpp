@@ -136,7 +136,7 @@ private:
         uint32_t ci_addr, ci_width, zi_addr, prim_z, prim_dz;
         uint8_t m1a[2], m1b[2], m2a[2], m2b[2];  // entradas do blender por ciclo
         bool aa, cvg_x_alpha, alpha_cvg_sel, alpha_cmp, alpha_rand, z_prim, zcmp, zupd, image_read, color_on_cvg, force;
-        uint8_t zmode, cvg_dest, dither;
+        uint8_t zmode, cvg_dest, dither, alpha_dither;
     };
     PixMode mode_{};
 
