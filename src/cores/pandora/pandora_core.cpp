@@ -210,6 +210,7 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
     render_ = render_video;
     audio_.clear();
     sys_.frame_done = 0;
+    cpu_.new_frame();
     // Limite de seguranca: dois quadros sem vsync (VI desligado conta linhas igual).
     const uint64_t limit = sys_.now + uint64_t(vi_line_cycles()) * vi_lines() * 2 + 1;
     while (!sys_.frame_done && sys_.now < limit) {

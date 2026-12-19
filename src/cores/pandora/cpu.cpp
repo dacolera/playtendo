@@ -95,6 +95,10 @@ Cpu::~Cpu() = default;
 
 void Cpu::set_jit_enabled(bool on) { jit_on_ = on; }
 
+void Cpu::new_frame() {
+    if (jit_) jit_->new_frame();
+}
+
 void Cpu::jit_flush() {
     if (jit_) jit_->flush();
 }

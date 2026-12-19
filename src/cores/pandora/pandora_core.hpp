@@ -142,8 +142,10 @@ private:
     uint64_t batch_base_ = 0;
     uint32_t batch_synced_ = 0;
     bool in_batch_ = false;
-    Rdp rdp_;
-    std::vector<uint8_t> rom_;
+    // A thread do RDP escreve no objeto dele o tempo todo: linhas de cache
+    // proprias, longe do estado que a thread principal mexe a cada lote.
+    alignas(64) Rdp rdp_;
+    alignas(64) std::vector<uint8_t> rom_;
     std::vector<uint8_t> rdram_;
     std::vector<uint8_t> pif_rom_;
     uint8_t spmem_[0x2000] = {};
