@@ -83,7 +83,7 @@ public:
     void set_rsp_jit(bool on) { rsp_.set_jit_enabled(on); }
     void set_cpu_jit(bool on) { cpu_.set_jit_enabled(on); }
     // Threads auxiliares do RDP (0: so serial); o resultado nao muda.
-    void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); }
+    void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); rdp_async(); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }
@@ -108,6 +108,8 @@ private:
     void rsp_catch_up();
     uint32_t cycles_to_event(uint64_t limit) const;
     void sync_cpu();
+    void rdp_async();
+    void rdp_touch(uint32_t a, uint32_t len, bool write);
     // Janela maxima (ciclos da CPU) que o RSP pode ficar atras da CPU.
     static constexpr uint32_t kRspWindow = 128;
 

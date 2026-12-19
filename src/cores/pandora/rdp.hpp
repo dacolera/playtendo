@@ -3,9 +3,13 @@
 // software. Le a lista de comandos (RDRAM ou DMEM via XBUS) e desenha na RDRAM
 // pixel a pixel: caminhante de arestas com 4 subscanlines, coeficientes de
 // shade/textura/Z, TMEM de 4 KB, combiner, blender, Z-buffer e dither.
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -47,7 +51,7 @@ struct DpRegs;
 class Rdp {
 public:
     void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem) { rdram_ = rdram; rdram_size_ = rdram_size; dmem_ = dmem; }
-    void power_on() { s = RdpState{}; }
+    void power_on() { sync(); s = RdpState{}; refresh_pre(); }
     // Escrita de DP_START/DP_END; devolve true se um SYNC_FULL pediu interrupcao.
     void write_start(DpRegs& r, uint32_t v);
     bool write_end(DpRegs& r, uint32_t v);
@@ -55,8 +59,25 @@ public:
     // Threads auxiliares para os pixels de triangulos grandes (0: so serial).
     // O resultado e o mesmo com qualquer numero de threads.
     void set_threads(unsigned helpers);
+    unsigned threads() const { return threads_; }
+    // Modo assincrono: os comandos completos vao para uma fila que uma thread
+    // propria executa, em ordem, enquanto a CPU e o RSP seguem. A thread
+    // principal marca as paginas da RDRAM que o trabalho pendente le
+    // (st_marks: a CPU nao pode escrever nelas) ou escreve (ld_marks e
+    // st_marks: a CPU nao pode nem ler); quem esbarrar numa marca chama
+    // sync(), que espera a fila acabar e limpa as marcas. O resultado e o
+    // mesmo do modo sincrono.
+    static constexpr uint32_t kMarkShift = 6;  // marcas por bloco de 64 bytes (Cpu::kRdpMarkShift)
+    void set_async(bool on, uint8_t* ld_marks, uint8_t* st_marks, uint32_t pages);
+    void sync() {
+        if (marked_ || done_.load(std::memory_order_acquire) != submitted_) sync_slow();
+    }
+    // Depois de trocar s por fora (savestate): o acompanhamento recomeca dele.
+    void state_changed() { sync(); refresh_pre(); }
+    ~Rdp();
     // Roda fn(y) para y de 0 a rows - 1 nas threads do RDP (linhas
-    // independentes entre si; a ordem nao pode importar).
+    // independentes entre si; a ordem nao pode importar). Nao espera o RDP
+    // assincrono: quem chama confere antes o que vai ler.
     void for_rows(int rows, const std::function<void(int)>& fn);
 
     RdpState s;
@@ -124,6 +145,35 @@ private:
     bool parallel_ok(int y0, int y1) const;
     bool plan_uses_noise() const;
     std::vector<TriRow> rows_;
+
+    // Modo assincrono.
+    struct Pre {  // estado que a thread principal acompanha para as marcas
+        uint32_t ti_size = 0, ti_width = 1, ti_addr = 0;
+        uint32_t ci_size = 0, ci_width = 1, ci_addr = 0, zi_addr = 0;
+        uint32_t sc_yh = 0, sc_yl = 0;
+        uint64_t other_modes = 0;
+        uint64_t ci_range[2] = {~0ull, 0}, zi_range[2] = {~0ull, 0};  // faixas ja marcadas desde o ultimo sync
+    };
+    void pre_command(const uint64_t* w, uint32_t op);
+    void mark(uint64_t lo, uint64_t hi, bool written);
+    bool marked_range(uint32_t lo, uint32_t hi) const;
+    void sync_slow();
+    void refresh_pre();
+    void async_loop();
+    Pre pre_;
+    bool async_ = false, marked_ = false;
+    uint8_t* ld_marks_ = nullptr;
+    uint8_t* st_marks_ = nullptr;
+    uint32_t mark_pages_ = 0;
+    std::vector<uint64_t> batch_, queue_, work_;
+    std::vector<std::pair<uint32_t, uint32_t>> marked_list_;  // faixas marcadas, para limpar so elas
+    std::thread async_thread_;
+    std::mutex qm_;
+    std::condition_variable qcv_, done_cv_;
+    uint64_t submitted_ = 0;           // palavras enviadas (so a thread principal)
+    std::atomic<uint64_t> done_{0};    // palavras executadas
+    std::atomic<bool> waiting_{false};
+    bool stop_ = false;
     std::unique_ptr<WorkerPool> pool_;
     unsigned threads_ = 0;
     void fill_pixel(int x, int y);

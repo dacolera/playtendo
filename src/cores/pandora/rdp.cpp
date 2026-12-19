@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 #include "pandora_core.hpp"
 
@@ -104,6 +105,9 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
     if (r.status & 2) return false;  // congelado
     bool irq = false;
     const bool xbus = r.status & 1;
+    const bool async = async_ && !trace_;
+    // A lista na RDRAM e lida agora: espera se o trabalho pendente escreve ali.
+    if (async && !xbus && r.current < r.end && marked_range(r.current, r.end)) sync_slow();
     while (r.current < r.end) {
         const uint32_t a = r.current;
         uint64_t w;
@@ -117,9 +121,25 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
         s.cmd[s.cmd_len++] = w;
         const uint32_t op = uint32_t(s.cmd[0] >> 56) & 0x3F;
         if (s.cmd_len >= cmd_words(op)) {
-            irq |= execute(s.cmd, op);
+            if (async) {
+                pre_command(s.cmd, op);
+                batch_.insert(batch_.end(), s.cmd, s.cmd + s.cmd_len);
+                irq |= op == 0x29;  // SYNC_FULL
+            } else {
+                irq |= execute(s.cmd, op);
+            }
             s.cmd_len = 0;
         }
+    }
+    if (!batch_.empty()) {
+        submitted_ += batch_.size();
+        {
+            std::lock_guard<std::mutex> lk(qm_);
+            if (queue_.empty()) queue_.swap(batch_);
+            else queue_.insert(queue_.end(), batch_.begin(), batch_.end());
+        }
+        batch_.clear();
+        qcv_.notify_one();
     }
     r.status |= 0x80;            // buffer de comandos pronto
     r.status &= ~0x170u;         // pipe, cmd e tmem livres
@@ -1210,7 +1230,8 @@ bool Rdp::parallel_ok(int y0, int y1) const {
 }
 
 void Rdp::for_rows(int rows, const std::function<void(int)>& fn) {
-    if (!pool_ || rows < 8) {
+    // Com trabalho na fila o pool e da thread do RDP: as linhas ficam aqui.
+    if (!pool_ || rows < 8 || done_.load(std::memory_order_acquire) != submitted_) {
         for (int y = 0; y < rows; ++y) fn(y);
         return;
     }
@@ -1220,7 +1241,190 @@ void Rdp::for_rows(int rows, const std::function<void(int)>& fn) {
     });
 }
 
+// ---------------------------------------------------------------- modo assincrono
+
+Rdp::~Rdp() { set_async(false, nullptr, nullptr, 0); }
+
+void Rdp::set_async(bool on, uint8_t* ld_marks, uint8_t* st_marks, uint32_t pages) {
+    if (async_thread_.joinable()) {
+        sync_slow();
+        {
+            std::lock_guard<std::mutex> lk(qm_);
+            stop_ = true;
+        }
+        qcv_.notify_one();
+        async_thread_.join();
+        stop_ = false;
+    }
+    async_ = on;
+    ld_marks_ = ld_marks;
+    st_marks_ = st_marks;
+    mark_pages_ = pages;
+    marked_ = false;
+    marked_list_.clear();
+    refresh_pre();
+    if (on) async_thread_ = std::thread([this] { async_loop(); });
+}
+
+void Rdp::refresh_pre() {
+    pre_ = Pre{};
+    pre_.ti_size = s.ti_size; pre_.ti_width = s.ti_width; pre_.ti_addr = s.ti_addr;
+    pre_.ci_size = s.ci_size; pre_.ci_width = s.ci_width; pre_.ci_addr = s.ci_addr; pre_.zi_addr = s.zi_addr;
+    pre_.sc_yh = s.sc_yh; pre_.sc_yl = s.sc_yl; pre_.other_modes = s.other_modes;
+}
+
+void Rdp::async_loop() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(qm_);
+            qcv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) return;
+            work_.swap(queue_);
+        }
+        for (size_t i = 0; i < work_.size();) {
+            const uint32_t op = uint32_t(work_[i] >> 56) & 0x3F;
+            execute(&work_[i], op);
+            i += cmd_words(op);
+        }
+        done_.fetch_add(work_.size(), std::memory_order_release);
+        work_.clear();
+        if (waiting_.load(std::memory_order_seq_cst)) {
+            { std::lock_guard<std::mutex> lk(qm_); }
+            done_cv_.notify_all();
+        }
+    }
+}
+
+// Espera a fila acabar (girando um pouco, depois dormindo) e limpa as marcas.
+void Rdp::sync_slow() {
+    if (done_.load(std::memory_order_acquire) != submitted_) {
+        for (int spin = 0; spin < (1 << 12) && done_.load(std::memory_order_acquire) != submitted_; ++spin) {
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        if (done_.load(std::memory_order_acquire) != submitted_) {
+            waiting_.store(true, std::memory_order_seq_cst);
+            std::unique_lock<std::mutex> lk(qm_);
+            done_cv_.wait(lk, [&] { return done_.load(std::memory_order_acquire) == submitted_; });
+            waiting_.store(false, std::memory_order_relaxed);
+        }
+    }
+    if (marked_) {
+        if (marked_list_.size() > 256) {
+            std::memset(ld_marks_, 0, mark_pages_);
+            std::memset(st_marks_, 0, mark_pages_);
+        } else {
+            for (const auto& [p0, p1] : marked_list_) {
+                std::memset(ld_marks_ + p0, 0, p1 - p0);
+                std::memset(st_marks_ + p0, 0, p1 - p0);
+            }
+        }
+        marked_list_.clear();
+        marked_ = false;
+    }
+    pre_.ci_range[0] = pre_.zi_range[0] = ~0ull;
+    pre_.ci_range[1] = pre_.zi_range[1] = 0;
+}
+
+// Marca os blocos de 64 bytes de [lo, hi) (enderecos de 24 bits do RDP, que dao a volta).
+void Rdp::mark(uint64_t lo, uint64_t hi, bool written) {
+    if (hi <= lo) return;
+    uint32_t p0, p1;
+    if (hi - lo >= 0x1000000 || (lo >> 24) != ((hi - 1) >> 24)) {
+        p0 = 0;
+        p1 = mark_pages_;
+    } else {
+        p0 = uint32_t(lo & 0xFFFFFF) >> kMarkShift;
+        p1 = (uint32_t((hi - 1) & 0xFFFFFF) >> kMarkShift) + 1;
+        if (p1 > mark_pages_) p1 = mark_pages_;
+    }
+    if (p0 >= p1) return;
+    std::memset(st_marks_ + p0, 1, p1 - p0);
+    if (written) std::memset(ld_marks_ + p0, 1, p1 - p0);
+    if (marked_list_.size() <= 256) marked_list_.emplace_back(p0, p1);
+    marked_ = true;
+}
+
+bool Rdp::marked_range(uint32_t lo, uint32_t hi) const {
+    if (!marked_) return false;
+    for (uint32_t p = (lo & 0xFFFFFF) >> kMarkShift; p <= ((hi - 1) & 0xFFFFFF) >> kMarkShift && p < mark_pages_; ++p)
+        if (ld_marks_[p]) return true;
+    return false;
+}
+
+// Acompanha os registros que dizem o que um comando le e escreve na RDRAM e
+// marca essas paginas, sempre por cima (faixas maiores que as reais).
+void Rdp::pre_command(const uint64_t* w, uint32_t op) {
+    const uint64_t w0 = w[0];
+    Pre& p = pre_;
+    auto tex_bytes = [&](uint64_t texels) { return (texels << p.ti_size) / 2; };
+    switch (op) {
+    case 0x3D: p.ti_size = bits(w0, 51, 2); p.ti_width = bits(w0, 32, 10) + 1; p.ti_addr = bits(w0, 0, 26); break;
+    case 0x3E: p.zi_addr = bits(w0, 0, 26); p.zi_range[0] = ~0ull; p.zi_range[1] = 0; break;
+    case 0x3F: p.ci_range[0] = ~0ull; p.ci_range[1] = 0; p.ci_size = bits(w0, 51, 2); p.ci_width = bits(w0, 32, 10) + 1; p.ci_addr = bits(w0, 0, 26); break;
+    case 0x2D: p.sc_yh = bits(w0, 32, 12); p.sc_yl = bits(w0, 0, 12); break;
+    case 0x2F: p.other_modes = w0 & 0x00FFFFFFFFFFFFFFull; break;
+    case 0x30: {  // LOAD_TLUT: entradas de 16 bits de uma linha
+        const uint64_t s0 = bits(w0, 44, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, row = bits(w0, 32, 12) >> 2;
+        if (s1 >= s0) mark(p.ti_addr + (row * p.ti_width + s0) * 2, p.ti_addr + (row * p.ti_width + s1) * 2 + 2, false);
+        break;
+    }
+    case 0x33: {  // LOAD_BLOCK
+        const uint64_t sl = bits(w0, 44, 12), tl = bits(w0, 32, 12), sh = bits(w0, 12, 12);
+        const uint64_t texels = uint32_t(sh - sl + 1);  // a mesma conta de 32 bits de load_block
+        const uint64_t words = (uint32_t(tex_bytes(texels)) + 7) / 8;
+        const uint64_t lo = p.ti_addr + uint32_t(tex_bytes(tl * p.ti_width + sl));
+        mark(lo, lo + words * 8, false);
+        break;
+    }
+    case 0x34: {  // LOAD_TILE
+        const uint64_t s0 = bits(w0, 44, 12) >> 2, t0 = bits(w0, 32, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, t1 = bits(w0, 0, 12) >> 2;
+        if (t1 >= t0 && s1 >= s0)
+            mark(p.ti_addr + tex_bytes(t0 * p.ti_width + s0), p.ti_addr + tex_bytes(t1 * p.ti_width + s1 + 1) + 4, false);
+        break;
+    }
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+    case 0x24: case 0x25: case 0x36: {
+        // Linhas que o desenho pode tocar: as do comando dentro das do
+        // scissor; x fica sempre abaixo da largura da imagem.
+        int64_t y0, y1;
+        if (op <= 0x0F) {
+            y0 = sext(bits(w0, 0, 14), 14) >> 2;
+            y1 = (sext(bits(w0, 32, 14), 14) - 1) >> 2;
+        } else {
+            y0 = bits(w0, 0, 12) >> 2;
+            y1 = bits(w0, 32, 12) >> 2;
+        }
+        y0 = std::max<int64_t>(y0, p.sc_yh >> 2);
+        y1 = std::min<int64_t>(y1, int64_t((p.sc_yl + 3) >> 2) - 1);
+        if (y1 < y0) break;
+        const uint64_t w = p.ci_width;
+        // Em 1 e 2 ciclos a imagem de cor abaixo de 32 bits e acessada com 16.
+        const uint64_t bpp = p.ci_size == 3 ? 4 : 2;
+        auto put = [&](uint64_t base, uint64_t b, uint64_t (&range)[2]) {
+            const uint64_t lo = base + uint64_t(y0) * w * b, hi = base + uint64_t(y1 + 1) * w * b;
+            if (lo >= range[0] && hi <= range[1]) return;  // ja marcado
+            mark(lo, hi, true);
+            if (hi >= range[0] && lo <= range[1]) {
+                range[0] = std::min(range[0], lo);
+                range[1] = std::max(range[1], hi);
+            } else {
+                range[0] = lo;
+                range[1] = hi;
+            }
+        };
+        put(p.ci_addr, bpp, p.ci_range);
+        const uint32_t cycle = (p.other_modes >> 52) & 3;
+        if (cycle < 2 && (p.other_modes & 0x30)) put(p.zi_addr, 2, p.zi_range);
+        break;
+    }
+    default: break;
+    }
+}
+
 void Rdp::set_threads(unsigned helpers) {
+    sync();  // o pool pode estar com a thread do RDP
     helpers = std::min(helpers, 7u);  // os resultados parciais por thread cabem em 8 entradas
     threads_ = helpers;
     pool_.reset();

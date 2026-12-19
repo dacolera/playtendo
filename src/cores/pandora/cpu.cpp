@@ -407,7 +407,7 @@ uint32_t Cpu::step() {
         }
         if (direct ? true : translate(s.pc, Access::Fetch, paddr)) {
             uint32_t op;
-            if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000) {
+            if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000 && !rdp_ld_[paddr >> kRdpMarkShift]) {
                 const uint8_t* m = fast_ram_ + paddr;
                 op = (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
             } else {

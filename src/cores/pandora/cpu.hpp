@@ -77,6 +77,13 @@ public:
             if (code_pages_[p]) jit_->invalidate_page(p);
     }
     void jit_flush();
+    // Paginas da RDRAM presas pelo trabalho pendente do RDP assincrono: com
+    // rdp_ld marcada a CPU nao le nem escreve direto, com rdp_st nao escreve;
+    // o acesso vai pelo barramento, que espera o RDP.
+    static constexpr uint32_t kRdpMarkShift = 6;  // blocos de 64 bytes
+    static constexpr uint32_t kRdpMarks = CpuJit::kPages << (12 - kRdpMarkShift);
+    uint8_t* rdp_ld_marks() { return rdp_ld_; }
+    uint8_t* rdp_st_marks() { return rdp_st_; }
 
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
         trace_ = out;
@@ -156,6 +163,8 @@ private:
     uint32_t extra_ = 0;  // ciclos extras desta instrucao (multiplicacao, divisao)
     std::FILE* trace_ = nullptr;
     uint64_t trace_from_ = 0, trace_count_ = 0;
+    uint8_t rdp_ld_[kRdpMarks] = {};
+    uint8_t rdp_st_[kRdpMarks] = {};
     const uint8_t* fast_ram_ = nullptr;
     uint32_t fast_ram_size_ = 0;
     const uint32_t* irq_intr_ = nullptr;
