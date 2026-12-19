@@ -619,6 +619,13 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         return (*cx.noise >> 16) & 0x1FF;
     };
 
+    // Indices do combiner em copia local: sendo uint8_t, os do membro teriam
+    // de ser relidos depois de cada escrita em sl (aliasing de char).
+    uint8_t ia[2][4], ib[2][4], ic[2][4], id[2][4];
+    std::memcpy(ia, plan_.a, sizeof ia);
+    std::memcpy(ib, plan_.b, sizeof ib);
+    std::memcpy(ic, plan_.c, sizeof ic);
+    std::memcpy(id, plan_.d, sizeof id);
     if constexpr (Tex) {
         const Color t0 = sample(tile, p.s, p.t);
         const Color t1 = two ? sample((tile + 1) & 7, p.s, p.t) : t0;
@@ -638,7 +645,7 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     auto run_cycle = [&](int cyc) {
         int32_t r[4];
         for (int ch = 0; ch < 4; ++ch) {
-            const int32_t v = ((sl[plan_.a[cyc][ch]] - sl[plan_.b[cyc][ch]]) * sl[plan_.c[cyc][ch]] + (sl[plan_.d[cyc][ch]] << 8) + 0x80) >> 8;
+            const int32_t v = ((sl[ia[cyc][ch]] - sl[ib[cyc][ch]]) * sl[ic[cyc][ch]] + (sl[id[cyc][ch]] << 8) + 0x80) >> 8;
             r[ch] = sext(uint32_t(v), 9);
         }
         for (int ch = 0; ch < 4; ++ch) sl[kComb + ch] = r[ch];
