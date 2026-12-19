@@ -5,10 +5,6 @@
 #include <cstring>
 #include <thread>
 
-#if defined(__SSE4_1__)
-#include <immintrin.h>
-#endif
-
 namespace playtendo::pandora {
 namespace {
 
@@ -383,73 +379,145 @@ void PandoraCore::render_field() {
     const uint32_t x_off = (vi_.x_scale >> 16) & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
     const uint32_t bpp = type == 3 ? 4 : 2;
     // O quadro lido nao pode estar com desenho pendente do RDP (com folga de
-    // uma linha e de um pixel em cada ponta).
+    // duas linhas, que os filtros e a interpolacao leem, e de dois pixels).
     {
         const uint64_t fy_last = (uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10;
-        const uint64_t x_last = (uint64_t(x_off) + uint64_t(w - 1) * xs) >> 10;
-        const uint64_t len = ((fy_last + 2) * fb_w + x_last + 2) * bpp;
+        const uint64_t len = ((fy_last + 3) * fb_w) * bpp;
         rdp_touch(origin, uint32_t(std::min<uint64_t>(len, 0x1000000)), false);
     }
+    // Filtros do VI sobre o quadro de origem: antialiasing nos pixels de
+    // cobertura parcial (modos 0 e 1), divot (mediana de 3 na horizontal
+    // onde ha borda) e o filtro que desfaz o dither nos de cobertura cheia.
+    const bool aa_on = ((vi_.ctrl >> 8) & 3) <= 1;
+    const bool divot_on = aa_on && (vi_.ctrl & 0x10);
+    const bool dither_on = vi_.ctrl & 0x10000;
+    const uint8_t* hid = rdp_.hidden();
+    const uint32_t src_rows = uint32_t(std::min<uint64_t>(((uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10) + 3,
+                                                          fb_w ? (rdram_.size() - std::min<size_t>(origin, rdram_.size())) / (uint64_t(fb_w) * bpp) : 0));
+    // Linha de origem decodificada: cor 0xRRGGBB (16 bits: 5 bits << 3) e
+    // cobertura de 3 bits (16 bits: o bit do pixel e os 2 ocultos), com 2
+    // pixels de margem de cada lado repetindo a borda.
+    struct SrcRow { std::vector<uint32_t> c; std::vector<uint8_t> v; };
+    auto decode = [&](int32_t sy, SrcRow& r) {
+        sy = std::clamp<int32_t>(sy, 0, int32_t(src_rows) - 1);
+        r.c.resize(fb_w + 4);
+        r.v.resize(fb_w + 4);
+        const uint32_t a0 = origin + uint32_t(sy) * fb_w * bpp;
+        if (bpp == 4) {
+            for (uint32_t x = 0; x < fb_w; ++x) {
+                const uint32_t p = be32(&rdram_[a0 + x * 4]);
+                r.c[x + 2] = p >> 8;
+                r.v[x + 2] = uint8_t((p >> 5) & 7);
+            }
+        } else {
+            for (uint32_t x = 0; x < fb_w; ++x) {
+                const uint32_t a = a0 + x * 2;
+                const uint32_t p = (uint32_t(rdram_[a]) << 8) | rdram_[a + 1];
+                r.c[x + 2] = (((p >> 11) & 31) << 19) | (((p >> 6) & 31) << 11) | (((p >> 1) & 31) << 3);
+                r.v[x + 2] = uint8_t(((p & 1) << 2) | hid[a >> 1]);
+            }
+        }
+        r.c[0] = r.c[1] = r.c[2];
+        r.v[0] = r.v[1] = r.v[2];
+        r.c[fb_w + 3] = r.c[fb_w + 2] = r.c[fb_w + 1];
+        r.v[fb_w + 3] = r.v[fb_w + 2] = r.v[fb_w + 1];
+    };
+    // Cor filtrada (AA ou dither) do pixel x da linha m, com as vizinhas u e d.
+    auto filtered = [&](const SrcRow& u, const SrcRow& m, const SrcRow& d, uint32_t x) -> uint32_t {
+        const uint32_t i = x + 2;
+        const uint32_t midc = m.c[i], cvg = m.v[i];
+        auto ch = [](uint32_t c, int k) { return (c >> (16 - 8 * k)) & 0xFF; };
+        if (cvg != 7 && aa_on) {
+            // Fundo estimado pelo segundo menor e segundo maior de cada canal
+            // entre os vizinhos de cobertura cheia (com o proprio pixel).
+            const SrcRow* rows[6] = {&u, &u, &m, &m, &d, &d};
+            const uint32_t cols[6] = {i - 1, i + 1, i - 2, i + 2, i - 1, i + 1};
+            uint32_t out = 0;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t mid = ch(midc, k);
+                uint32_t lo = mid, hi = mid, lo2 = mid, hi2 = mid;
+                for (int n = 0; n < 6; ++n) {
+                    if (rows[n]->v[cols[n]] != 7) continue;
+                    const uint32_t nv = ch(rows[n]->c[cols[n]], k);
+                    lo2 = std::min(lo2, std::max(nv, lo));
+                    hi2 = std::max(hi2, std::min(nv, hi));
+                    lo = std::min(nv, lo);
+                    hi = std::max(nv, hi);
+                }
+                const uint32_t off = lo2 + hi2 - (mid << 1);
+                out |= ((mid + ((off * (7 - cvg) + 4) >> 3)) & 0xFF) << (16 - 8 * k);
+            }
+            return out;
+        }
+        if (!dither_on) return midc;
+        const uint32_t nb[8] = {u.c[i - 1], u.c[i], u.c[i + 1], m.c[i - 1], m.c[i + 1], d.c[i - 1], d.c[i], d.c[i + 1]};
+        uint32_t out = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int32_t mid = int32_t(ch(midc, k));
+            const int32_t t = mid >> 3;
+            int32_t acc = 0;
+            for (uint32_t n : nb) acc += std::clamp(int32_t(ch(n, k) >> 3) - t, -1, 1);
+            out |= uint32_t(std::clamp((mid & 0xF8) + acc, 0, 255)) << (16 - 8 * k);
+        }
+        return out;
+    };
+    const bool filters = type >= 2 && fb_w > 0 && src_rows > 0;
     // Cada linha so le a RDRAM e grava a sua linha do quadro.
     rdp_.for_rows(int(h), [&](int yi) {
         const uint32_t y = uint32_t(yi);
         const uint32_t fy = (y_off + y * ys) >> 10;
         uint32_t* out = &frame_[size_t(interlaced ? y * 2 + vi_.field : y) * w];
-        // Linha inteira dentro da RDRAM: sem conferir pixel a pixel.
-        const uint64_t last = uint64_t(origin) + (uint64_t(fy) * fb_w + ((x_off + uint64_t(w - 1) * xs) >> 10)) * bpp;
-        if (last + bpp <= rdram_.size()) {
-            const uint8_t* row = rdram_.data() + origin + fy * fb_w * bpp;
-#if defined(__SSE4_1__)
-            if (bpp == 2 && xs == 0x200 && x_off == 0 && (w & 15) == 0) {
-                // Caso comum (320 -> 640): cada pixel de origem sai duas vezes.
-                const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-                const __m128i m31 = _mm_set1_epi16(31);
-                for (uint32_t x = 0; x < w; x += 16) {
-                    const __m128i p = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x)), swap);
-                    const __m128i r = _mm_and_si128(_mm_srli_epi16(p, 11), m31);
-                    const __m128i g = _mm_and_si128(_mm_srli_epi16(p, 6), m31);
-                    const __m128i b = _mm_and_si128(_mm_srli_epi16(p, 1), m31);
-                    auto expand = [](__m128i c) { return _mm_or_si128(_mm_slli_epi16(c, 3), _mm_srli_epi16(c, 2)); };
-                    const __m128i r8 = expand(r), g8 = expand(g), b8 = expand(b);
-                    // u16 (G << 8) | B e R: intercalados viram B, G, R, 0 por pixel.
-                    const __m128i gb = _mm_or_si128(_mm_slli_epi16(g8, 8), b8);
-                    const __m128i lo = _mm_unpacklo_epi16(gb, r8), hi = _mm_unpackhi_epi16(gb, r8);
-                    uint32_t* o = out + x;
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm_shuffle_epi32(lo, 0x50));
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 4), _mm_shuffle_epi32(lo, 0xFA));
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 8), _mm_shuffle_epi32(hi, 0x50));
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 12), _mm_shuffle_epi32(hi, 0xFA));
-                }
-                return;
-            }
-#endif
-            if (bpp == 4) {
-                for (uint32_t x = 0; x < w; ++x) out[x] = be32(row + ((x_off + x * xs) >> 10) * 4) >> 8;
-            } else {
-                for (uint32_t x = 0; x < w; ++x) {
-                    const uint8_t* q = row + ((x_off + x * xs) >> 10) * 2;
-                    const uint32_t p = (uint32_t(q[0]) << 8) | q[1];
-                    const uint32_t r = (p >> 11) & 31, g = (p >> 6) & 31, b = (p >> 1) & 31;
-                    out[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
-                }
-            }
+        if (!filters || fy >= src_rows) {
+            std::fill(out, out + w, 0u);
             return;
         }
-        for (uint32_t x = 0; x < w; ++x) {
-            const uint32_t fx = (x_off + x * xs) >> 10;
-            const uint32_t a = origin + (fy * fb_w + fx) * bpp;
-            uint32_t c = 0;
-            if (a + bpp <= rdram_.size()) {
-                if (bpp == 4) {
-                    const uint32_t p = be32(&rdram_[a]);
-                    c = p >> 8;
-                } else {
-                    const uint32_t p = (uint32_t(rdram_[a]) << 8) | rdram_[a + 1];
-                    const uint32_t r = (p >> 11) & 31, g = (p >> 6) & 31, b = (p >> 1) & 31;
-                    c = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+        // Linha de origem filtrada e com o divot (mediana com os vizinhos
+        // filtrados onde algum dos tres tem cobertura parcial).
+        thread_local std::vector<uint32_t> line, rowa, rowb;
+        thread_local SrcRow src[4];
+        auto proc_line = [&](std::vector<uint32_t>& dst, const SrcRow& u, const SrcRow& m, const SrcRow& d) {
+            line.resize(fb_w);
+            dst.resize(fb_w);
+            for (uint32_t x = 0; x < fb_w; ++x) line[x] = filtered(u, m, d, x);
+            const uint8_t* lcvg = m.v.data() + 2;
+            for (uint32_t x = 0; x < fb_w; ++x) {
+                uint32_t c = line[x];
+                if (divot_on && x > 0 && x + 1 < fb_w && (lcvg[x - 1] & lcvg[x] & lcvg[x + 1]) != 7) {
+                    auto med = [](uint32_t a, uint32_t b, uint32_t d) { return std::max(std::min(a, b), std::min(std::max(a, b), d)); };
+                    uint32_t r = 0;
+                    for (int sh = 16; sh >= 0; sh -= 8)
+                        r |= med((line[x - 1] >> sh) & 0xFF, (c >> sh) & 0xFF, (line[x + 1] >> sh) & 0xFF) << sh;
+                    c = r;
                 }
+                dst[x] = c;
             }
-            out[x] = c;
+        };
+        // Modos 0 a 2 reamostram com interpolacao bilinear (fracao de 5
+        // bits); o modo 3 repete o pixel.
+        const bool lerp = ((vi_.ctrl >> 8) & 3) != 3;
+        const uint32_t yfrac = lerp ? ((y_off + y * ys) >> 5) & 31 : 0;
+        for (int k = 0; k < (yfrac ? 4 : 3); ++k) decode(int32_t(fy) - 1 + k, src[k]);
+        proc_line(rowa, src[0], src[1], src[2]);
+        if (yfrac) proc_line(rowb, src[1], src[2], src[3]);
+        auto mix = [](uint32_t a, uint32_t b, uint32_t l) {
+            uint32_t r = 0;
+            for (int sh = 16; sh >= 0; sh -= 8) {
+                const uint32_t ca = (a >> sh) & 0xFF, cb = (b >> sh) & 0xFF;
+                r |= ((ca + (((cb - ca) * l + 16) >> 5)) & 0xFF) << sh;
+            }
+            return r;
+        };
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t sx = x_off + x * xs;
+            const uint32_t fx = std::min<uint32_t>(sx >> 10, fb_w - 1);
+            const uint32_t fx1 = std::min<uint32_t>(fx + 1, fb_w - 1);
+            uint32_t c0 = rowa[fx], c1 = rowa[fx1];
+            if (yfrac) {
+                c0 = mix(c0, rowb[fx], yfrac);
+                c1 = mix(c1, rowb[fx1], yfrac);
+            }
+            const uint32_t xfrac = lerp ? (sx >> 5) & 31 : 0;
+            out[x] = xfrac ? mix(c0, c1, xfrac) : c0;
         }
     });
 }
@@ -1105,7 +1173,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -1118,6 +1186,8 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     put(&rsp_.s, sizeof(RspState));
     put(&rdp_.s, sizeof(RdpState));
     put(rdram_.data(), rdram_.size());
+    rdp_.save_hidden(p);
+    p += rdp_.hidden_packed_size();
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
     put(eeprom_, sizeof eeprom_);
@@ -1138,6 +1208,8 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(&rdp_.s, sizeof(RdpState));
     rdp_.state_changed();
     get(rdram_.data(), rdram_.size());
+    rdp_.load_hidden(p);
+    p += rdp_.hidden_packed_size();
     cpu_.jit_flush();
     get(spmem_, sizeof spmem_);
     rsp_.invalidate_imem(0, 0x1000);
