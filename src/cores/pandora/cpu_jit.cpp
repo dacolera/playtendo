@@ -1,0 +1,634 @@
+#include "cores/pandora/cpu_jit.hpp"
+
+#include <cstring>
+#include <vector>
+
+#include "cores/pandora/cpu.hpp"
+#include "jit/exec_memory.hpp"
+#include "jit/x64.hpp"
+
+namespace playtendo::pandora {
+
+using namespace jit::x64;
+
+namespace {
+
+constexpr size_t kCodeSize = 32u << 20;
+constexpr uint32_t kMaxBlock = 128;
+
+constexpr int32_t gpr_off(int r) { return int32_t(offsetof(CpuState, gpr) + 8 * size_t(r)); }
+constexpr int32_t kHi = int32_t(offsetof(CpuState, hi));
+constexpr int32_t kLo = int32_t(offsetof(CpuState, lo));
+constexpr int32_t kPc = int32_t(offsetof(CpuState, pc));
+constexpr int32_t kNpc = int32_t(offsetof(CpuState, npc));
+constexpr int32_t kInstrs = int32_t(offsetof(CpuJitCtx, instrs));
+constexpr int32_t kPending = int32_t(offsetof(CpuJitCtx, pending));
+constexpr int32_t kExit = int32_t(offsetof(CpuJitCtx, exit));
+constexpr int32_t kRamLimit = int32_t(offsetof(CpuJitCtx, ram_limit));
+
+// Pilha do bloco: [rsp+8] condicao do desvio, [rsp+16] proximo pc.
+constexpr int32_t kCondSlot = 8;
+constexpr int32_t kNextSlot = 16;
+
+bool is_branch(uint32_t op) {
+    switch (op >> 26) {
+    case 0x00: return (op & 0x3F) == 0x08 || (op & 0x3F) == 0x09;
+    case 0x01: {
+        const uint32_t rt = (op >> 16) & 31;
+        return rt <= 3 || (rt >= 0x10 && rt <= 0x13);
+    }
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+    case 0x14: case 0x15: case 0x16: case 0x17:
+        return true;
+    default: return false;
+    }
+}
+bool is_cop0(uint32_t op) { return (op >> 26) == 0x10; }
+bool is_cop1_branch(uint32_t op) { return (op >> 26) == 0x11 && ((op >> 21) & 31) == 8; }
+bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
+
+} // namespace
+
+// Ponte para o interpretador: uma instrucao com o estado que step() montaria.
+struct CpuJitHelpers {
+    static uint32_t exec(Cpu* c, uint32_t op, uint64_t pc) {
+        CpuState& s = c->s;
+        s.pc_cur = pc;
+        s.delay = 0;
+        s.branch = 0;
+        s.pc = pc + 4;
+        s.npc = pc + 8;
+        c->extra_ = 0;
+        c->exc_taken_ = false;
+        c->execute(op);
+        return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
+    }
+    // Delay slot: s.pc ja traz o destino escolhido pelo desvio.
+    static uint32_t exec_delay(Cpu* c, uint32_t op, uint64_t pc) {
+        CpuState& s = c->s;
+        s.pc_cur = pc;
+        s.delay = 1;
+        s.branch = 0;
+        s.npc = s.pc + 4;
+        c->extra_ = 0;
+        c->exc_taken_ = false;
+        c->execute(op);
+        return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
+    }
+};
+
+CpuJit::CpuJit(Cpu& cpu) : cpu_(cpu) {
+#if defined(__x86_64__)
+    code_ = static_cast<uint8_t*>(jit::exec_alloc(kCodeSize));
+    if (code_) {
+        code_cap_ = kCodeSize;
+        build_trampoline();
+    }
+#endif
+}
+
+CpuJit::~CpuJit() {
+    for (auto*& t : tbl_) {
+        delete[] t;
+        t = nullptr;
+    }
+    if (code_) jit::exec_release(code_, code_cap_);
+}
+
+void CpuJit::build_trampoline() {
+    Emitter e(code_, code_cap_);
+    // Entrada: rbx = estado, r12 = Cpu, r13 = RDRAM, ebp = limite de ciclos,
+    // r15 = contexto, r14d = ciclos ja gastos nesta entrada; salta para r9.
+    e.push(RBX); e.push(RBP); e.push(R12); e.push(R13); e.push(R14); e.push(R15);
+    e.sub_rsp(24);
+    e.mov_r64_r64(RBX, RDI);
+    e.mov_r64_r64(R12, RSI);
+    e.mov_r64_r64(R13, RDX);
+    e.mov_r_r(RBP, RCX);
+    e.mov_r64_r64(R15, R8);
+    e.alu_r_r(XOR, R14, R14);
+    e.jmp_r(R9);
+    const size_t epi = e.size();
+    e.add_rsp(24);
+    e.pop(R15); e.pop(R14); e.pop(R13); e.pop(R12); e.pop(RBP); e.pop(RBX);
+    e.ret();
+    const size_t ret = e.size();
+    e.mov_r_r(RAX, R14);
+    e.jmp_to(code_ + epi);
+    // Despacho: rax = proximo pc (s.pc e s.npc ja gravados).
+    const size_t disp = e.size();
+    Label fail;
+    e.movsxd(RDX, RAX);
+    e.cmp64_r_r(RDX, RAX);
+    e.jcc(NE, fail);
+    e.mov_r_r(RCX, RAX);
+    e.alu_r_imm(SUB, RCX, 0x80000000u);
+    e.alu_r_imm(CMP, RCX, 0x40000000u);
+    e.jcc(AE, fail);
+    e.mov_r_r(RDX, RAX);
+    e.alu_r_imm(AND, RDX, 3);
+    e.jcc(NE, fail);
+    e.mov_r_r(RDX, RCX);
+    e.shift_imm(SHR, RDX, 29);
+    e.alu_r_imm(AND, RCX, 0x1FFFFFFF);
+    e.alu_r_m(CMP, RCX, R15, kRamLimit);
+    e.jcc(A, fail);
+    e.shift_imm(SHL, RDX, 11);
+    e.mov_r_r(R8, RCX);
+    e.shift_imm(SHR, R8, 12);
+    e.alu_r_r(OR, RDX, R8);
+    e.mov_r64_imm(R8, uint64_t(&tbl_[0]));
+    e.mov64_r_mis(R8, R8, RDX, 3);
+    e.test64_r_r(R8, R8);
+    e.jcc(E, fail);
+    e.alu_r_imm(AND, RCX, 0xFFC);
+    e.mov64_r_mis(R8, R8, RCX, 1);
+    e.test64_r_r(R8, R8);
+    e.jcc(E, fail);
+    e.jmp_r(R8);
+    e.bind(fail);
+    e.jmp_to(code_ + ret);
+    enter_ = reinterpret_cast<EnterFn>(code_);
+    epilogue_ = code_ + epi;
+    ret_ = code_ + ret;
+    dispatch_ = code_ + disp;
+    tramp_end_ = (e.size() + 63) & ~size_t(63);
+    code_used_ = tramp_end_;
+}
+
+void CpuJit::flush() {
+    for (auto*& t : tbl_) {
+        delete[] t;
+        t = nullptr;
+    }
+    std::memset(code_page_, 0, sizeof code_page_);
+    mapped_.clear();
+    code_used_ = tramp_end_;
+}
+
+void CpuJit::invalidate_page(uint32_t page) {
+    if (page >= kPages) return;
+    delete[] tbl_[page];
+    tbl_[page] = nullptr;
+    delete[] tbl_[kPages + page];
+    tbl_[kPages + page] = nullptr;
+    code_page_[page] = 0;
+    ++page_gen_[page];
+    cpu_.jctx_.exit = 1;  // o bloco atual pode ter acabado de mudar
+}
+
+const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped) {
+    const uint32_t page = paddr >> 12;
+    if (mapped) {
+        auto it = mapped_.find(pc);
+        if (it != mapped_.end() && it->second.paddr == paddr && it->second.gen == page_gen_[page]) return it->second.body;
+    } else {
+        const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
+        if (tbl_[idx] && tbl_[idx][(paddr & 0xFFF) >> 2]) return tbl_[idx][(paddr & 0xFFF) >> 2];
+    }
+    const uint8_t* body = compile(pc, paddr);
+    if (!body) {
+        flush();
+        body = compile(pc, paddr);
+        if (!body) return nullptr;
+    }
+    if (mapped) {
+        mapped_[pc] = Mapped{body, paddr, page_gen_[page]};
+    } else {
+        const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
+        if (!tbl_[idx]) tbl_[idx] = new const uint8_t*[1024]();
+        tbl_[idx][(paddr & 0xFFF) >> 2] = body;
+    }
+    code_page_[page] = 1;
+    return body;
+}
+
+uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped) {
+    const uint8_t* body = find_or_compile(cpu_.s.pc, paddr, mapped);
+    if (!body) return 0;
+    cpu_.jctx_.instrs = 0;
+    cpu_.jctx_.ram_limit = cpu_.fast_ram_size_ - 4;
+    return enter_(&cpu_.s, &cpu_, cpu_.fast_ram_, budget, &cpu_.jctx_, body);
+}
+
+const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
+    const uint8_t* ram = cpu_.fast_ram_;
+    const uint32_t ram_size = cpu_.fast_ram_size_;
+    if (!fits32(pc0) || !fits32(pc0 + 4 * kMaxBlock + 8)) return ret_;  // enderecos de 64 bits: interpretador
+    const uint32_t page_end = (paddr0 | 0xFFF) + 1;
+    auto word = [&](uint32_t pa) {
+        const uint8_t* m = ram + pa;
+        return (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
+    };
+
+    // Tamanho do bloco: para antes do que nao pode ser compilado.
+    uint32_t len = 0;
+    bool branch_end = false, cop0_block = false;
+    for (uint32_t pa = paddr0; len < kMaxBlock && pa + 4 <= page_end && pa + 4 <= ram_size; pa += 4) {
+        const uint32_t op = word(pa);
+        if (is_cop0(op)) {
+            // COP0 so no comeco do bloco: Count e Random ficam em dia.
+            if (len == 0) {
+                len = 1;
+                cop0_block = true;
+            }
+            break;
+        }
+        if (is_cop1_branch(op)) break;
+        if (is_branch(op)) {
+            if (pa + 8 > page_end || pa + 8 > ram_size) break;
+            const uint32_t d = word(pa + 4);
+            if (is_branch(d) || is_cop0(d) || is_cop1_branch(d)) break;
+            const uint64_t dpc = pc0 + 4 * (len + 1);
+            const uint64_t target = dpc + (uint64_t(int64_t(int16_t(op & 0xFFFF))) << 2);
+            const uint64_t jtarget = (dpc & ~0x0FFFFFFFull) | (uint64_t(op & 0x03FFFFFF) << 2);
+            if (!fits32(dpc + 4) || !fits32(target) || !fits32(jtarget) || !fits32(pc0 + 4 * (len + 2) + 4)) break;
+            len += 2;
+            branch_end = true;
+            break;
+        }
+        ++len;
+    }
+    if (len == 0) return ret_;  // fica com o interpretador
+
+    if (code_cap_ - code_used_ < 256 * 1024) return nullptr;
+    Emitter e(code_ + code_used_, code_cap_ - code_used_);
+
+    // Registros (ver build_trampoline): r14d acumula os ciclos ja gastos nesta
+    // entrada fora da contagem fixa do bloco (blocos anteriores e extras).
+    std::vector<Label> before(len), after(len), exc(len);
+    // COP0 le Count e Random: so roda com a contabilidade em dia (entrada nova).
+    if (cop0_block) {
+        e.test_r_r(R14, R14);
+        e.jcc_to(NE, ret_);
+    }
+
+    auto ld = [&](Reg r, int g) {
+        if (g == 0) e.alu_r_r(XOR, r, r);
+        else e.mov64_r_m(r, RBX, gpr_off(g));
+    };
+    auto ld32 = [&](Reg r, int g) {
+        if (g == 0) e.alu_r_r(XOR, r, r);
+        else e.mov_r_m(r, RBX, gpr_off(g));
+    };
+    auto st = [&](int g, Reg r) {
+        if (g != 0) e.mov64_m_r(RBX, gpr_off(g), r);
+    };
+    auto st32s = [&](int g, Reg r) {  // grava sext32(r)
+        if (g == 0) return;
+        e.movsxd(r, r);
+        e.mov64_m_r(RBX, gpr_off(g), r);
+    };
+    auto cycles_so_far = [&](uint32_t i) {  // eax = ciclos antes da instrucao i
+        e.mov_r_r(RAX, R14);
+        if (i) e.alu_r_imm(ADD, RAX, i);
+    };
+
+    // Instrucao pelo interpretador. delay: s.pc recebe o destino guardado na pilha.
+    auto helper = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
+        cycles_so_far(i);
+        e.mov_m_r(R15, kPending, RAX);
+        if (delay) {
+            e.mov64_r_m(RAX, RSP, kNextSlot);
+            e.mov64_m_r(RBX, kPc, RAX);
+        }
+        e.mov_r64_r64(RDI, R12);
+        e.mov_r_imm(RSI, op);
+        e.mov64_r_imm32(RDX, int32_t(uint32_t(pc)));
+        e.call(delay ? reinterpret_cast<const void*>(&CpuJitHelpers::exec_delay)
+                     : reinterpret_cast<const void*>(&CpuJitHelpers::exec));
+        e.test_r_r(RAX, RAX);
+        e.jcc(S, exc[i]);
+        e.alu_r_r(ADD, R14, RAX);
+        e.cmp8_m_imm(R15, kExit, 0);
+        e.jcc(NE, after[i]);
+    };
+
+    // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
+    auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
+        const uint32_t kind = op >> 26;
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
+        const int32_t imm = int32_t(int16_t(op & 0xFFFF));
+        const bool is_store = kind == 0x28 || kind == 0x29 || kind == 0x2B || kind == 0x3F;
+        uint32_t size;
+        switch (kind) {
+        case 0x20: case 0x24: case 0x28: size = 1; break;
+        case 0x21: case 0x25: case 0x29: size = 2; break;
+        case 0x37: case 0x3F: size = 8; break;
+        default: size = 4; break;
+        }
+        Label slow, done;
+        ld(RAX, rs);
+        if (imm) e.alu64_r_imm(ADD, RAX, imm);
+        e.movsxd(RCX, RAX);
+        e.cmp64_r_r(RCX, RAX);
+        e.jcc(NE, slow);
+        e.mov_r_r(RCX, RAX);
+        e.alu_r_imm(SUB, RCX, 0x80000000u);
+        e.alu_r_imm(CMP, RCX, 0x40000000u);
+        e.jcc(AE, slow);
+        if (size > 1) {
+            e.mov_r_r(RDX, RAX);
+            e.alu_r_imm(AND, RDX, size - 1);
+            e.jcc(NE, slow);
+        }
+        e.alu_r_imm(AND, RCX, 0x1FFFFFFF);
+        e.alu_r_imm(CMP, RCX, ram_size - size);
+        e.jcc(A, slow);
+        if (is_store) {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, 12);
+            e.mov_r64_imm(R8, uint64_t(code_page_));
+            e.cmp8_mi_imm(R8, RDX, 0);
+            e.jcc(NE, slow);
+            ld(RAX, rt);
+            switch (size) {
+            case 1: e.mov_mi_r8(R13, RCX, RAX); break;
+            case 2: e.rol16(RAX, 8); e.mov_mi_r16(R13, RCX, RAX); break;
+            case 4: e.bswap(RAX); e.mov_mi_r(R13, RCX, RAX); break;
+            default: e.bswap64(RAX); e.mov64_mi_r(R13, RCX, RAX); break;
+            }
+        } else if (rt != 0) {
+            switch (kind) {
+            case 0x20: e.movsx8_r_mi(RAX, R13, RCX); e.movsxd(RAX, RAX); break;
+            case 0x24: e.movzx8_r_mi(RAX, R13, RCX); break;
+            case 0x21: e.movzx16_r_mi(RAX, R13, RCX); e.rol16(RAX, 8); e.movsx16_r_r(RAX, RAX); e.movsxd(RAX, RAX); break;
+            case 0x25: e.movzx16_r_mi(RAX, R13, RCX); e.rol16(RAX, 8); e.movzx16_r_r(RAX, RAX); break;
+            case 0x23: e.mov_r_mi(RAX, R13, RCX); e.bswap(RAX); e.movsxd(RAX, RAX); break;
+            case 0x27: e.mov_r_mi(RAX, R13, RCX); e.bswap(RAX); break;
+            default: e.mov64_r_mi(RAX, R13, RCX); e.bswap64(RAX); break;
+            }
+            st(rt, RAX);
+        }
+        e.jmp(done);
+        e.bind(slow);
+        helper(op, i, pc, delay);
+        e.bind(done);
+    };
+
+    // Instrucao que nao e desvio.
+    auto plain = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
+        const int32_t imm = int32_t(int16_t(op & 0xFFFF));
+        const uint32_t uimm = op & 0xFFFF;
+        switch (op >> 26) {
+        case 0x00:
+            switch (op & 0x3F) {
+            case 0x00: case 0x02:
+                if (rd == 0) return;
+                ld32(RAX, rt);
+                if (sa) e.shift_imm((op & 0x3F) == 0 ? SHL : SHR, RAX, uint8_t(sa));
+                st32s(rd, RAX);
+                return;
+            case 0x03:
+                if (rd == 0) return;
+                ld(RAX, rt);
+                if (sa) e.shift64_imm(SAR, RAX, uint8_t(sa));
+                st32s(rd, RAX);
+                return;
+            case 0x04: case 0x06:
+                if (rd == 0) return;
+                ld32(RCX, rs);
+                ld32(RAX, rt);
+                e.shift_cl((op & 0x3F) == 4 ? SHL : SHR, RAX);
+                st32s(rd, RAX);
+                return;
+            case 0x07:
+                if (rd == 0) return;
+                ld32(RCX, rs);
+                e.alu_r_imm(AND, RCX, 31);
+                ld(RAX, rt);
+                e.shift64_cl(SAR, RAX);
+                st32s(rd, RAX);
+                return;
+            case 0x0F: return;  // SYNC
+            case 0x10: case 0x12:
+                if (rd == 0) return;
+                e.mov64_r_m(RAX, RBX, (op & 0x3F) == 0x10 ? kHi : kLo);
+                st(rd, RAX);
+                return;
+            case 0x11: case 0x13:
+                ld(RAX, rs);
+                e.mov64_m_r(RBX, (op & 0x3F) == 0x11 ? kHi : kLo, RAX);
+                return;
+            case 0x14: case 0x16: case 0x17:
+                if (rd == 0) return;
+                ld32(RCX, rs);
+                ld(RAX, rt);
+                e.shift64_cl((op & 0x3F) == 0x14 ? SHL : (op & 0x3F) == 0x16 ? SHR : SAR, RAX);
+                st(rd, RAX);
+                return;
+            case 0x21: case 0x23:
+                if (rd == 0) return;
+                ld32(RAX, rs);
+                ld32(RCX, rt);
+                e.alu_r_r((op & 0x3F) == 0x21 ? ADD : SUB, RAX, RCX);
+                st32s(rd, RAX);
+                return;
+            case 0x24: case 0x25: case 0x26: case 0x27: case 0x2D: case 0x2F: {
+                if (rd == 0) return;
+                const uint32_t f = op & 0x3F;
+                ld(RAX, rs);
+                ld(RCX, rt);
+                const Alu a = f == 0x24 ? AND : f == 0x26 ? XOR : f == 0x2D ? ADD : f == 0x2F ? SUB : OR;
+                e.alu64_r_r(a, RAX, RCX);
+                if (f == 0x27) e.not64(RAX);
+                st(rd, RAX);
+                return;
+            }
+            case 0x2A: case 0x2B:
+                if (rd == 0) return;
+                ld(RAX, rs);
+                ld(RCX, rt);
+                e.alu_r_r(XOR, RDX, RDX);
+                e.cmp64_r_r(RAX, RCX);
+                e.setcc((op & 0x3F) == 0x2A ? L : B, RDX);
+                st(rd, RDX);
+                return;
+            case 0x38: case 0x3A: case 0x3B: case 0x3C: case 0x3E: case 0x3F: {
+                if (rd == 0) return;
+                const uint32_t f = op & 0x3F;
+                const uint8_t n = uint8_t(sa + (f >= 0x3C ? 32 : 0));
+                ld(RAX, rt);
+                const Shift k = (f & 3) == 0 ? SHL : (f & 3) == 2 ? SHR : SAR;
+                if (n) e.shift64_imm(k, RAX, n);
+                st(rd, RAX);
+                return;
+            }
+            default:
+                helper(op, i, pc, delay);
+                return;
+            }
+        case 0x09:
+            if (rt == 0) return;
+            ld32(RAX, rs);
+            if (imm) e.alu_r_imm(ADD, RAX, uint32_t(imm));
+            st32s(rt, RAX);
+            return;
+        case 0x19:
+            if (rt == 0) return;
+            ld(RAX, rs);
+            if (imm) e.alu64_r_imm(ADD, RAX, imm);
+            st(rt, RAX);
+            return;
+        case 0x0A: case 0x0B:
+            if (rt == 0) return;
+            ld(RAX, rs);
+            e.alu_r_r(XOR, RCX, RCX);
+            e.alu64_r_imm(CMP, RAX, imm);
+            e.setcc((op >> 26) == 0x0A ? L : B, RCX);
+            st(rt, RCX);
+            return;
+        case 0x0C: case 0x0D: case 0x0E:
+            if (rt == 0) return;
+            ld(RAX, rs);
+            if ((op >> 26) == 0x0C) e.alu64_r_imm(AND, RAX, int32_t(uimm));
+            else if (uimm) e.alu64_r_imm((op >> 26) == 0x0D ? OR : XOR, RAX, int32_t(uimm));
+            st(rt, RAX);
+            return;
+        case 0x0F:
+            if (rt == 0) return;
+            e.mov64_m_imm(RBX, gpr_off(rt), int32_t(uimm << 16));
+            return;
+        case 0x2F: return;  // CACHE: caches ainda nao emuladas
+        case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x37:
+        case 0x28: case 0x29: case 0x2B: case 0x3F:
+            mem_op(op, i, pc, delay);
+            return;
+        default:
+            helper(op, i, pc, delay);
+            return;
+        }
+    };
+
+    auto finish = [&](uint32_t n) {  // volta ao C++ com n instrucoes deste bloco executadas
+        e.alu_m_imm(ADD, R15, kInstrs, n);
+        e.mov_r_r(RAX, R14);
+        e.alu_r_imm(ADD, RAX, n);
+        e.jmp_to(epilogue_);
+    };
+    auto chain = [&](uint32_t n) {  // rax = proximo pc: segue para o bloco seguinte
+        e.alu_m_imm(ADD, R15, kInstrs, n);
+        e.alu_r_imm(ADD, R14, n);
+        e.jmp_to(dispatch_);
+    };
+
+    Label likely_skip;
+    bool likely_used = false;
+    uint64_t pc = pc0;
+    for (uint32_t i = 0; i < len; ++i, pc += 4) {
+        const uint32_t op = word(paddr0 + 4 * i);
+        const bool br = branch_end && i + 2 == len;
+        // Limite: o desvio so entra com espaco para ele e o delay slot.
+        e.mov_r_r(RAX, R14);
+        e.alu_r_imm(ADD, RAX, br ? i + 1 : i);
+        e.alu_r_r(CMP, RAX, RBP);
+        e.jcc(AE, before[i]);
+        if (cop0_block) {
+            helper(op, i, pc, false);
+            e.jmp(after[i]);  // o pc pode ter mudado (ERET)
+            break;
+        }
+        if (!br) {
+            plain(op, i, pc, false);
+            continue;
+        }
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
+        const uint64_t dpc = pc + 4;
+        const uint64_t link = pc + 8;
+        const uint64_t target = dpc + (uint64_t(int64_t(int16_t(op & 0xFFFF))) << 2);
+        const uint64_t jtarget = (dpc & ~0x0FFFFFFFull) | (uint64_t(op & 0x03FFFFFF) << 2);
+        bool likely = false;
+        // Condicao em al (com os registros de antes do delay slot).
+        auto cond = [&](Cond c, bool vs_rt) {
+            ld(RAX, rs);
+            if (vs_rt && rt != 0) e.alu64_r_m(CMP, RAX, RBX, gpr_off(rt));
+            else e.alu64_r_imm(CMP, RAX, 0);
+            e.setcc(c, RAX);
+            e.mov8_m_r(RSP, kCondSlot, RAX);
+            e.mov64_r_imm32(RCX, int32_t(uint32_t(dpc + 4)));
+            e.mov64_r_imm32(RDX, int32_t(uint32_t(target)));
+            e.cmp8_m_imm(RSP, kCondSlot, 0);
+            e.cmov64(NE, RCX, RDX);
+            e.mov64_m_r(RSP, kNextSlot, RCX);
+        };
+        switch (op >> 26) {
+        case 0x00:
+            ld(RAX, rs);
+            e.mov64_m_r(RSP, kNextSlot, RAX);
+            if ((op & 0x3F) == 0x09 && rd != 0) e.mov64_m_imm(RBX, gpr_off(rd), int32_t(uint32_t(link)));
+            break;
+        case 0x01: {
+            const uint32_t k = rt & 3;
+            cond((k & 1) ? GE : L, false);
+            if (rt & 0x10) e.mov64_m_imm(RBX, gpr_off(31), int32_t(uint32_t(link)));
+            likely = k >= 2;
+            break;
+        }
+        case 0x02: case 0x03:
+            e.mov64_m_imm(RSP, kNextSlot, int32_t(uint32_t(jtarget)));
+            if ((op >> 26) == 0x03) e.mov64_m_imm(RBX, gpr_off(31), int32_t(uint32_t(link)));
+            break;
+        case 0x04: case 0x14: cond(E, true); likely = (op >> 26) == 0x14; break;
+        case 0x05: case 0x15: cond(NE, true); likely = (op >> 26) == 0x15; break;
+        case 0x06: case 0x16: cond(LE, false); likely = (op >> 26) == 0x16; break;
+        case 0x07: case 0x17: cond(G, false); likely = (op >> 26) == 0x17; break;
+        default: break;
+        }
+        if (likely) {
+            e.cmp8_m_imm(RSP, kCondSlot, 0);
+            e.jcc(E, likely_skip);
+            likely_used = true;
+        }
+        // Delay slot.
+        ++i;
+        pc += 4;
+        plain(word(paddr0 + 4 * i), i, pc, true);
+        e.mov64_r_m(RAX, RSP, kNextSlot);
+        e.mov64_m_r(RBX, kPc, RAX);
+        e.mov64_r_m(RCX, RSP, kNextSlot);
+        e.alu64_r_imm(ADD, RCX, 4);
+        e.mov64_m_r(RBX, kNpc, RCX);
+        chain(len);
+        if (likely_used) {
+            // Desvio "likely" nao tomado: o delay slot e anulado.
+            e.bind(likely_skip);
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(dpc + 4)));
+            e.mov64_m_r(RBX, kPc, RAX);
+            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(dpc + 8)));
+            chain(len - 1);
+        }
+    }
+    if (!branch_end && !cop0_block) {
+        const uint64_t next = pc0 + 4 * uint64_t(len);
+        e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
+        e.mov64_m_r(RBX, kPc, RAX);
+        e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
+        chain(len);
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint64_t at = pc0 + 4 * uint64_t(i);
+        if (!before[i].fixups.empty()) {
+            e.bind(before[i]);
+            e.mov64_m_imm(RBX, kPc, int32_t(uint32_t(at)));
+            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(at + 4)));
+            finish(i);
+        }
+        if (!exc[i].fixups.empty()) {
+            e.bind(exc[i]);
+            e.alu_r_imm(AND, RAX, 0x7FFFFFFF);
+            e.alu_r_r(ADD, R14, RAX);
+            e.jmp(after[i]);
+        }
+        if (!after[i].fixups.empty()) {
+            e.bind(after[i]);
+            finish(i + 1);
+        }
+    }
+    if (e.overflow()) return nullptr;
+    const uint8_t* body = code_ + code_used_;
+    code_used_ += (e.size() + 15) & ~size_t(15);
+    return body;
+}
+
+} // namespace playtendo::pandora

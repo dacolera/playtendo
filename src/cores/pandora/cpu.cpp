@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 #pragma STDC FENV_ACCESS ON
 
 namespace playtendo::pandora {
@@ -38,9 +42,30 @@ inline double as_d(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
 inline uint32_t bits_f(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
 inline uint64_t bits_d(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 
+// Executa f no modo de arredondamento do FCR31 e devolve as causas do host.
+#if defined(__x86_64__) && defined(__SSE2__)
+// No x86-64 as contas de float e double sao SSE: basta o MXCSR (campo RC nos
+// bits 13-14, flags nos bits 0-5), sem passar pela libm a cada operacao.
+constexpr uint32_t kMxcsrRound[4] = {0x0000, 0x6000, 0x4000, 0x2000};
+
+template <class F>
+uint32_t host_fp(uint32_t fcr31, F&& f) {
+    const uint32_t saved = _mm_getcsr();
+    _mm_setcsr((saved & ~0x603Fu) | kMxcsrRound[fcr31 & 3]);
+    f();
+    const uint32_t e = _mm_getcsr();
+    _mm_setcsr(saved & ~0x603Fu);
+    uint32_t c = 0;
+    if (e & 0x20) c |= kFpI;
+    if (e & 0x10) c |= kFpU;
+    if (e & 0x08) c |= kFpO;
+    if (e & 0x04) c |= kFpZ;
+    if (e & 0x01) c |= kFpV;
+    return c;
+}
+#else
 constexpr int kHostRound[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
 
-// Executa f no modo de arredondamento do FCR31 e devolve as causas do host.
 template <class F>
 uint32_t host_fp(uint32_t fcr31, F&& f) {
     std::feclearexcept(FE_ALL_EXCEPT);
@@ -56,10 +81,27 @@ uint32_t host_fp(uint32_t fcr31, F&& f) {
     if (e & FE_INVALID) c |= kFpV;
     return c;
 }
+#endif
 
 } // namespace
 
+Cpu::Cpu(CpuBus& bus) : bus_(bus) {
+    jit_ = std::make_unique<CpuJit>(*this);
+    if (!jit_->available()) jit_.reset();
+    else code_pages_ = jit_->code_pages();
+}
+
+Cpu::~Cpu() = default;
+
+void Cpu::set_jit_enabled(bool on) { jit_on_ = on; }
+
+void Cpu::jit_flush() {
+    if (jit_) jit_->flush();
+}
+
 void Cpu::power_on() {
+    jit_flush();
+    jctx_ = CpuJitCtx{};
     s = CpuState{};
     s.random = 31;
     s.status = 0x00400004;  // reset frio: ERL e BEV
@@ -385,6 +427,77 @@ uint32_t Cpu::step() {
     tick_count(cycles);
     s.cycles += cycles;
     return cycles;
+}
+
+// Contabilidade de varias instrucoes de uma vez (blocos nativos): o mesmo
+// efeito de `instrs` chamadas de step() que gastaram `cycles` no total.
+void Cpu::advance(uint32_t instrs, uint32_t cycles) {
+    instr_ += instrs;
+    uint32_t n = instrs, r = s.random;
+    const uint32_t w = s.wired;
+    if (n && (r <= w || r == 0)) {
+        r = 31;
+        --n;
+    }
+    if (n) {
+        if (w >= 31) {
+            r = 31;
+        } else {
+            // Random desce de 31 ate Wired e volta a 31: ciclo de 32 - Wired valores.
+            const uint32_t period = 32 - w;
+            r = 31 - (((31 - r) + n) % period);
+        }
+    }
+    s.random = r;
+    const uint32_t total = s.count_half + cycles;
+    const uint32_t inc = total / 2;
+    s.count_half = uint8_t(total & 1);
+    if (inc && uint32_t(s.compare - s.count - 1) < inc) s.cause |= 0x8000;  // IP7
+    s.count += inc;
+    s.cycles += cycles;
+    jctx_.pending = 0;
+}
+
+uint32_t Cpu::run(uint32_t budget) {
+    uint32_t used = 0;
+    jctx_.exit = 0;
+    const bool jit = jit_ && jit_on_ && !trace_ && fast_ram_;
+    while (used < budget && !jctx_.exit) {
+        if (jit && !s.branch && kernel_mode() && !(s.pc & 3)) {
+            const uint64_t pc = s.pc;
+            uint32_t pa = uint32_t(pc) & 0x1FFFFFFF;
+            bool ok, mapped = false;
+            if (pc - 0xFFFFFFFF80000000ull < 0x40000000ull) {
+                ok = true;
+            } else {
+                // Codigo mapeado (kuseg, kseg2/3) no modo de 32 bits: a mesma
+                // traducao que step() faria, sem tomar excecao aqui.
+                mapped = true;
+                ok = !(s.status & 0x80) && pc == sext32(uint32_t(pc)) && tlb_lookup(pc, Access::Fetch, pa, false);
+            }
+            if (ok && pa + 4 <= fast_ram_size_) {
+                // A interrupcao e conferida no comeco de cada bloco, como em step().
+                const bool irq = irq_intr_ ? (*irq_intr_ & *irq_mask_) != 0 : bus_.rcp_irq();
+                if (irq) s.cause |= 0x400;
+                else s.cause &= ~0x400u;
+                if (!((s.status & 7) == 1 && (s.cause & s.status & 0xFF00))) {
+                    // O bloco tambem para quando Count alcanca Compare.
+                    const uint32_t k = s.compare - s.count;
+                    const uint64_t to_compare = (k ? uint64_t(k) : (1ull << 32)) * 2 - s.count_half;
+                    uint64_t cap = budget - used;
+                    if (to_compare < cap) cap = to_compare;
+                    const uint32_t c = jit_->run(uint32_t(cap), pa, mapped);
+                    if (c) {
+                        advance(jctx_.instrs, c);
+                        used += c;
+                        continue;
+                    }
+                }
+            }
+        }
+        used += step();
+    }
+    return used;
 }
 
 void Cpu::branch(bool taken, uint64_t target, bool likely, bool link_ra) {

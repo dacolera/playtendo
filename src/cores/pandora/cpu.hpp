@@ -4,7 +4,10 @@
 // (NEC, "VR4300 User's Manual") e as notas de hardware do n64brew.
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <type_traits>
+
+#include "cores/pandora/cpu_jit.hpp"
 
 namespace playtendo::pandora {
 
@@ -52,11 +55,28 @@ static_assert(std::has_unique_object_representations_v<CpuState>);
 
 class Cpu {
 public:
-    explicit Cpu(CpuBus& bus) : bus_(bus) {}
+    explicit Cpu(CpuBus& bus);
+    ~Cpu();
 
     void power_on();
     // Executa uma instrucao (ou toma uma excecao); devolve os ciclos gastos.
     uint32_t step();
+    // Executa ate gastar pelo menos `budget` ciclos ou ate request_exit();
+    // devolve os ciclos gastos. Usa o recompilador quando pode.
+    uint32_t run(uint32_t budget);
+    // O barramento pede para a CPU parar depois da instrucao atual.
+    void request_exit() { jctx_.exit = 1; }
+    // Ciclos ja gastos no bloco nativo em andamento (0 fora dele).
+    uint32_t pending_cycles() const { return jctx_.pending; }
+    void set_jit_enabled(bool on);
+    // A RDRAM mudou em [paddr, paddr + size): descarta blocos daquelas paginas.
+    void invalidate_ram(uint32_t paddr, uint32_t size) {
+        if (!code_pages_ || size == 0) return;
+        const uint32_t last = (paddr + size - 1) >> 12;
+        for (uint32_t p = paddr >> 12; p <= last && p < CpuJit::kPages; ++p)
+            if (code_pages_[p]) jit_->invalidate_page(p);
+    }
+    void jit_flush();
 
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
         trace_ = out;
@@ -69,7 +89,8 @@ public:
     // kseg1) e os registros de interrupcao do MI (pedido = intr & mask).
     void set_fast_ram(const uint8_t* ram, uint32_t size) {
         fast_ram_ = ram;
-        fast_ram_size_ = size;
+        fast_ram_size_ = size > CpuJit::kPages * 4096 ? CpuJit::kPages * 4096 : size;
+        jit_flush();
     }
     void set_irq_regs(const uint32_t* intr, const uint32_t* mask) {
         irq_intr_ = intr;
@@ -82,6 +103,11 @@ public:
     CpuState s;
 
 private:
+    friend class CpuJit;
+    friend struct CpuJitHelpers;
+
+    void advance(uint32_t instrs, uint32_t cycles);
+
     enum Exc : uint32_t {
         kInt = 0, kMod = 1, kTlbl = 2, kTlbs = 3, kAdel = 4, kAdes = 5, kIbe = 6, kDbe = 7,
         kSys = 8, kBp = 9, kRi = 10, kCpu = 11, kOv = 12, kTr = 13, kFpe = 15, kWatch = 23,
@@ -134,6 +160,10 @@ private:
     uint32_t fast_ram_size_ = 0;
     const uint32_t* irq_intr_ = nullptr;
     const uint32_t* irq_mask_ = nullptr;
+    CpuJitCtx jctx_;
+    std::unique_ptr<CpuJit> jit_;
+    const uint8_t* code_pages_ = nullptr;
+    bool jit_on_ = true;
 };
 
 } // namespace playtendo::pandora
