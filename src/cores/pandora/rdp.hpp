@@ -59,6 +59,19 @@ private:
         int32_t dzpix;
     };
 
+    // Pipeline de pixel pre-decodificado por primitiva (os registros nao mudam
+    // no meio dela): entradas do combiner viram indices num vetor de slots.
+    enum Slot : uint8_t {
+        kComb = 0, kTex0 = 4, kTex1 = 8, kPrim = 12, kShade = 16, kEnv = 20, kOne = 24, kZero = 28,
+        kNoise = 32, kKeyC = 36, kK4 = 40, kKeyS = 44, kK5 = 48, kLod = 52, kPrimLod = 53, kSlots = 56
+    };
+    struct Plan {
+        uint8_t a[2][4], b[2][4], c[2][4], d[2][4];  // [ciclo][canal r,g,b,a]
+        int32_t slot[kSlots];
+    };
+    void prepare_plan();
+    Plan plan_{};
+
     bool execute(const uint64_t* w, uint32_t op);
     void triangle(const uint64_t* w, bool shade, bool tex, bool zbuf);
     void rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_t* w, bool flip);
@@ -79,12 +92,42 @@ private:
     uint32_t rand9();
 
     uint8_t rd8(uint32_t a) const { a &= 0xFFFFFF; return a < rdram_size_ ? rdram_[a] : 0; }
-    uint16_t rd16(uint32_t a) const { return uint16_t((rd8(a) << 8) | rd8(a + 1)); }
-    uint32_t rd32(uint32_t a) const { return (uint32_t(rd16(a)) << 16) | rd16(a + 2); }
+    // Caminho direto quando os bytes cabem na RDRAM sem dar a volta nos 24 bits.
+    uint16_t rd16(uint32_t a) const {
+        const uint32_t m = a & 0xFFFFFF;
+        if (m + 2 <= rdram_size_ && m <= 0xFFFFFE) return uint16_t((rdram_[m] << 8) | rdram_[m + 1]);
+        return uint16_t((rd8(a) << 8) | rd8(a + 1));
+    }
+    uint32_t rd32(uint32_t a) const {
+        const uint32_t m = a & 0xFFFFFF;
+        if (m + 4 <= rdram_size_ && m <= 0xFFFFFC)
+            return (uint32_t(rdram_[m]) << 24) | (uint32_t(rdram_[m + 1]) << 16) | (uint32_t(rdram_[m + 2]) << 8) | rdram_[m + 3];
+        return (uint32_t(rd16(a)) << 16) | rd16(a + 2);
+    }
     uint64_t rd64(uint32_t a) const { return (uint64_t(rd32(a)) << 32) | rd32(a + 4); }
     void wr8(uint32_t a, uint8_t v) { a &= 0xFFFFFF; if (a < rdram_size_) rdram_[a] = v; }
-    void wr16(uint32_t a, uint16_t v) { wr8(a, uint8_t(v >> 8)); wr8(a + 1, uint8_t(v)); }
-    void wr32(uint32_t a, uint32_t v) { wr16(a, uint16_t(v >> 16)); wr16(a + 2, uint16_t(v)); }
+    void wr16(uint32_t a, uint16_t v) {
+        const uint32_t m = a & 0xFFFFFF;
+        if (m + 2 <= rdram_size_ && m <= 0xFFFFFE) {
+            rdram_[m] = uint8_t(v >> 8);
+            rdram_[m + 1] = uint8_t(v);
+            return;
+        }
+        wr8(a, uint8_t(v >> 8));
+        wr8(a + 1, uint8_t(v));
+    }
+    void wr32(uint32_t a, uint32_t v) {
+        const uint32_t m = a & 0xFFFFFF;
+        if (m + 4 <= rdram_size_ && m <= 0xFFFFFC) {
+            rdram_[m] = uint8_t(v >> 24);
+            rdram_[m + 1] = uint8_t(v >> 16);
+            rdram_[m + 2] = uint8_t(v >> 8);
+            rdram_[m + 3] = uint8_t(v);
+            return;
+        }
+        wr16(a, uint16_t(v >> 16));
+        wr16(a + 2, uint16_t(v));
+    }
 
     uint8_t* rdram_ = nullptr;
     uint32_t rdram_size_ = 0;

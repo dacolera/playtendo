@@ -39,6 +39,17 @@ uint32_t z_decompress(uint32_t c) {
     return kZ[e].base + ((c & 0x7FF) << kZ[e].shift);
 }
 
+// Divisao exata do blender por d (1 a 63) para numeradores ate 2^16:
+// ceil(2^32 / d) erra menos que d / 2^32 por unidade.
+struct RecipTable {
+    uint64_t v[64];
+    constexpr RecipTable() : v{} {
+        for (int d = 1; d < 64; ++d) v[d] = ((1ull << 32) + uint64_t(d) - 1) / uint64_t(d);
+    }
+};
+constexpr RecipTable kRecipT;
+constexpr const uint64_t* kRecip = kRecipT.v;
+
 // Posicoes horizontais das duas amostras de cobertura em cada subscanline
 // (oitavos de pixel).
 constexpr int kCvgX[4][2] = {{0, 4}, {2, 6}, {0, 4}, {2, 6}};
@@ -409,30 +420,34 @@ void Rdp::copy_pixel(int x, int y, int32_t s105, int32_t t105, uint32_t tile) {
     }
 }
 
-void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+void Rdp::prepare_plan() {
     const uint64_t om = s.other_modes;
     const bool two = ((om >> 52) & 3) == 1;
-    const bool aa = (om >> 3) & 1;
-    if (!aa) cvg = 8;
-
-    auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
-    const Color prim = unpack(s.prim_color), env = unpack(s.env_color);
-    const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
-
-    Color tex0{}, tex1{};
-    if (tile != ~0u) {
-        tex0 = sample(tile, p.s, p.t);
-        tex1 = two ? sample((tile + 1) & 7, p.s, p.t) : tex0;
-    }
-    const Color shade = p.shade;
-    const int32_t noise = int32_t(rand9() & 0xFF);
-    const int32_t lod_frac = ((om >> 48) & 1) ? 0 : 255;  // sem LOD a fracao fica no maximo
-    const int32_t prim_lod = int32_t(s.prim_lod_frac);
-
-    // Combiner: (A - B) * C + D em cada canal.
     const uint64_t cb = s.combine;
-    Color combined{s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
-    auto run_cycle = [&](int cyc) {
+    int32_t* sl = plan_.slot;
+    auto put = [&](int at, uint32_t v) {
+        sl[at] = int32_t(v >> 24);
+        sl[at + 1] = int32_t((v >> 16) & 0xFF);
+        sl[at + 2] = int32_t((v >> 8) & 0xFF);
+        sl[at + 3] = int32_t(v & 0xFF);
+    };
+    put(kPrim, s.prim_color);
+    put(kEnv, s.env_color);
+    for (int i = 0; i < 4; ++i) {
+        sl[kOne + i] = 256;
+        sl[kZero + i] = 0;
+        sl[kK4 + i] = sext(s.k[4], 9);
+        sl[kK5 + i] = sext(s.k[5], 9);
+    }
+    const uint32_t keys[3] = {s.key_r, s.key_g, s.key_b};
+    for (int i = 0; i < 3; ++i) {
+        sl[kKeyC + i] = int32_t((keys[i] >> 8) & 0xFF);
+        sl[kKeyS + i] = int32_t(keys[i] & 0xFF);
+    }
+    sl[kKeyC + 3] = sl[kKeyS + 3] = 0;
+    sl[kLod] = ((om >> 48) & 1) ? 0 : 255;  // sem LOD a fracao fica no maximo
+    sl[kPrimLod] = int32_t(s.prim_lod_frac);
+    for (int cyc = 0; cyc < 2; ++cyc) {
         const uint32_t sa = cyc ? bits(cb, 37, 4) : bits(cb, 52, 4);
         const uint32_t sb = cyc ? bits(cb, 24, 4) : bits(cb, 28, 4);
         const uint32_t mu = cyc ? bits(cb, 32, 5) : bits(cb, 47, 5);
@@ -442,63 +457,75 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
         const uint32_t mua = cyc ? bits(cb, 18, 3) : bits(cb, 41, 3);
         const uint32_t ada = cyc ? bits(cb, 0, 3) : bits(cb, 9, 3);
         // No segundo ciclo do modo 2 ciclos as entradas de textura chegam trocadas.
-        const Color& t0 = (two && cyc) ? tex1 : tex0;
-        const Color& t1 = (two && cyc) ? tex0 : tex1;
-        auto pick = [&](uint32_t i, int ch) -> int32_t {
-            const Color* src[6] = {&combined, &t0, &t1, &prim, &shade, &env};
-            const Color& c = *src[i];
-            return ch == 0 ? c.r : ch == 1 ? c.g : c.b;
-        };
-        Color out;
+        const bool swap = two && cyc;
+        const uint8_t src[6] = {kComb, uint8_t(swap ? kTex1 : kTex0), uint8_t(swap ? kTex0 : kTex1), kPrim, kShade, kEnv};
         for (int ch = 0; ch < 3; ++ch) {
-            int32_t a = sa < 6 ? pick(sa, ch) : sa == 6 ? 256 : sa == 7 ? noise : 0;
-            int32_t b = sb < 6 ? pick(sb, ch) : sb == 6 ? int32_t((ch == 0 ? s.key_r : ch == 1 ? s.key_g : s.key_b) >> 8 & 0xFF) : sb == 7 ? sext(s.k[4], 9) : 0;
-            int32_t c;
-            if (mu < 6) c = pick(mu, ch);
+            plan_.a[cyc][ch] = uint8_t(sa < 6 ? src[sa] + ch : sa == 6 ? kOne : sa == 7 ? kNoise + ch : kZero);
+            plan_.b[cyc][ch] = uint8_t(sb < 6 ? src[sb] + ch : sb == 6 ? kKeyC + ch : sb == 7 ? kK4 : kZero);
+            uint8_t c;
+            if (mu < 6) c = uint8_t(src[mu] + ch);
             else switch (mu) {
-                case 6: c = int32_t((ch == 0 ? s.key_r : ch == 1 ? s.key_g : s.key_b) & 0xFF); break;
-                case 7: c = combined.a; break;
-                case 8: c = t0.a; break;
-                case 9: c = t1.a; break;
-                case 10: c = prim.a; break;
-                case 11: c = shade.a; break;
-                case 12: c = env.a; break;
-                case 13: c = lod_frac; break;
-                case 14: c = prim_lod; break;
-                case 15: c = sext(s.k[5], 9); break;
-                default: c = 0; break;
+                case 6: c = uint8_t(kKeyS + ch); break;
+                case 7: c = kComb + 3; break;
+                case 8: c = uint8_t(src[1] + 3); break;
+                case 9: c = uint8_t(src[2] + 3); break;
+                case 10: c = kPrim + 3; break;
+                case 11: c = kShade + 3; break;
+                case 12: c = kEnv + 3; break;
+                case 13: c = kLod; break;
+                case 14: c = kPrimLod; break;
+                case 15: c = kK5; break;
+                default: c = kZero; break;
             }
-            int32_t d = ad < 6 ? pick(ad, ch) : ad == 6 ? 256 : 0;
-            const int32_t v = ((a - b) * c + (d << 8) + 0x80) >> 8;
-            (ch == 0 ? out.r : ch == 1 ? out.g : out.b) = sext(uint32_t(v), 9);  // 9 bits com sinal, sem saturar
+            plan_.c[cyc][ch] = c;
+            plan_.d[cyc][ch] = uint8_t(ad < 6 ? src[ad] + ch : ad == 6 ? kOne : kZero);
         }
-        auto pick_a = [&](uint32_t i) -> int32_t {
-            switch (i) {
-            case 0: return combined.a;
-            case 1: return t0.a;
-            case 2: return t1.a;
-            case 3: return prim.a;
-            case 4: return shade.a;
-            case 5: return env.a;
-            case 6: return 256;
-            default: return 0;
-            }
-        };
-        const int32_t a = pick_a(saa), b = pick_a(sba), d = pick_a(ada);
-        int32_t c;
-        switch (mua) {
-        case 0: c = lod_frac; break;
-        case 6: c = prim_lod; break;
-        case 7: c = 0; break;
-        default: c = pick_a(mua); break;
+        auto pick_a = [&](uint32_t i) -> uint8_t { return uint8_t(i < 6 ? src[i] + 3 : i == 6 ? kOne : kZero); };
+        plan_.a[cyc][3] = pick_a(saa);
+        plan_.b[cyc][3] = pick_a(sba);
+        plan_.d[cyc][3] = pick_a(ada);
+        plan_.c[cyc][3] = mua == 0 ? kLod : mua == 6 ? kPrimLod : mua == 7 ? kZero : pick_a(mua);
+    }
+}
+
+void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+    const uint64_t om = s.other_modes;
+    const bool two = ((om >> 52) & 3) == 1;
+    const bool aa = (om >> 3) & 1;
+    if (!aa) cvg = 8;
+
+    auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
+    const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
+    int32_t* sl = plan_.slot;
+
+    if (tile != ~0u) {
+        const Color t0 = sample(tile, p.s, p.t);
+        const Color t1 = two ? sample((tile + 1) & 7, p.s, p.t) : t0;
+        sl[kTex0] = t0.r; sl[kTex0 + 1] = t0.g; sl[kTex0 + 2] = t0.b; sl[kTex0 + 3] = t0.a;
+        sl[kTex1] = t1.r; sl[kTex1 + 1] = t1.g; sl[kTex1 + 2] = t1.b; sl[kTex1 + 3] = t1.a;
+    } else {
+        for (int i = 0; i < 8; ++i) sl[kTex0 + i] = 0;
+    }
+    const Color shade = p.shade;
+    sl[kShade] = shade.r; sl[kShade + 1] = shade.g; sl[kShade + 2] = shade.b; sl[kShade + 3] = shade.a;
+    const int32_t noise = int32_t(rand9() & 0xFF);
+    sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = noise;
+    for (int i = 0; i < 4; ++i) sl[kComb + i] = s.comb[i];
+
+    // Combiner: (A - B) * C + D em cada canal, resultado com 9 bits de sinal
+    // sem saturar entre os ciclos.
+    auto run_cycle = [&](int cyc) {
+        int32_t r[4];
+        for (int ch = 0; ch < 4; ++ch) {
+            const int32_t v = ((sl[plan_.a[cyc][ch]] - sl[plan_.b[cyc][ch]]) * sl[plan_.c[cyc][ch]] + (sl[plan_.d[cyc][ch]] << 8) + 0x80) >> 8;
+            r[ch] = sext(uint32_t(v), 9);
         }
-        out.a = sext(uint32_t(((a - b) * c + (d << 8) + 0x80) >> 8), 9);
-        combined = out;
+        for (int ch = 0; ch < 4; ++ch) sl[kComb + ch] = r[ch];
     };
     if (two) run_cycle(0);
     run_cycle(1);
-    // So a saida final satura; entre os ciclos o valor segue com 9 bits.
-    combined = Color{clamp9(combined.r), clamp9(combined.g), clamp9(combined.b), clamp9(combined.a)};
+    // So a saida final satura.
+    const Color combined{clamp9(sl[kComb]), clamp9(sl[kComb + 1]), clamp9(sl[kComb + 2]), clamp9(sl[kComb + 3])};
     s.comb[0] = combined.r; s.comb[1] = combined.g; s.comb[2] = combined.b; s.comb[3] = combined.a;
 
     // Alpha usado no blender e no teste de alpha.
@@ -565,7 +592,7 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
         auto mix = [&](int32_t pc, int32_t mc) {
             int32_t v;
             if ((om >> 14) & 1) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
-            else v = (pc * a5 + mc * (b5 + 1) + (a5 + b5)) / (a5 + b5 + 1);
+            else v = int32_t((uint64_t(pc * a5 + mc * (b5 + 1) + (a5 + b5)) * kRecip[a5 + b5 + 1]) >> 32);
             return std::clamp(v, 0, 255);
         };
         return Color{mix(P.r, M.r), mix(P.g, M.g), mix(P.b, M.b), pix.a};
@@ -632,6 +659,7 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     const int cx0 = std::max(x0, sx0), cy0 = std::max(y0, sy0);
     const int cx1 = std::min({x1, sx1, int(s.ci_width) - 1}), cy1 = std::min(y1, sy1);
     const uint32_t tile = textured ? bits(w[0], 24, 3) : ~0u;
+    if (!fillcopy) prepare_plan();
     int32_t S = 0, T = 0, dsdx = 0, dtdy = 0;
     if (textured) {
         S = int16_t(w[1] >> 48);
@@ -708,6 +736,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
 
     const uint32_t cycle = (s.other_modes >> 52) & 3;
     const bool persp = (s.other_modes >> 51) & 1;
+    if (cycle < 2) prepare_plan();
     const int32_t y0s = yh & ~3;
     const int yfirst = std::max<int>(yh >> 2, int(s.sc_yh >> 2));
     const int ylast = std::min<int>((yl - 1) >> 2, int((s.sc_yl + 3) >> 2) - 1);
