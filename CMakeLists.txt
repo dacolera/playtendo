@@ -89,6 +89,7 @@ target_link_libraries(playtendo_atlas PUBLIC playtendo_core_interface)
 add_library(playtendo_pandora STATIC
   src/cores/pandora/cpu.cpp
   src/cores/pandora/pandora_core.cpp
+  src/cores/pandora/rsp.cpp
 )
 target_include_directories(playtendo_pandora PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_pandora PUBLIC playtendo_core_interface)
