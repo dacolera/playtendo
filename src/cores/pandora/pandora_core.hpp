@@ -93,6 +93,13 @@ public:
     // de jogos (save_db) ao carregar a ROM.
     void set_eeprom_kbit(int kbit) { eeprom_forced_ = kbit; eeprom_kbit_ = kbit; }
     int eeprom_kbit() const { return eeprom_kbit_; }
+    // Controller Pak (32 KiB de SRAM no controle): desligado por padrao. Ao
+    // ligar, o pak vem formatado; o conteudo pode ser lido e gravado pelo
+    // span (para guardar em arquivo).
+    void set_controller_pak(int port, bool on);
+    bool controller_pak_on(int port) const { return pak_on_[port & 3]; }
+    std::span<uint8_t> controller_pak(int port) { return {mempak_[port & 3], sizeof mempak_[0]}; }
+    static void format_controller_pak(std::span<uint8_t> pak);
     struct EepromStats { uint32_t ident = 0, reads = 0, writes = 0; };
     const EepromStats& eeprom_stats() const { return eep_stats_; }
     const CpuState& cpu_state() const { return cpu_.s; }
@@ -134,6 +141,7 @@ private:
     void simulated_boot();
     void vi_line();
     void render_field();
+    uint32_t vi_prev_origin_ = 0, vi_prev_yoff_ = 0;  // leitura do campo anterior (so para montar o quadro mostrado)
     void pi_dma(bool to_rdram);
     void si_dma(bool to_pif);
     void sp_dma(bool to_sp, uint32_t reg);
@@ -165,6 +173,8 @@ private:
     // nao diz o tamanho; a de 16 Kbit tambem atende quem le so os 64 blocos
     // da de 4 Kbit. Celulas apagadas leem 1.
     uint8_t eeprom_[2048];
+    uint8_t mempak_[4][32768];
+    bool pak_on_[4] = {};
     uint32_t rdram_regs_[256] = {};
     MiRegs mi_;
     ViRegs vi_;

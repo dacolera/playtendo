@@ -13,6 +13,7 @@
 //   --time       imprime o tempo de CPU da thread da emulacao e o de relogio,
 //                fps e o tempo de cada quadro (media, p50, p99, maximo)
 //   --frametimes ARQ grava o tempo de cada quadro (ms, um por linha)
+//   --pak        liga o Controller Pak (formatado) no controle 1
 //   --sweep      aperta Start e A em ciclos e classifica a imagem do VI no fim:
 //                ok, black (uma cor so e parada por 10 s) ou frozen (parada
 //                por 30 s); imprime uma linha SWEEP
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
     std::string png, fb_path, pif_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
-    bool regs = false, hash = false, timing = false, sweep = false;
+    bool regs = false, hash = false, timing = false, sweep = false, pak = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
         else if (a == "--frametimes" && i + 1 < argc) { frametimes_path = argv[++i]; timing = true; }
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--sweep") sweep = true;
+        else if (a == "--pak") pak = true;
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
         else if (a == "--emux") emux = true;
@@ -105,6 +107,7 @@ int main(int argc, char** argv) {
     if (emux) core.set_debug_log([](void*, const char* t, size_t n) { std::fwrite(t, 1, n, stdout); }, nullptr);
     if (rdp_threads >= 0) core.set_rdp_threads(unsigned(rdp_threads));
     if (eeprom >= 0) core.set_eeprom_kbit(eeprom);
+    if (pak) core.set_controller_pak(0, true);
     if (!pif_path.empty()) {
         std::ifstream pf(pif_path, std::ios::binary);
         const std::vector<uint8_t> pif((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());

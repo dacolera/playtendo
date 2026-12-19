@@ -63,6 +63,7 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 
 PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
     std::memset(eeprom_, 0xFF, sizeof eeprom_);
+    std::memset(mempak_, 0, sizeof mempak_);
     // Threads auxiliares para os pixels do RDP sem passar do que a maquina
     // tem: com 8 ou mais, 5 (a emulacao, a thread do RDP e as 5 deixam folga
     // para o frontend); com menos, ate 3. O resultado nao depende do numero.
@@ -383,9 +384,11 @@ void PandoraCore::render_field() {
     // O quadro lido nao pode estar com desenho pendente do RDP (com folga de
     // duas linhas, que os filtros e a interpolacao leem, e de dois pixels).
     {
-        const uint64_t fy_last = (uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10;
+        const uint64_t fy_last = (uint64_t(y_off) + uint64_t(h) * ys) >> 10;
         const uint64_t len = ((fy_last + 3) * fb_w) * bpp;
-        rdp_touch(origin, uint32_t(std::min<uint64_t>(len, 0x1000000)), false);
+        // Uma linha a mais de cada lado: as do outro campo podem vir dali.
+        const uint32_t row_b = fb_w * bpp, start = origin >= row_b ? origin - row_b : 0;
+        rdp_touch(start, uint32_t(std::min<uint64_t>(len + 2ull * row_b, 0x1000000)), false);
     }
     // Filtros do VI sobre o quadro de origem: antialiasing nos pixels de
     // cobertura parcial (modos 0 e 1), divot (mediana de 3 na horizontal
@@ -414,11 +417,12 @@ void PandoraCore::render_field() {
     // cobertura de 3 bits (16 bits: o bit do pixel e os 2 ocultos), com 2
     // pixels de margem de cada lado repetindo a borda.
     struct SrcRow { std::vector<uint32_t> c; std::vector<uint8_t> v; };
-    auto decode = [&](int32_t sy, SrcRow& r) {
+    auto decode = [&](uint32_t base, int32_t sy, SrcRow& r) {
         sy = std::clamp<int32_t>(sy, 0, int32_t(src_rows) - 1);
         r.c.resize(fb_w + 4);
         r.v.resize(fb_w + 4);
-        const uint32_t a0 = origin + uint32_t(sy) * fb_w * bpp;
+        uint32_t a0 = base + uint32_t(sy) * fb_w * bpp;
+        if (a0 + fb_w * bpp > rdram_.size()) a0 = origin + uint32_t(sy) * fb_w * bpp;
         if (bpp == 4) {
             for (uint32_t x = 0; x < fb_w; ++x) {
                 const uint32_t p = be32(&rdram_[a0 + x * 4]);
@@ -478,11 +482,44 @@ void PandoraCore::render_field() {
         return out;
     };
     const bool filters = type >= 2 && fb_w > 0 && src_rows > 0;
+    // Entrelacado: o quadro mostrado junta as linhas dos dois campos, e o
+    // campo que le o buffer mais abaixo fica nas linhas de baixo (impares).
+    // Se o campo anterior leu o mesmo buffer (mesma origem ou uma linha de
+    // diferenca), a posicao de leitura dos dois (origem mais y_off) decide a
+    // ordem e as linhas dele ficam. Se leu outro buffer, o jogo desenha uma
+    // imagem por campo e juntar as duas criaria listras em tudo que se move:
+    // as linhas do outro campo saem do buffer atual, uma linha acima ou
+    // abaixo, como o proprio jogo faz; ai o campo 0 e o de baixo (os jogos o
+    // apontam uma linha abaixo do campo 1). A saida de cada campo e a mesma;
+    // muda so o que fica nas linhas do outro.
+    const uint32_t stride = fb_w * bpp;
+    const uint32_t odiff = origin > vi_prev_origin_ ? origin - vi_prev_origin_ : vi_prev_origin_ - origin;
+    const bool same_buf = odiff == 0 || odiff == stride;
+    const bool synth = interlaced && !same_buf;
+    const uint32_t field = vi_.field;
+    uint32_t own_par = field ? 0u : 1u;  // paridade das linhas deste campo
+    if (interlaced && same_buf) {
+        const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_);
+        if (d > 0) own_par = 1;
+        else if (d < 0) own_par = 0;
+    }
+    vi_prev_origin_ = origin;
+    vi_prev_yoff_ = y_off;
+    const uint32_t other_origin = own_par ? (origin >= stride ? origin - stride : origin) : origin + stride;
     // Cada linha so le a RDRAM e grava a sua linha do quadro.
-    rdp_.for_rows(int(h), [&](int yi) {
-        const uint32_t y = uint32_t(yi);
-        const uint32_t fy = (y_off + y * ys) >> 10;
-        uint32_t* out = &frame_[size_t(interlaced ? y * 2 + vi_.field : y) * w];
+    rdp_.for_rows(int(synth ? h * 2 : h), [&](int yi) {
+        uint32_t y, row, base = origin;
+        if (synth) {
+            row = uint32_t(yi);
+            y = row >> 1;
+            if ((row & 1) != own_par) base = other_origin;
+        } else {
+            y = uint32_t(yi);
+            row = interlaced ? y * 2 + own_par : y;
+        }
+        const int64_t pos = int64_t(y_off) + int64_t(y) * ys;
+        const uint32_t fy = uint32_t(pos >> 10);
+        uint32_t* out = &frame_[size_t(row) * w];
         if (!filters || fy >= src_rows) {
             std::fill(out, out + w, 0u);
             return;
@@ -511,8 +548,8 @@ void PandoraCore::render_field() {
         // Modos 0 a 2 reamostram com interpolacao bilinear (fracao de 5
         // bits); o modo 3 repete o pixel.
         const bool lerp = ((vi_.ctrl >> 8) & 3) != 3;
-        const uint32_t yfrac = lerp ? ((y_off + y * ys) >> 5) & 31 : 0;
-        for (int k = 0; k < (yfrac ? 4 : 3); ++k) decode(int32_t(fy) - 1 + k, src[k]);
+        const uint32_t yfrac = lerp ? uint32_t(pos >> 5) & 31 : 0;
+        for (int k = 0; k < (yfrac ? 4 : 3); ++k) decode(base, int32_t(fy) - 1 + k, src[k]);
         proc_line(rowa, src[0], src[1], src[2]);
         if (yfrac) proc_line(rowb, src[1], src[2], src[3]);
         auto mix = [](uint32_t a, uint32_t b, uint32_t l) {
@@ -815,6 +852,63 @@ void PandoraCore::cic_challenge() {
 }
 
 
+// ------------------------------------------------------------ Controller Pak
+
+namespace {
+
+// CRC dos 32 bytes de dados de uma leitura ou escrita no acessorio: CRC-8 com
+// polinomio 0x85, sem reflexao e valor inicial 0.
+uint8_t pak_crc(const uint8_t* d) {
+    uint8_t crc = 0;
+    for (int i = 0; i < 32; ++i) {
+        crc ^= d[i];
+        for (int b = 0; b < 8; ++b) crc = uint8_t((crc & 0x80) ? (crc << 1) ^ 0x85 : crc << 1);
+    }
+    return crc;
+}
+
+// Os 5 bits baixos do endereco conferem os 11 de cima: cada bit ligado de 15
+// a 5 contribui com um valor fixo (tabela da documentacao do joybus).
+bool pak_addr_ok(uint16_t a) {
+    static constexpr uint8_t kTap[11] = {0x01, 0x1A, 0x0D, 0x1C, 0x0E, 0x07, 0x19, 0x16, 0x0B, 0x1F, 0x15};
+    uint8_t c = 0;
+    for (int i = 0; i < 11; ++i)
+        if (a & (0x8000 >> i)) c ^= kTap[i];
+    return c == (a & 0x1F);
+}
+
+} // namespace
+
+void PandoraCore::format_controller_pak(std::span<uint8_t> p) {
+    std::fill(p.begin(), p.end(), uint8_t(0));
+    if (p.size() < 0x500) return;
+    // Pagina 0: bloco de identificacao em 0x20, com copias em 0x60, 0x80 e 0xC0.
+    uint8_t id[32] = {};
+    for (int i = 0; i < 24; ++i) id[i] = uint8_t(0x50 + i * 7);  // numero de serie
+    id[0x19] = 0x01;  // controller pak
+    id[0x1A] = 0x01;  // um banco
+    uint16_t sum = 0;
+    for (int i = 0; i < 28; i += 2) sum = uint16_t(sum + ((id[i] << 8) | id[i + 1]));
+    const uint16_t inv = uint16_t(0xFFF2 - sum);
+    id[0x1C] = uint8_t(sum >> 8); id[0x1D] = uint8_t(sum);
+    id[0x1E] = uint8_t(inv >> 8); id[0x1F] = uint8_t(inv);
+    for (uint32_t off : {0x20u, 0x60u, 0x80u, 0xC0u}) std::memcpy(&p[off], id, 32);
+    // Paginas 1 e 2: tabela de paginas (e copia). Paginas 0 a 4 do sistema,
+    // 5 a 127 livres (valor 3); o byte 1 soma os bytes de 2 a 255.
+    for (uint32_t base : {0x100u, 0x200u}) {
+        uint32_t s = 0;
+        for (int pg = 5; pg < 128; ++pg) { p[base + pg * 2 + 1] = 3; s += 3; }
+        p[base + 1] = uint8_t(s);
+    }
+    // Paginas 3 e 4: tabela de notas vazia (zeros).
+}
+
+void PandoraCore::set_controller_pak(int port, bool on) {
+    port &= 3;
+    if (on && !pak_on_[port]) format_controller_pak(controller_pak(port));
+    pak_on_[port] = on;
+}
+
 void PandoraCore::joybus() {
     uint8_t* r = pif_ram_;
     if (r[63] & 0x08) r[63] &= ~0x08;  // fim do boot: o PIF para de vigiar
@@ -841,7 +935,30 @@ void PandoraCore::joybus() {
             if (present && t >= 1) {
                 switch (cmd[0]) {
                 case 0x00: case 0xFF:
-                    if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x00; ok = true; }
+                    // Terceiro byte: 1 com acessorio no controle, 2 sem.
+                    if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = pak_on_[ch] ? 0x01 : 0x02; ok = true; }
+                    break;
+                case 0x02:  // le 32 bytes do acessorio + CRC
+                    if (t >= 3 && rx >= 33) {
+                        const uint16_t a = uint16_t((cmd[1] << 8) | cmd[2]);
+                        const uint32_t addr = a & 0xFFE0u;
+                        const bool valid = pak_on_[ch] && pak_addr_ok(a);
+                        // De 0x8000 em diante o Controller Pak le zeros.
+                        if (valid && addr < 0x8000) std::memcpy(res, &mempak_[ch][addr], 32);
+                        else std::memset(res, 0, 32);
+                        res[32] = uint8_t(pak_crc(res) ^ (valid ? 0x00 : 0xFF));
+                        ok = true;
+                    }
+                    break;
+                case 0x03:  // grava 32 bytes no acessorio; responde o CRC deles
+                    if (t >= 35 && rx >= 1) {
+                        const uint16_t a = uint16_t((cmd[1] << 8) | cmd[2]);
+                        const uint32_t addr = a & 0xFFE0u;
+                        const bool valid = pak_on_[ch] && pak_addr_ok(a);
+                        if (valid && addr < 0x8000) std::memcpy(&mempak_[ch][addr], &cmd[3], 32);
+                        res[0] = uint8_t(pak_crc(&cmd[3]) ^ (valid ? 0x00 : 0xFF));
+                        ok = true;
+                    }
                     break;
                 case 0x01:
                     if (rx >= 4) {
@@ -1282,7 +1399,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof mempak_ + sizeof pak_on_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -1300,6 +1417,8 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
     put(eeprom_, sizeof eeprom_);
+    put(mempak_, sizeof mempak_);
+    put(pak_on_, sizeof pak_on_);
     put(rdram_regs_, sizeof rdram_regs_);
     put(&mi_, sizeof mi_); put(&vi_, sizeof vi_); put(&ai_, sizeof ai_); put(&pi_, sizeof pi_);
     put(&si_, sizeof si_); put(&sp_, sizeof sp_); put(&dp_, sizeof dp_); put(&ri_, sizeof ri_);
@@ -1324,6 +1443,8 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     rsp_.invalidate_imem(0, 0x1000);
     get(pif_ram_, sizeof pif_ram_);
     get(eeprom_, sizeof eeprom_);
+    get(mempak_, sizeof mempak_);
+    get(pak_on_, sizeof pak_on_);
     get(rdram_regs_, sizeof rdram_regs_);
     get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);
     cpu_.set_slow_mem(mi_.mode & 0x080);
