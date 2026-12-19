@@ -47,7 +47,6 @@ struct RspJitHelpers {
         r->execute(op);
         r->s.gpr[0] = 0;
     }
-    static void vec(Rsp* r, uint32_t op) { r->vector_op(op); }
     static void cop2(Rsp* r, uint32_t op) {
         r->cop2(op);
         r->s.gpr[0] = 0;
@@ -300,7 +299,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             e.mov_m_imm(RBX, gpr_off(rt), uimm << 16);
             return;
         case 0x12:
-            if (op & (1u << 25)) call_with(&RspJitHelpers::vec, op);
+            if (op & (1u << 25)) call_with(Rsp::vector_fn(op & 0x3F), op);
             else call_with(&RspJitHelpers::cop2, op);
             return;
         case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27:

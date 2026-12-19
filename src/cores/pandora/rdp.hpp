@@ -85,6 +85,11 @@ private:
 
     Color texel(uint32_t tile, int32_t s, int32_t t, bool* alpha_bit = nullptr);
     Color sample(uint32_t tile, int32_t s105, int32_t t105);
+    // Amostra especializada pelo formato do tile: Size = tamanho do texel,
+    // F = variante do formato, Tl = TLUT (0 nao, 1 RGBA16, 2 IA16).
+    template <uint32_t Size, uint32_t F, uint32_t Tl>
+    Color sample_t(const RdpTile& tl, int32_t s105, int32_t t105);
+    using SampleFn = Color (Rdp::*)(const RdpTile&, int32_t, int32_t);
     uint32_t raw_texel(const RdpTile& tl, int32_t s, int32_t t);
     int32_t tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac);
     int32_t wrap(const RdpTile& tl, int32_t c, bool is_t);

@@ -647,6 +647,28 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.jmp_to(dispatch_);
     };
 
+    // Laco ocioso (desvio incondicional para si mesmo com nop no delay slot):
+    // cada volta so gasta 2 ciclos e 2 instrucoes, entao as voltas que cabem
+    // no limite sao contadas de uma vez; a ultima checagem sai como antes.
+    if (len == 2 && branch_end && !cop0_block && word(paddr0 + 4) == 0) {
+        const uint32_t op = word(paddr0);
+        const bool self_b = op == 0x1000FFFFu;  // beq zero, zero, .
+        const bool self_j = (op >> 26) == 0x02 && (op & 0x03FFFFFF) == ((uint32_t(pc0) >> 2) & 0x03FFFFFF) &&
+                            ((pc0 + 4) & ~0x0FFFFFFFull) == (pc0 & ~0x0FFFFFFFull);
+        if (self_b || self_j) {
+            Label skip;
+            e.alu_r_imm(CMP, RBP, 1);
+            e.jcc(LE, skip);
+            e.mov_r_r(RAX, RBP);
+            e.shift_imm(SHR, RAX, 1);
+            e.alu_r_r(ADD, RAX, RAX);
+            e.alu_m_r(ADD, R15, kInstrs, RAX);
+            e.alu_r_r(ADD, R14, RAX);
+            e.alu_r_r(SUB, RBP, RAX);
+            e.bind(skip);
+        }
+    }
+
     Label likely_skip;
     bool likely_used = false;
     uint64_t pc = pc0;

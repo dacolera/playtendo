@@ -68,6 +68,11 @@ private:
     void execute(uint32_t op);
     void cop2(uint32_t op);
     void vector_op(uint32_t op);
+    // Uma variante por funcao (0 a 63), para o JIT chamar direto.
+    template <uint32_t Fn> void vector_op_fn(uint32_t op);
+    using VecFn = void (*)(Rsp*, uint32_t);
+    static VecFn vector_fn(uint32_t fn);
+    template <uint32_t Fn> static void vec_entry(Rsp* r, uint32_t op) { r->vector_op_fn<Fn>(op); }
     // Implementacao escalar de referencia (tambem usada nas operacoes raras).
     void vector_op_scalar(uint32_t op);
     void vector_op_core(uint32_t op, int64_t* acc);
