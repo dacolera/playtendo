@@ -90,6 +90,7 @@ public:
     uint64_t instructions() const { return cpu_.instructions(); }
     Cic cic() const { return cic_; }
     const ViRegs& vi() const { return vi_; }
+    const MiRegs& mi() const { return mi_; }
     // Le a RDRAM (endereco fisico) sem efeito colateral.
     uint32_t rdram_word(uint32_t addr) const;
     bool sp_running() const { return !(sp_.status & 1); }

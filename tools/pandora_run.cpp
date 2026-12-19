@@ -147,6 +147,8 @@ int main(int argc, char** argv) {
         const auto& v = core.vi();
         std::printf("VI ctrl=%08X origin=%06X width=%u h_video=%08X v_video=%08X xs=%08X ys=%08X\n", v.ctrl, v.origin,
                     v.width, v.h_video, v.v_video, v.x_scale, v.y_scale);
+        const auto& m = core.mi();
+        std::printf("VI v_intr=%03X v_current=%03X line=%u  MI intr=%02X mask=%02X\n", v.v_intr, v.v_current, v.line, m.intr, m.mask);
     }
     if (hash) {
         uint32_t w = 0, h = 0;
