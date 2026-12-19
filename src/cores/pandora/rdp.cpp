@@ -1332,7 +1332,7 @@ uint32_t Rdp::tri_row_count(const TriRow& r) const {
     uint32_t n = 0;
     for (int x = r.x0; x <= r.x1; ++x) {
         if (x >= r.in_lo && x <= r.in_hi) {
-            if (r.full) ++n;
+            if (s0_only_ ? r.valid[0] : r.full != 0) ++n;
             continue;
         }
         if (s0_only_) {
@@ -1361,7 +1361,9 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         uint32_t cvg = 0;
         int offx = 0, offy = -1;  // primeira amostra coberta (quartos de pixel e de linha)
         if (x >= r.in_lo && x <= r.in_hi) {
-            cvg = r.full;
+            // No miolo todas as amostras das sublinhas validas estao cobertas;
+            // sem AA so a amostra (0,0) conta, e ela e da sublinha 0.
+            cvg = s0_only_ ? (r.valid[0] ? 8 : 0) : r.full;
         } else if (s0_only_) {
             cvg = sample0(r, x) ? 8 : 0;
         } else {

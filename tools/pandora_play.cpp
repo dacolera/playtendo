@@ -1,0 +1,345 @@
+// pandora_play: roda o Pandora (N64) numa janela, com som, teclado e controle.
+//
+// Ferramenta de desenvolvimento para o desktop (Linux): o SDL2 e carregado em
+// tempo de execucao (libSDL2-2.0.so.0), entao o build nao precisa dos headers
+// dele. O frontend do PS5 e outro.
+//
+// Uso: pandora_play ROM [opcoes]
+//   ROM            .z64, .n64, .v64 ou .zip com a ROM dentro (lido com unzip)
+//   --scale P      janela com P% da tela (padrao 50), centralizada
+//   --display N    tela onde abrir (padrao 0, a principal)
+//   --fullscreen   abre em tela cheia (F11 alterna)
+//   --no-pak       sem Controller Pak no controle 1
+//   --saves DIR    pasta dos saves (padrao ~/.local/share/playtendo/saves)
+//
+// O Controller Pak (DIR/<nome>.mpk) e a EEPROM (DIR/<nome>.eep) sao lidos ao
+// abrir e gravados a cada poucos segundos quando mudam e ao sair.
+//
+// Controle (layout do SDL, estilo Xbox): analogico esquerdo = analogico,
+// direcional = direcional, A = A, X = B, B = C-baixo, Y = C-cima, analogico
+// direito = botoes C, LB/RB = L/R, gatilhos = Z, Start = Start.
+// Teclado: setas = analogico, Enter = Start, Z = A, X = B, A = Z, Q/W = L/R,
+// I/K/J/L = botoes C, T/F/G/H = direcional, F11 = tela cheia, Esc = sair.
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "cores/pandora/pandora_core.hpp"
+
+using namespace playtendo;
+
+namespace {
+
+// Pedacos da ABI do SDL2 usados aqui.
+struct SdlRect { int x, y, w, h; };
+struct SdlAudioSpec { int freq; uint16_t format; uint8_t channels, silence; uint16_t samples, padding; uint32_t size; void* cb; void* ud; };
+constexpr uint32_t kInitVideo = 0x20, kInitAudio = 0x10, kInitController = 0x2000, kInitEvents = 0x4000;
+constexpr uint32_t kEvQuit = 0x100, kEvKeyDown = 0x300, kEvPadAdded = 0x653, kEvPadRemoved = 0x654;
+constexpr uint32_t kWinShown = 0x4, kWinResizable = 0x20, kWinFullDesktop = 0x1001;
+constexpr uint32_t kFmtRgb888 = 0x16161804, kAudioS16 = 0x8010;
+constexpr int kAxLX = 0, kAxLY = 1, kAxRX = 2, kAxRY = 3, kAxTL = 4, kAxTR = 5;
+constexpr int kBtA = 0, kBtB = 1, kBtX = 2, kBtY = 3, kBtStart = 6, kBtLB = 9, kBtRB = 10;
+constexpr int kBtUp = 11, kBtDown = 12, kBtLeft = 13, kBtRight = 14;
+
+struct Sdl {
+    void* so = nullptr;
+#define SDL_FN(name, ret, ...) ret (*name)(__VA_ARGS__) = nullptr;
+#define SDL_LIST(X)                                                                         \
+    X(SDL_Init, int, uint32_t)                                                              \
+    X(SDL_Quit, void)                                                                       \
+    X(SDL_GetError, const char*)                                                            \
+    X(SDL_SetHint, int, const char*, const char*)                                           \
+    X(SDL_GetDisplayBounds, int, int, SdlRect*)                                             \
+    X(SDL_CreateWindow, void*, const char*, int, int, int, int, uint32_t)                   \
+    X(SDL_GetWindowBordersSize, int, void*, int*, int*, int*, int*)                         \
+    X(SDL_SetWindowPosition, void, void*, int, int)                                         \
+    X(SDL_SetWindowFullscreen, int, void*, uint32_t)                                        \
+    X(SDL_CreateRenderer, void*, void*, int, uint32_t)                                      \
+    X(SDL_RenderSetLogicalSize, int, void*, int, int)                                       \
+    X(SDL_CreateTexture, void*, void*, uint32_t, int, int, int)                             \
+    X(SDL_DestroyTexture, void, void*)                                                      \
+    X(SDL_UpdateTexture, int, void*, const void*, const void*, int)                         \
+    X(SDL_RenderClear, int, void*)                                                          \
+    X(SDL_RenderCopy, int, void*, void*, const void*, const void*)                          \
+    X(SDL_RenderPresent, void, void*)                                                       \
+    X(SDL_PollEvent, int, void*)                                                            \
+    X(SDL_GetKeyboardState, const uint8_t*, int*)                                           \
+    X(SDL_NumJoysticks, int)                                                                \
+    X(SDL_IsGameController, int, int)                                                       \
+    X(SDL_GameControllerOpen, void*, int)                                                   \
+    X(SDL_GameControllerClose, void, void*)                                                 \
+    X(SDL_GameControllerName, const char*, void*)                                           \
+    X(SDL_GameControllerGetAttached, int, void*)                                            \
+    X(SDL_GameControllerGetAxis, int16_t, void*, int)                                       \
+    X(SDL_GameControllerGetButton, uint8_t, void*, int)                                     \
+    X(SDL_OpenAudioDevice, uint32_t, const char*, int, const SdlAudioSpec*, SdlAudioSpec*, int) \
+    X(SDL_QueueAudio, int, uint32_t, const void*, uint32_t)                                 \
+    X(SDL_GetQueuedAudioSize, uint32_t, uint32_t)                                           \
+    X(SDL_PauseAudioDevice, void, uint32_t, int)                                            \
+    X(SDL_Delay, void, uint32_t)
+    SDL_LIST(SDL_FN)
+#undef SDL_FN
+
+    bool load() {
+        so = dlopen("libSDL2-2.0.so.0", RTLD_NOW);
+        if (!so) return false;
+        bool ok = true;
+#define SDL_SYM(name, ret, ...)                                              \
+    name = reinterpret_cast<ret (*)(__VA_ARGS__)>(dlsym(so, #name));     \
+    if (!name) { std::fprintf(stderr, "SDL2 sem %s\n", #name); ok = false; }
+        SDL_LIST(SDL_SYM)
+#undef SDL_SYM
+        return ok;
+    }
+};
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::vector<uint8_t> d;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        uint8_t buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) d.insert(d.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    return d;
+}
+
+bool write_file(const std::string& path, std::span<const uint8_t> d) {
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(d.data(), 1, d.size(), f) == d.size();
+    if (std::fclose(f) != 0 || !ok) return false;
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+// ROM de dentro de um .zip, pelo unzip do sistema (sem shell: o nome do
+// arquivo vai direto como argumento).
+std::vector<uint8_t> read_zip(const std::string& path) {
+    std::vector<uint8_t> d;
+    int fd[2];
+    if (pipe(fd) != 0) return d;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fd[1], 1);
+        if (const int nul = open("/dev/null", O_WRONLY); nul >= 0) dup2(nul, 2);
+        close(fd[0]);
+        close(fd[1]);
+        execlp("unzip", "unzip", "-p", "-C", path.c_str(), "*.z64", "*.n64", "*.v64", nullptr);
+        _exit(127);
+    }
+    close(fd[1]);
+    uint8_t buf[65536];
+    for (;;) {
+        const ssize_t n = read(fd[0], buf, sizeof buf);
+        if (n > 0) d.insert(d.end(), buf, buf + n);
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return d;
+}
+
+std::string stem_of(const std::string& path) {
+    const auto slash = path.find_last_of('/');
+    std::string s = slash == std::string::npos ? path : path.substr(slash + 1);
+    const auto dot = s.find_last_of('.');
+    return dot == std::string::npos ? s : s.substr(0, dot);
+}
+
+void make_dirs(const std::string& dir) {
+    for (size_t i = 1; i <= dir.size(); ++i)
+        if (i == dir.size() || dir[i] == '/') mkdir(dir.substr(0, i).c_str(), 0755);
+}
+
+int16_t dead(int16_t v) { return int16_t(std::abs(v) < 4000 ? 0 : v); }
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "uso: %s ROM [--scale P] [--display N] [--fullscreen] [--no-pak] [--saves DIR]\n", argv[0]);
+        return 2;
+    }
+    std::string rom_path = argv[1];
+    int scale = 50, display = 0;
+    bool fullscreen = false, pak = true;
+    const char* home = std::getenv("HOME");
+    std::string saves = std::string(home ? home : ".") + "/.local/share/playtendo/saves";
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--scale" && i + 1 < argc) scale = std::clamp(std::atoi(argv[++i]), 10, 100);
+        else if (a == "--display" && i + 1 < argc) display = std::atoi(argv[++i]);
+        else if (a == "--fullscreen") fullscreen = true;
+        else if (a == "--no-pak") pak = false;
+        else if (a == "--saves" && i + 1 < argc) saves = argv[++i];
+        else { std::fprintf(stderr, "opcao desconhecida: %s\n", a.c_str()); return 2; }
+    }
+
+    const bool zip = rom_path.size() > 4 && (rom_path.compare(rom_path.size() - 4, 4, ".zip") == 0 || rom_path.compare(rom_path.size() - 4, 4, ".ZIP") == 0);
+    const std::vector<uint8_t> rom = zip ? read_zip(rom_path) : read_file(rom_path);
+    pandora::PandoraCore core;
+    if (rom.empty() || !core.load_rom(rom)) {
+        std::fprintf(stderr, "nao consegui carregar a ROM %s\n", rom_path.c_str());
+        return 3;
+    }
+
+    make_dirs(saves);
+    const std::string base = saves + "/" + stem_of(rom_path);
+    const std::string pak_path = base + ".mpk", eep_path = base + ".eep";
+    if (pak) {
+        core.set_controller_pak(0, true);
+        const auto d = read_file(pak_path);
+        auto p = core.controller_pak(0);
+        if (d.size() == p.size()) std::copy(d.begin(), d.end(), p.begin());
+    }
+    {
+        const auto d = read_file(eep_path);
+        auto e = core.battery_ram();
+        if (!e.empty() && d.size() == e.size()) std::copy(d.begin(), d.end(), e.begin());
+    }
+    std::vector<uint8_t> pak_saved(core.controller_pak(0).begin(), core.controller_pak(0).end());
+    std::vector<uint8_t> eep_saved(core.battery_ram().begin(), core.battery_ram().end());
+    auto save = [&] {
+        auto p = core.controller_pak(0);
+        if (pak && !std::equal(p.begin(), p.end(), pak_saved.begin())) {
+            if (write_file(pak_path, p)) pak_saved.assign(p.begin(), p.end());
+            else std::fprintf(stderr, "nao gravei %s\n", pak_path.c_str());
+        }
+        auto e = core.battery_ram();
+        if (!e.empty() && !std::equal(e.begin(), e.end(), eep_saved.begin())) {
+            if (write_file(eep_path, e)) eep_saved.assign(e.begin(), e.end());
+            else std::fprintf(stderr, "nao gravei %s\n", eep_path.c_str());
+        }
+    };
+
+    Sdl sdl;
+    if (!sdl.load()) { std::fprintf(stderr, "preciso da libSDL2-2.0.so.0\n"); return 1; }
+    if (sdl.SDL_Init(kInitVideo | kInitAudio | kInitController | kInitEvents) != 0) {
+        std::fprintf(stderr, "SDL_Init: %s\n", sdl.SDL_GetError());
+        return 1;
+    }
+    sdl.SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "linear");
+    sdl.SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+
+    // Janela com scale% da tela, centralizada contando a barra de titulo.
+    SdlRect b{0, 0, 1920, 1080};
+    sdl.SDL_GetDisplayBounds(display, &b);
+    const int w = b.w * scale / 100, h = b.h * scale / 100;
+    void* win = sdl.SDL_CreateWindow("Pandora", b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h, kWinShown | kWinResizable);
+    if (!win) { std::fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.SDL_GetError()); return 1; }
+    void* ren = sdl.SDL_CreateRenderer(win, -1, 0x2 | 0x4);  // acelerado, vsync
+    if (!ren) { std::fprintf(stderr, "SDL_CreateRenderer: %s\n", sdl.SDL_GetError()); return 1; }
+    int top = 0, left = 0, bottom = 0, right = 0;
+    for (int i = 0; i < 20 && sdl.SDL_GetWindowBordersSize(win, &top, &left, &bottom, &right) == 0 && top == 0; ++i) {
+        void* ev = std::calloc(1, 64);
+        while (sdl.SDL_PollEvent(ev)) {}
+        std::free(ev);
+        sdl.SDL_Delay(10);
+    }
+    sdl.SDL_SetWindowPosition(win, b.x + (b.w - w) / 2, b.y + (b.h - (h + top + bottom)) / 2 + top);
+    if (fullscreen) sdl.SDL_SetWindowFullscreen(win, kWinFullDesktop);
+
+    SdlAudioSpec want{48000, kAudioS16, 2, 0, 1024, 0, 0, nullptr, nullptr}, have{};
+    const uint32_t dev = sdl.SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (dev) sdl.SDL_PauseAudioDevice(dev, 0);
+    else std::fprintf(stderr, "sem audio: %s\n", sdl.SDL_GetError());
+
+    void* pad = nullptr;
+    auto open_pad = [&] {
+        for (int i = 0; !pad && i < sdl.SDL_NumJoysticks(); ++i)
+            if (sdl.SDL_IsGameController(i) && (pad = sdl.SDL_GameControllerOpen(i)))
+                std::fprintf(stderr, "controle: %s\n", sdl.SDL_GameControllerName(pad));
+    };
+    open_pad();
+
+    void* tex = nullptr;
+    uint32_t tw = 0, th = 0;
+    uint8_t ev[64];
+    uint64_t frame = 0;
+    for (;;) {
+        bool quit = false;
+        while (sdl.SDL_PollEvent(ev)) {
+            uint32_t type;
+            std::memcpy(&type, ev, 4);
+            if (type == kEvQuit) quit = true;
+            else if (type == kEvKeyDown) {
+                int32_t sc;
+                std::memcpy(&sc, ev + 16, 4);
+                if (sc == 68) { fullscreen = !fullscreen; sdl.SDL_SetWindowFullscreen(win, fullscreen ? kWinFullDesktop : 0); }
+            } else if (type == kEvPadAdded) open_pad();
+            else if (type == kEvPadRemoved && pad && !sdl.SDL_GameControllerGetAttached(pad)) {
+                sdl.SDL_GameControllerClose(pad);
+                pad = nullptr;
+                open_pad();
+            }
+        }
+        const uint8_t* k = sdl.SDL_GetKeyboardState(nullptr);
+        if (quit || k[41]) break;
+
+        InputFrame in{};
+        auto& p = in.port[0];
+        auto key = [&](int sc, uint32_t btn) { if (k[sc]) p.buttons |= btn; };
+        key(40, BTN_START); key(29, BTN_A); key(27, BTN_B); key(4, BTN_Z); key(20, BTN_L); key(26, BTN_R);
+        key(12, BTN_C_UP); key(14, BTN_C_DOWN); key(13, BTN_C_LEFT); key(15, BTN_C_RIGHT);
+        key(23, BTN_UP); key(10, BTN_DOWN); key(9, BTN_LEFT); key(11, BTN_RIGHT);
+        int ax = (k[79] ? 32000 : 0) - (k[80] ? 32000 : 0), ay = (k[81] ? 32000 : 0) - (k[82] ? 32000 : 0);
+        if (pad) {
+            auto btn = [&](int b, uint32_t n64) { if (sdl.SDL_GameControllerGetButton(pad, b)) p.buttons |= n64; };
+            btn(kBtA, BTN_A); btn(kBtX, BTN_B); btn(kBtB, BTN_C_DOWN); btn(kBtY, BTN_C_UP);
+            btn(kBtStart, BTN_START); btn(kBtLB, BTN_L); btn(kBtRB, BTN_R);
+            btn(kBtUp, BTN_UP); btn(kBtDown, BTN_DOWN); btn(kBtLeft, BTN_LEFT); btn(kBtRight, BTN_RIGHT);
+            if (sdl.SDL_GameControllerGetAxis(pad, kAxTL) > 12000 || sdl.SDL_GameControllerGetAxis(pad, kAxTR) > 12000) p.buttons |= BTN_Z;
+            const int rx = sdl.SDL_GameControllerGetAxis(pad, kAxRX), ry = sdl.SDL_GameControllerGetAxis(pad, kAxRY);
+            if (rx > 16000) p.buttons |= BTN_C_RIGHT;
+            if (rx < -16000) p.buttons |= BTN_C_LEFT;
+            if (ry > 16000) p.buttons |= BTN_C_DOWN;
+            if (ry < -16000) p.buttons |= BTN_C_UP;
+            const int lx = dead(sdl.SDL_GameControllerGetAxis(pad, kAxLX)), ly = dead(sdl.SDL_GameControllerGetAxis(pad, kAxLY));
+            if (lx || ly) { ax = lx; ay = ly; }
+        }
+        p.analog_x = int16_t(std::clamp(ax, -32767, 32767));
+        p.analog_y = int16_t(std::clamp(ay, -32767, 32767));
+
+        core.run_frame(in, true);
+        const auto a = core.get_audio_samples();
+        if (dev && !a.empty()) {
+            // O audio dita o ritmo: com mais de 1/8 s na fila, espera esvaziar.
+            while (sdl.SDL_GetQueuedAudioSize(dev) > 48000 * 4 / 8) sdl.SDL_Delay(1);
+            sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
+        }
+        uint32_t fw = 0, fh = 0;
+        const uint32_t* fb = core.get_framebuffer(fw, fh);
+        if (fb && fw && fh) {
+            if (fw != tw || fh != th) {
+                if (tex) sdl.SDL_DestroyTexture(tex);
+                tex = sdl.SDL_CreateTexture(ren, kFmtRgb888, 1, int(fw), int(fh));
+                sdl.SDL_RenderSetLogicalSize(ren, 4, 3);  // mantem 4:3
+                tw = fw;
+                th = fh;
+            }
+            sdl.SDL_UpdateTexture(tex, nullptr, fb, int(fw * 4));
+        }
+        sdl.SDL_RenderClear(ren);
+        if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
+        sdl.SDL_RenderPresent(ren);
+        if (++frame % 300 == 0) save();
+    }
+    save();
+    if (pad) sdl.SDL_GameControllerClose(pad);
+    sdl.SDL_Quit();
+    return 0;
+}
