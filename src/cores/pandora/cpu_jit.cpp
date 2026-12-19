@@ -185,10 +185,10 @@ void CpuJit::flush() {
 
 void CpuJit::invalidate_page(uint32_t page) {
     if (page >= kPages) return;
-    delete[] tbl_[page];
-    tbl_[page] = nullptr;
-    delete[] tbl_[kPages + page];
-    tbl_[kPages + page] = nullptr;
+    // As entradas so sao zeradas: blocos encadeados direto leem a celula do
+    // alvo, que precisa continuar no mesmo lugar (so flush() libera).
+    for (uint32_t k : {page, kPages + page})
+        if (tbl_[k]) std::fill(tbl_[k], tbl_[k] + 1024, nullptr);
     code_page_[page] = 0;
     ++page_gen_[page];
     cpu_.jctx_.exit = 1;  // o bloco atual pode ter acabado de mudar
@@ -815,6 +815,33 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.alu_r_imm(SUB, RBP, n);
         e.jmp_to(dispatch_);
     };
+    // Proximo pc conhecido na compilacao (s.pc e s.npc ja gravados): em vez do
+    // despacho generico, le direto a celula da tabela daquele pc (a mesma que
+    // o despacho consultaria) e salta; celula vazia cai no despacho.
+    auto chain_to = [&](uint32_t n, uint64_t next) {
+        const uint64_t off = next - 0xFFFFFFFF80000000ull;
+        const uint32_t pa = uint32_t(next) & 0x1FFFFFFF;
+        if (off >= 0x40000000ull || (next & 3) || pa > ram_size - 4) {
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
+            chain(n);
+            return;
+        }
+        const uint32_t idx = (uint32_t(off >> 29) << 11) | (pa >> 12);
+        if (!tbl_[idx]) tbl_[idx] = new const uint8_t*[1024]();
+        const uint8_t** cell = &tbl_[idx][(pa & 0xFFF) >> 2];
+        e.alu_m_imm(ADD, R15, kInstrs, n);
+        e.alu_r_imm(ADD, R14, n);
+        e.alu_r_imm(SUB, RBP, n);
+        e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
+        e.mov_r64_imm(R8, uint64_t(cell));
+        e.mov64_r_m(R8, R8, 0);
+        e.test64_r_r(R8, R8);
+        Label miss;
+        e.jcc(E, miss);
+        e.jmp_r(R8);
+        e.bind(miss);
+        e.jmp_to(dispatch_);
+    };
 
     // Laco ocioso (desvio incondicional para si mesmo com nop no delay slot):
     // cada volta so gasta 2 ciclos e 2 instrucoes, entao as voltas que cabem
@@ -909,19 +936,34 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         ++i;
         pc += 4;
         plain(word(paddr0 + 4 * i), i, pc, true);
-        e.mov64_r_m(RAX, RSP, kNextSlot);
-        e.mov64_m_r(RBX, kPc, RAX);
-        e.mov64_r_m(RCX, RSP, kNextSlot);
-        e.alu64_r_imm(ADD, RCX, 4);
-        e.mov64_m_r(RBX, kNpc, RCX);
-        chain(len);
+        auto to_const = [&](uint32_t n, uint64_t next) {
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
+            e.mov64_m_r(RBX, kPc, RAX);
+            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
+            chain_to(n, next);
+        };
+        const uint32_t kind = op >> 26;
+        if (kind == 0x02 || kind == 0x03) {  // J, JAL: destino fixo
+            to_const(len, jtarget);
+        } else if (kind != 0x00) {  // desvios condicionais: os dois destinos sao fixos
+            Label not_taken;
+            e.cmp8_m_imm(RSP, kCondSlot, 0);
+            e.jcc(E, not_taken);
+            to_const(len, target);
+            e.bind(not_taken);
+            to_const(len, dpc + 4);
+        } else {  // JR, JALR
+            e.mov64_r_m(RAX, RSP, kNextSlot);
+            e.mov64_m_r(RBX, kPc, RAX);
+            e.mov64_r_m(RCX, RSP, kNextSlot);
+            e.alu64_r_imm(ADD, RCX, 4);
+            e.mov64_m_r(RBX, kNpc, RCX);
+            chain(len);
+        }
         if (likely_used) {
             // Desvio "likely" nao tomado: o delay slot e anulado.
             e.bind(likely_skip);
-            e.mov64_r_imm32(RAX, int32_t(uint32_t(dpc + 4)));
-            e.mov64_m_r(RBX, kPc, RAX);
-            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(dpc + 8)));
-            chain(len - 1);
+            to_const(len - 1, dpc + 4);
         }
     }
     if (!branch_end && !cop0_block) {
@@ -929,7 +971,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
         e.mov64_m_r(RBX, kPc, RAX);
         e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
-        chain(len);
+        chain_to(len, next);
     }
     // Saidas: cada instrucao so poe o seu indice em eax e salta para a cauda
     // comum do bloco, que monta pc/npc e volta ao C++.
