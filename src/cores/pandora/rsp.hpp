@@ -27,7 +27,9 @@ public:
 struct RspState {
     uint32_t gpr[32] = {};
     uint16_t vr[32][8] = {};       // elemento 0 = bytes 0-1 (big-endian)
-    int64_t acc[8] = {};           // 48 bits com sinal
+    // Acumulador de 48 bits por elemento, em tres planos de 16 bits (formato
+    // direto para SIMD): baixo (15-0), medio (31-16) e alto (47-32).
+    uint16_t acc_l[8] = {}, acc_m[8] = {}, acc_h[8] = {};
     uint16_t vco = 0, vcc = 0;     // bit i = elemento i; alto (8-15) = segunda flag
     uint16_t divin = 0, divout = 0;
     uint8_t vce = 0, dph = 0;      // dph: VRCPH/VRSQH deixou a metade alta pronta
@@ -61,10 +63,14 @@ public:
 private:
     friend class RspJit;
     friend struct RspJitHelpers;
+    friend struct RspTestAccess;
 
     void execute(uint32_t op);
     void cop2(uint32_t op);
     void vector_op(uint32_t op);
+    // Implementacao escalar de referencia (tambem usada nas operacoes raras).
+    void vector_op_scalar(uint32_t op);
+    void vector_op_core(uint32_t op, int64_t* acc);
     void lwc2(uint32_t op);
     void swc2(uint32_t op);
     void branch(bool taken, uint32_t target);

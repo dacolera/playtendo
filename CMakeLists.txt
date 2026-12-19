@@ -154,6 +154,9 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_compile_definitions(test_pandora_testroms PRIVATE
     PANDORA_BASELINE="${CMAKE_CURRENT_SOURCE_DIR}/tests/pandora_testroms_baseline.tsv")
   add_test(NAME pandora_testroms COMMAND test_pandora_testroms)
+  add_executable(test_pandora_rsp_vu tests/test_pandora_rsp_vu.cpp)
+  target_link_libraries(test_pandora_rsp_vu PRIVATE playtendo_pandora)
+  add_test(NAME pandora_rsp_vu COMMAND test_pandora_rsp_vu)
   set_tests_properties(pandora_testroms PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(test_atlas_cputest tests/test_atlas_cputest.cpp)
