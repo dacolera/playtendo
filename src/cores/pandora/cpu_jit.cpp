@@ -178,19 +178,24 @@ void CpuJit::flush() {
         delete[] t;
         t = nullptr;
     }
-    std::memset(code_page_, 0, sizeof code_page_);
+    std::memset(code_line_, 0, sizeof code_line_);
     mapped_.clear();
     code_used_ = tramp_end_;
 }
 
-void CpuJit::invalidate_page(uint32_t page) {
-    if (page >= kPages) return;
-    // As entradas so sao zeradas: blocos encadeados direto leem a celula do
-    // alvo, que precisa continuar no mesmo lugar (so flush() libera).
+void CpuJit::invalidate_line(uint32_t line) {
+    if (line >= kLines) return;
+    const uint32_t page = line >> (12 - kLineShift);
+    // Um bloco tem no maximo kMaxBlock instrucoes e nao cruza a pagina: os que
+    // tocam a linha comecam nela ou ate 4 * kMaxBlock bytes antes. As entradas
+    // so sao zeradas: blocos encadeados direto leem a celula do alvo, que
+    // precisa continuar no mesmo lugar (so flush() libera).
+    const uint32_t lo = line << kLineShift, hi = lo + (1u << kLineShift);
+    const uint32_t from = std::max(lo - std::min(lo, 4 * kMaxBlock), page << 12);
     for (uint32_t k : {page, kPages + page})
-        if (tbl_[k]) std::fill(tbl_[k], tbl_[k] + 1024, nullptr);
-    code_page_[page] = 0;
-    ++page_gen_[page];
+        if (tbl_[k]) std::fill(tbl_[k] + ((from & 0xFFF) >> 2), tbl_[k] + (((hi - 1) & 0xFFF) >> 2) + 1, nullptr);
+    code_line_[line] = 0;
+    ++page_gen_[page];  // blocos de codigo mapeado: a pagina inteira
     cpu_.jctx_.exit = 1;  // o bloco atual pode ter acabado de mudar
 }
 
@@ -222,7 +227,8 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped)
         if (!tbl_[idx]) tbl_[idx] = new const uint8_t*[1024]();
         tbl_[idx][(paddr & 0xFFF) >> 2] = body;
     }
-    code_page_[page] = 1;
+    const uint32_t end = paddr + std::max(last_bytes_, 4u);
+    for (uint32_t l = paddr >> kLineShift; l <= (end - 1) >> kLineShift && l < kLines; ++l) code_line_[l] = 1;
     return body;
 }
 
@@ -238,6 +244,7 @@ uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped) {
 }
 
 const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
+    last_bytes_ = 0;
     const uint8_t* ram = cpu_.fast_ram_;
     const uint32_t ram_size = cpu_.fast_ram_size_;
     if (!fits32(pc0) || !fits32(pc0 + 4 * kMaxBlock + 8)) return ret_;  // enderecos de 64 bits: interpretador
@@ -540,8 +547,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.jcc(A, slow);
         if (is_store) {
             e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, 12);
-            e.mov_r64_imm(R8, uint64_t(code_page_));
+            e.shift_imm(SHR, RDX, kLineShift);
+            e.mov_r64_imm(R8, uint64_t(code_line_));
             e.cmp8_mi_imm(R8, RDX, 0);
             e.jcc(NE, slow);
             e.mov_r_r(RDX, RCX);
@@ -1018,6 +1025,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     if (e.overflow()) return nullptr;
     const uint8_t* body = code_ + code_used_;
     code_used_ += (e.size() + 15) & ~size_t(15);
+    last_bytes_ = 4 * len;
     return body;
 }
 

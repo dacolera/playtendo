@@ -27,6 +27,8 @@ struct CpuJitCtx {
 class CpuJit {
 public:
     static constexpr uint32_t kPages = 2048;  // paginas de 4 KB em 8 MB de RDRAM
+    static constexpr uint32_t kLineShift = 8;  // codigo marcado por linha de 256 bytes
+    static constexpr uint32_t kLines = kPages << (12 - kLineShift);
 
     explicit CpuJit(Cpu& cpu);
     ~CpuJit();
@@ -38,9 +40,10 @@ public:
     // o pc passou pela TLB); devolve os ciclos gastos, 0 quando esse ponto
     // fica com o interpretador.
     uint32_t run(uint32_t budget, uint32_t paddr, bool mapped);
-    void invalidate_page(uint32_t page);
+    // A linha de 256 bytes foi escrita: descarta os blocos que podem cobri-la.
+    void invalidate_line(uint32_t line);
     void flush();
-    const uint8_t* code_pages() const { return code_page_; }
+    const uint8_t* code_lines() const { return code_line_; }
 
 private:
     // Trampolim de entrada: salva registros, monta o contexto e salta para o bloco.
@@ -60,7 +63,8 @@ private:
     const uint8_t* thunk_exec_ = nullptr;        // salto para CpuJitHelpers::exec (alcancavel por rel32)
     const uint8_t* thunk_exec_delay_ = nullptr;
     const uint8_t* dispatch_ = nullptr;  // rax = proximo pc: salta para o bloco dele ou volta
-    uint8_t code_page_[kPages] = {};
+    uint8_t code_line_[kLines] = {};
+    uint32_t last_bytes_ = 0;  // tamanho do ultimo bloco compilado
     // Blocos por [kseg0/kseg1][pagina] -> 1024 entradas (uma por instrucao).
     const uint8_t** tbl_[2 * kPages] = {};
     // Codigo em enderecos mapeados pela TLB: por endereco virtual, valido

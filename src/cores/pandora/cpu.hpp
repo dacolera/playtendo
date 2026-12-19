@@ -69,12 +69,12 @@ public:
     // Ciclos ja gastos no bloco nativo em andamento (0 fora dele).
     uint32_t pending_cycles() const { return jctx_.pending; }
     void set_jit_enabled(bool on);
-    // A RDRAM mudou em [paddr, paddr + size): descarta blocos daquelas paginas.
+    // A RDRAM mudou em [paddr, paddr + size): descarta os blocos daquelas linhas.
     void invalidate_ram(uint32_t paddr, uint32_t size) {
-        if (!code_pages_ || size == 0) return;
-        const uint32_t last = (paddr + size - 1) >> 12;
-        for (uint32_t p = paddr >> 12; p <= last && p < CpuJit::kPages; ++p)
-            if (code_pages_[p]) jit_->invalidate_page(p);
+        if (!code_lines_ || size == 0) return;
+        const uint32_t last = (paddr + size - 1) >> CpuJit::kLineShift;
+        for (uint32_t l = paddr >> CpuJit::kLineShift; l <= last && l < CpuJit::kLines; ++l)
+            if (code_lines_[l]) jit_->invalidate_line(l);
     }
     void jit_flush();
     // Paginas da RDRAM presas pelo trabalho pendente do RDP assincrono: com
@@ -171,7 +171,7 @@ private:
     const uint32_t* irq_mask_ = nullptr;
     CpuJitCtx jctx_;
     std::unique_ptr<CpuJit> jit_;
-    const uint8_t* code_pages_ = nullptr;
+    const uint8_t* code_lines_ = nullptr;
     bool jit_on_ = true;
 };
 
