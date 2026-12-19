@@ -118,7 +118,7 @@ uint32_t RspJit::run(uint32_t max_steps) {
 RspJit::Block* RspJit::compile(uint32_t start) {
     // Decide o tamanho do bloco.
     uint32_t len = 0;
-    bool branch_end = false;
+    bool branch_end = false, stop_end = false;
     for (uint32_t pc = start; len < kMaxBlock; pc += 4) {
         const uint32_t op = imem_word(pc);
         if (is_branch(op)) {
@@ -129,7 +129,11 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             break;
         }
         ++len;
-        if (ends_block(op) || pc + 4 >= 0x1000) break;
+        if (ends_block(op)) {
+            stop_end = true;
+            break;
+        }
+        if (pc + 4 >= 0x1000) break;
     }
 
     auto blk = std::make_unique<Block>();
@@ -156,6 +160,8 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     e.mov_r64_r64(R12, RSI);
     e.mov_r64_r64(R13, RDX);
     e.mov_r_r(RBP, RCX);
+    e.mov_m_imm(RSP, 0, 0);  // [rsp] = instrucoes dos blocos anteriores desta entrada
+    const size_t body_off = e.size();
 
     Label epilogue;
     std::vector<Label> exits(len);
@@ -362,6 +368,31 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         }
     };
 
+    // Fim do bloco com eax = proximo pc: segue direto para o bloco ativo
+    // desse pc, descontando do limite as instrucoes deste. Blocos que podem
+    // parar o RSP ou trocar a IMEM (BREAK, MTC0) sempre voltam ao C++.
+    auto chain = [&]() {
+        if (stop_end) {
+            e.mov_r_imm(RAX, len);
+            e.jmp(epilogue);
+            return;
+        }
+        Label to_c;
+        e.alu_r_imm(SUB, RBP, len);
+        e.alu_m_imm(ADD, RSP, 0, len);
+        e.mov_r64_imm(RCX, uint64_t(reinterpret_cast<uintptr_t>(&active_[0])));
+        e.mov64_r_mis(RCX, RCX, RAX, 1);  // active_[pc >> 2]: pc * 2 bytes
+        e.test_r_r(RCX, RCX);
+        e.jcc(E, to_c);
+        e.mov64_r_m(RCX, RCX, int32_t(offsetof(Block, body)));
+        e.test_r_r(RCX, RCX);
+        e.jcc(E, to_c);
+        e.jmp_r(RCX);
+        e.bind(to_c);
+        e.alu_r_r(XOR, RAX, RAX);
+        e.jmp(epilogue);
+    };
+
     uint32_t pc = start;
     for (uint32_t i = 0; i < len; ++i, pc += 4) {
         const uint32_t op = imem_word(pc);
@@ -420,18 +451,18 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         e.test_r_r(R14, R14);
         e.cmov(NE, RAX, reg_target ? R15 : RCX);
         e.mov_m_r(RBX, kPc, RAX);
-        e.alu_r_imm(ADD, RAX, 4);
-        e.alu_r_imm(AND, RAX, 0xFFC);
-        e.mov_m_r(RBX, kNpc, RAX);
-        e.mov_r_imm(RAX, len);
-        e.jmp(epilogue);
+        e.mov_r_r(RDX, RAX);
+        e.alu_r_imm(ADD, RDX, 4);
+        e.alu_r_imm(AND, RDX, 0xFFC);
+        e.mov_m_r(RBX, kNpc, RDX);
+        chain();
     }
     if (!branch_end) {
         const uint32_t next = pc & 0xFFC;
         e.mov_m_imm(RBX, kPc, next);
         e.mov_m_imm(RBX, kNpc, (next + 4) & 0xFFC);
-        e.mov_r_imm(RAX, len);
-        e.jmp(epilogue);
+        e.mov_r_imm(RAX, next);
+        chain();
     }
     // Saidas por limite: param antes da instrucao i.
     for (uint32_t i = 0; i < len; ++i) {
@@ -444,12 +475,14 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         e.jmp(epilogue);
     }
     e.bind(epilogue);
+    e.alu_r_m(ADD, RAX, RSP, 0);
     e.add_rsp(8);
     e.pop(R15); e.pop(R14); e.pop(R13); e.pop(R12); e.pop(RBP); e.pop(RBX);
     e.ret();
 
     if (e.overflow()) return nullptr;
     blk->fn = reinterpret_cast<BlockFn>(code_ + code_used_);
+    blk->body = code_ + code_used_ + body_off;
     code_used_ += (e.size() + 15) & ~size_t(15);
     Block* raw = blk.get();
     blocks_.push_back(std::move(blk));
