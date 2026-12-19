@@ -78,6 +78,11 @@ public:
     void write_start(DpRegs& r, uint32_t v);
     bool write_end(DpRegs& r, uint32_t v);
     void set_trace(std::FILE* f) { trace_ = f; }
+    // Observador de depuracao (comparar com outro RDP, por exemplo): fase 0
+    // antes de cada lista, com cmd nulo; fase 1 depois de cada comando, com
+    // as palavras dele. Com observador o RDP roda sem a thread assincrona.
+    using CmdHook = void (*)(void* ctx, int phase, const uint64_t* cmd, unsigned words, const uint8_t* rdram, const uint8_t* hidden, uint32_t size);
+    void set_cmd_hook(CmdHook fn, void* ctx) { sync(); hook_ = fn; hook_ctx_ = ctx; }
     // Threads auxiliares para os pixels de triangulos grandes (0: so serial).
     // O resultado e o mesmo com qualquer numero de threads.
     void set_threads(unsigned helpers);
@@ -171,7 +176,7 @@ private:
         int32_t comb_out[4];
     };
     struct TriSetup {
-        int32_t ddx[8];
+        int32_t ddx[8], ddy[8];  // derivadas em x e em y (DxDy do comando)
         int32_t dzpix;
         uint32_t cycle, tile;
         bool tex, persp;
@@ -292,6 +297,8 @@ private:
     uint32_t rdram_size_ = 0;
     const uint8_t* dmem_ = nullptr;
     std::FILE* trace_ = nullptr;
+    CmdHook hook_ = nullptr;
+    void* hook_ctx_ = nullptr;
 };
 
 } // namespace playtendo::pandora

@@ -136,7 +136,8 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
     if (r.status & 2) return false;  // congelado
     bool irq = false;
     const bool xbus = r.status & 1;
-    const bool async = async_ && !trace_;
+    const bool async = async_ && !trace_ && !hook_;
+    if (hook_ && r.current < r.end) hook_(hook_ctx_, 0, nullptr, 0, rdram_, hidden_.data(), rdram_size_);
     // A lista na RDRAM e lida agora: espera se o trabalho pendente escreve ali.
     if (async && !xbus && r.current < r.end && marked_range(r.current, r.end)) sync_slow();
     while (r.current < r.end) {
@@ -159,6 +160,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
                 irq |= op == 0x29;  // SYNC_FULL
             } else {
                 irq |= execute(s.cmd, op);
+                if (hook_) hook_(hook_ctx_, 1, s.cmd, s.cmd_len, rdram_, hidden_.data(), rdram_size_);
             }
             s.cmd_len = 0;
         }
@@ -1088,7 +1090,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     const int32_t xm = int32_t(w[3] >> 32), dxm = int32_t(w[3]);
 
     // Atributos: R, G, B, A, S, T, W, Z (s15.16).
-    int32_t base[8] = {}, ddx[8] = {}, dde[8] = {};
+    int32_t base[8] = {}, ddx[8] = {}, dde[8] = {}, ddy[8] = {};
     const uint64_t* p = w + 4;
     auto join = [](uint64_t hi, uint64_t lo, int f) {
         return int32_t((uint32_t(hi >> (48 - 16 * f)) << 16) | (uint32_t(lo >> (48 - 16 * f)) & 0xFFFF));
@@ -1098,6 +1100,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             base[i] = join(p[0], p[2], i);
             ddx[i] = join(p[1], p[3], i);
             dde[i] = join(p[4], p[6], i);
+            ddy[i] = join(p[5], p[7], i);
         }
         p += 8;
     }
@@ -1106,6 +1109,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             base[4 + i] = join(p[0], p[2], i);
             ddx[4 + i] = join(p[1], p[3], i);
             dde[4 + i] = join(p[4], p[6], i);
+            ddy[4 + i] = join(p[5], p[7], i);
         }
         p += 8;
     }
@@ -1115,6 +1119,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         dde[7] = int32_t(p[1] >> 32);
     }
     const int32_t dzdy = zbuf ? int32_t(p[1]) : 0;
+    ddy[7] = dzdy;
     // dz do pixel em unidades de z de 16 bits: |dzdx| + |dzdy| (negativos em
     // complemento de um), arredondado para a potencia de 2 acima.
     const int32_t dzx = ddx[7] >> 16, dzy = dzdy >> 16;
@@ -1131,8 +1136,27 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     const int ylast = std::min<int>((yl - 1) >> 2, int((s.sc_yl + 3) >> 2) - 1);
     const int32_t scx0 = int32_t(s.sc_xh) << 14, scx1 = int32_t(s.sc_xl) << 14;  // 10.2 -> 16.16
 
+    // Passo por pixel: o hardware descarta os 5 bits baixos das derivadas em
+    // x (menos a do Z).
     TriSetup t;
-    for (int k = 0; k < 8; ++k) t.ddx[k] = ddx[k];
+    for (int k = 0; k < 8; ++k) { t.ddx[k] = k < 7 ? int32_t(uint32_t(ddx[k]) & ~0x1Fu) : ddx[k]; t.ddy[k] = ddy[k]; }
+    // Inicio de cada linha: o valor no topo da linha, no x inteiro da aresta
+    // maior medida numa subscanline que depende do sentido dela (a 0, ou a 3).
+    // Na 3 o valor anda o deslocamento da aresta nessas 3 subscanlines vezes a
+    // derivada em x. O angrylion-rdp-plus faz esse desvio com 3/4 de (DxDe -
+    // DxDy), o que da o mesmo com derivadas coerentes; mas os testes de
+    // triangulo do PeterLemon mandam DxDy zerado e as capturas de console so
+    // batem com o desvio geometrico (no modo copia, so medindo na 0). O valor da
+    // aresta perde os 9 bits baixos, a fracao de x usa 8 bits e o resultado
+    // perde os 10 bits baixos.
+    const bool edge_off = ((uint32_t(dxh) >> 31) != 0) == lft && cycle != 2;
+    const int32_t xh_w = int32_t(uint32_t(sext(uint32_t(xh), 28)) & ~1u);
+    const int32_t dxh_w = int32_t(uint32_t(sext(uint32_t(dxh), 30) >> 2) & ~1u);
+    int32_t adiff[8] = {}, adx[8] = {};
+    for (int k = 0; k < 8; ++k) {
+        if (edge_off) adiff[k] = int32_t((int64_t(ddx[k]) * (3 * int64_t(dxh_w))) >> 16);
+        adx[k] = cycle == 2 ? 0 : int32_t(uint32_t(ddx[k] >> 8) & ~1u);
+    }
     t.dzpix = dzpix;
     t.cycle = cycle;
     // Sem AA (nos modos de 1 e 2 ciclos) so conta a primeira amostra: dois
@@ -1142,6 +1166,15 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     t.tex = tex;
     t.persp = persp;
 
+    // Posicao de uma aresta n subscanlines abaixo do inicio: o hardware soma
+    // a cada subscanline o passo sem os 2 bits baixos e com o bit 0 zerado,
+    // num registrador de 28 bits. Se ym fica acima da primeira subscanline a
+    // aresta menor nunca troca.
+    auto edge_x = [](int32_t x0, int32_t dx, int32_t n) -> int64_t {
+        const uint32_t base = uint32_t(sext(uint32_t(x0), 28)) & ~1u;
+        const uint32_t inc = uint32_t(sext(uint32_t(dx), 30) >> 2) & ~1u;
+        return sext((base + uint32_t(n) * inc) & 0xFFFFFFFu, 28);
+    };
     // Bordas de uma linha e atributos no primeiro x; false se nao ha pixel.
     auto setup_row = [&](int y, TriRow& r) -> bool {
         r.y = y;
@@ -1149,8 +1182,8 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     for (int i = 0; i < 4; ++i) {
         const int32_t sy = y * 4 + i;
         r.valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
-        const int64_t xhs = int64_t(xh) + ((int64_t(dxh) * (sy - y0s)) >> 2);
-        const int64_t xms = sy < ym ? int64_t(xm) + ((int64_t(dxm) * (sy - y0s)) >> 2) : int64_t(xl) + ((int64_t(dxl) * (sy - ym)) >> 2);
+        const int64_t xhs = edge_x(xh, dxh, sy - y0s);
+        const int64_t xms = (sy < ym || ym < y0s) ? edge_x(xm, dxm, sy - y0s) : edge_x(xl, dxl, sy - ym);
         int64_t lx = lft ? xhs : xms, rx = lft ? xms : xhs;
         lx = std::max<int64_t>(lx, scx0);
         rx = std::min<int64_t>(rx, scx1);
@@ -1166,7 +1199,6 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     r.x0 = int(std::max<int64_t>(minx, 0));
     r.x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
     if (r.x0 > r.x1) return false;  // nenhum x dentro da imagem: nada a desenhar
-    const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
     const int64_t dy = y - (yh >> 2);
     // Faixa de x em que todas as amostras das sublinhas validas caem dentro:
     // la a cobertura e o total, sem conferir amostra por amostra.
@@ -1183,10 +1215,13 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             r.in_hi = std::min(r.in_hi, (int64_t(r.right[i]) - 1 - off) >> 16);  // floor((right - 1 - off) / 65536)
         }
     }
-    // Atributos em x0; cada passo em x soma ddx exatamente, porque dxp anda
-    // de 65536 em 65536 e a parte fracionaria do produto nao muda.
-    const int64_t dxp = (int64_t(r.x0) << 16) - xh_row;
-    for (int k = 0; k < 8; ++k) r.v0[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
+    const int32_t xr = int32_t(uint32_t(xh_w) + uint32_t(y * 4 + (edge_off ? 3 : 0) - y0s) * uint32_t(dxh_w));
+    const int32_t xfrac = (xr >> 8) & 0xFF, unscrx = sext(uint32_t(xr >> 16), 12);
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t at = uint32_t(base[k]) + uint32_t(dde[k]) * uint32_t(dy);
+        const int32_t sp = int32_t(((at & ~0x1FFu) + uint32_t(adiff[k]) - uint32_t(xfrac) * uint32_t(adx[k])) & ~0x3FFu);
+        r.v0[k] = int64_t(sp) + int64_t(t.ddx[k]) * (r.x0 - unscrx);
+    }
     r.count = 0;
     r.noise_at = 0;
         return true;
@@ -1324,6 +1359,7 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
     for (int k = 0; k < 8; ++k) v[k] = r.v0[k];
     for (int x = r.x0; x <= r.x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += t.ddx[k]; }()) {
         uint32_t cvg = 0;
+        int offx = 0, offy = -1;  // primeira amostra coberta (quartos de pixel e de linha)
         if (x >= r.in_lo && x <= r.in_hi) {
             cvg = r.full;
         } else if (s0_only_) {
@@ -1333,7 +1369,10 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
                 if (!r.valid[i]) continue;
                 for (int j = 0; j < 2; ++j) {
                     const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
-                    if (sx >= r.left[i] && sx < r.right[i]) ++cvg;
+                    if (sx >= r.left[i] && sx < r.right[i]) {
+                        ++cvg;
+                        if (offy < 0) { offy = i; offx = kCvgX[i][j] >> 1; }
+                    }
                 }
             }
         }
@@ -1364,11 +1403,34 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
             continue;
         }
         Pixel px{};
-        px.shade = {clamp9(int32_t(v[0] >> 16)), clamp9(int32_t(v[1] >> 16)), clamp9(int32_t(v[2] >> 16)), clamp9(int32_t(v[3] >> 16))};
+        // Pixel de cobertura parcial: shade e Z sao levados ate a primeira
+        // amostra coberta (offx quartos de pixel, offy quartos de linha), com
+        // as truncagens do hardware: shade com 2 bits de fracao e derivadas de
+        // 13 bits, Z com 6 bits de fracao e derivadas de 22 bits.
+        const bool corr = cvg < 8 && offy >= 0;
+        auto shade_at = [&](int k) {
+            if (!corr) return clamp9(int32_t(v[k] >> 16));
+            const int32_t dx = sext(uint32_t(t.ddx[k] >> 14), 13), dy = sext(uint32_t(t.ddy[k] >> 14), 13);
+            return clamp9(((int32_t(v[k] >> 14) << 2) + offx * dx + offy * dy) >> 4);
+        };
+        px.shade = {shade_at(0), shade_at(1), shade_at(2), shade_at(3)};
         px.s = sc;
         px.t = tc;
-        const int64_t z = v[7] >> 13;
-        px.z = uint32_t(std::clamp<int64_t>(z, 0, 0x3FFFF));
+        int32_t zr;
+        const int32_t sz = int32_t((v[7] >> 10) & 0x3FFFFF);
+        if (!corr) {
+            zr = sz >> 3;
+        } else {
+            const int32_t dx = sext(uint32_t(t.ddx[7] >> 10), 22), dy = sext(uint32_t(t.ddy[7] >> 10), 22);
+            zr = ((sz << 2) + offx * dx + offy * dy) >> 5;
+        }
+        // Bits 17 e 18 do resultado: so o 18 ligado satura no maximo, os dois
+        // ligados (negativo) dao 0.
+        switch ((zr >> 17) & 3) {
+        case 2: px.z = 0x3FFFF; break;
+        case 3: px.z = 0; break;
+        default: px.z = uint32_t(zr) & 0x3FFFF; break;
+        }
         px.dzpix = t.dzpix;
         span_pixel(cx, x, y, px, cvg, t.tex ? t.tile : ~0u);
         ++calls;
