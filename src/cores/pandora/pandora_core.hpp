@@ -81,6 +81,7 @@ public:
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
     void set_rsp_trace(std::FILE* out) { rsp_.set_trace(out); }
     void set_rdp_trace(std::FILE* out) { rdp_.set_trace(out); }
+    void set_rdp_cmd_hook(Rdp::CmdHook fn, void* ctx) { rdp_.set_cmd_hook(fn, ctx); }
     void set_rsp_jit(bool on) { rsp_.set_jit_enabled(on); }
     void set_cpu_jit(bool on) { cpu_.set_jit_enabled(on); }
     void set_debug_log(Cpu::DebugLog fn, void* ctx) { cpu_.set_debug_log(fn, ctx); }
