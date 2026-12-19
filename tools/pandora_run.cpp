@@ -9,7 +9,9 @@
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
 //   --hash       imprime o CRC32 da imagem do VI no fim
+//   --time       imprime o tempo de CPU da thread da emulacao e o de relogio
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -40,7 +42,7 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
@@ -48,7 +50,7 @@ int main(int argc, char** argv) {
     int rdp_threads = -1;
     std::string png, fb_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
-    bool regs = false, hash = false;
+    bool regs = false, hash = false, timing = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -66,6 +68,7 @@ int main(int argc, char** argv) {
             trace_count = c == std::string::npos ? 1000 : std::strtoull(d.c_str() + c + 1, nullptr, 10);
         } else if (a == "--regs") regs = true;
         else if (a == "--hash") hash = true;
+        else if (a == "--time") timing = true;
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
@@ -90,7 +93,19 @@ int main(int argc, char** argv) {
         return 3;
     }
     playtendo::InputFrame in{};
+    // Tempo de CPU desta thread (a da emulacao) e de relogio nos quadros: as
+    // threads do RDP ficam de fora do primeiro, que e o que limita a velocidade.
+    timespec c0{}, w0{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    clock_gettime(CLOCK_MONOTONIC, &w0);
     for (uint64_t i = 0; i < frames; ++i) core.run_frame(in, true);
+    if (timing) {
+        timespec c1{}, w1{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+        clock_gettime(CLOCK_MONOTONIC, &w1);
+        auto secs = [](const timespec& a, const timespec& b) { return double(b.tv_sec - a.tv_sec) + 1e-9 * double(b.tv_nsec - a.tv_nsec); };
+        std::printf("TIME main_cpu=%.3f wall=%.3f\n", secs(c0, c1), secs(w0, w1));
+    }
 
     std::printf("PANDORA cic=%s instr=%llu pc=%08X sp_running=%d\n", cic_name(core.cic()),
                 (unsigned long long)core.instructions(), unsigned(core.cpu_state().pc), int(core.sp_running()));
