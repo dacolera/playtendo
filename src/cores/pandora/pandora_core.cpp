@@ -1,4 +1,5 @@
 #include "pandora_core.hpp"
+#include "save_db.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -63,6 +64,7 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 } // namespace
 
 PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
+    std::memset(eeprom_, 0xFF, sizeof eeprom_);
     // Threads auxiliares para os pixels do RDP sem passar do que a maquina
     // tem: com 8 ou mais, 5 (a emulacao, a thread do RDP e as 5 deixam folga
     // para o frontend); com menos, ate 3. O resultado nao depende do numero.
@@ -102,6 +104,7 @@ bool PandoraCore::load_rom(std::span<const uint8_t> data) {
     case Cic::C6106: cic_seed_ = 0x85; break;
     default: cic_seed_ = 0x3F; break;
     }
+    eeprom_kbit_ = eeprom_forced_ >= 0 ? eeprom_forced_ : eeprom_kbit_for(&rom_[0x3B]);
     reset(true);
     return true;
 }
@@ -629,6 +632,10 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
 void PandoraCore::joybus() {
     uint8_t* r = pif_ram_;
     if (r[63] & 0x08) r[63] &= ~0x08;  // fim do boot: o PIF para de vigiar
+    // O IPL2 entrega ao PIF a soma do IPL3 (0x30..0x37) com o bit 0x20 e
+    // espera o bit 0x80 para seguir. O PIF repassa a soma ao CIC; com o CIC
+    // detectado pelo proprio IPL3, a conferencia sempre bate.
+    if (r[63] & 0x20) r[63] = uint8_t((r[63] & ~0x20) | 0x80);
     if (!(r[63] & 0x01)) return;
     r[63] &= ~0x01;
     int ch = 0;
@@ -668,6 +675,29 @@ void PandoraCore::joybus() {
                     break;
                 default: break;
                 }
+            }
+        }
+        if (ch == 4 && t >= 1 && eeprom_kbit_) {
+            // A de 4 Kbit tem 64 blocos de 8 bytes; o numero do bloco da a volta.
+            const uint32_t blk = (eeprom_kbit_ == 16 ? cmd[1] : cmd[1] & 63u) * 8u;
+            switch (cmd[0]) {
+            case 0x00: case 0xFF:  // identifica: tipo 0x8000 (4 Kbit) ou 0xC000 (16 Kbit)
+                ++eep_stats_.ident;
+                if (rx >= 3) { res[0] = 0x00; res[1] = eeprom_kbit_ == 16 ? 0xC0 : 0x80; res[2] = 0x00; ok = true; }
+                break;
+            case 0x04:  // le o bloco de 8 bytes
+                ++eep_stats_.reads;
+                if (t >= 2 && rx >= 8) { std::memcpy(res, &eeprom_[blk], 8); ok = true; }
+                break;
+            case 0x05:  // grava o bloco de 8 bytes
+                ++eep_stats_.writes;
+                if (t >= 10) {
+                    std::memcpy(&eeprom_[blk], &cmd[2], 8);
+                    if (rx >= 1) res[0] = 0x00;
+                    ok = true;
+                }
+                break;
+            default: break;
             }
         }
         if (!ok) r[i + 1] |= 0x80;  // sem resposta do dispositivo
@@ -1006,7 +1036,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -1021,6 +1051,7 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     put(rdram_.data(), rdram_.size());
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
+    put(eeprom_, sizeof eeprom_);
     put(rdram_regs_, sizeof rdram_regs_);
     put(&mi_, sizeof mi_); put(&vi_, sizeof vi_); put(&ai_, sizeof ai_); put(&pi_, sizeof pi_);
     put(&si_, sizeof si_); put(&sp_, sizeof sp_); put(&dp_, sizeof dp_); put(&ri_, sizeof ri_);
@@ -1042,6 +1073,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(spmem_, sizeof spmem_);
     rsp_.invalidate_imem(0, 0x1000);
     get(pif_ram_, sizeof pif_ram_);
+    get(eeprom_, sizeof eeprom_);
     get(rdram_regs_, sizeof rdram_regs_);
     get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);
     get(&si_, sizeof si_); get(&sp_, sizeof sp_); get(&dp_, sizeof dp_); get(&ri_, sizeof ri_);

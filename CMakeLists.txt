@@ -91,6 +91,7 @@ add_library(playtendo_pandora STATIC
   src/cores/pandora/cpu_jit.cpp
   src/cores/pandora/pandora_core.cpp
   src/cores/pandora/rdp.cpp
+  src/cores/pandora/save_db.cpp
   src/cores/pandora/rsp.cpp
   src/cores/pandora/rsp_jit.cpp
   src/jit/exec_memory.cpp
