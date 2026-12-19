@@ -1,0 +1,124 @@
+// pandora_run: roda o Pandora (N64) sem interface, para testes.
+//   --frames N   quadros a rodar (padrao 60)
+//   --png ARQ    grava a imagem do VI no fim
+//   --fb WxH ARQ grava o framebuffer cru (a partir de VI_ORIGIN, 16 ou 32 bits)
+//   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
+//   --regs       imprime registradores da CPU e do VI no fim
+//   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
+//   --hash       imprime o CRC32 da imagem do VI no fim
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "common/png.hpp"
+#include "cores/pandora/pandora_core.hpp"
+#include "database/hash_scanner.hpp"
+
+using playtendo::pandora::PandoraCore;
+
+namespace {
+
+const char* cic_name(playtendo::pandora::Cic c) {
+    using playtendo::pandora::Cic;
+    switch (c) {
+    case Cic::C6101: return "6101";
+    case Cic::C6102: return "6102";
+    case Cic::C6103: return "6103";
+    case Cic::C6105: return "6105";
+    case Cic::C6106: return "6106";
+    default: return "?";
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--regs]\n", argv[0]);
+        return 2;
+    }
+    uint64_t frames = 60, trace_from = 0, trace_count = 0;
+    std::string png, fb_path;
+    uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
+    bool regs = false, hash = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--png" && i + 1 < argc) png = argv[++i];
+        else if (a == "--fb" && i + 2 < argc) {
+            const std::string d = argv[++i];
+            fb_w = uint32_t(std::strtoul(d.c_str(), nullptr, 10));
+            const size_t x = d.find('x');
+            fb_h = x == std::string::npos ? 0 : uint32_t(std::strtoul(d.c_str() + x + 1, nullptr, 10));
+            fb_path = argv[++i];
+        } else if (a == "--trace" && i + 1 < argc) {
+            const std::string d = argv[++i];
+            trace_from = std::strtoull(d.c_str(), nullptr, 10);
+            const size_t c = d.find(':');
+            trace_count = c == std::string::npos ? 1000 : std::strtoull(d.c_str() + c + 1, nullptr, 10);
+        } else if (a == "--regs") regs = true;
+        else if (a == "--hash") hash = true;
+        else if (a == "--rdram" && i + 1 < argc) rdram_mb = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+    }
+    std::ifstream f(argv[1], std::ios::binary);
+    std::vector<uint8_t> rom((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (rom.empty()) {
+        std::fprintf(stderr, "nao li a ROM\n");
+        return 2;
+    }
+    PandoraCore core;
+    core.set_rdram_size(rdram_mb << 20);
+    if (trace_count) core.set_trace(stderr, trace_from, trace_count);
+    if (!core.load_rom(rom)) {
+        std::fprintf(stderr, "ROM invalida\n");
+        return 3;
+    }
+    playtendo::InputFrame in{};
+    for (uint64_t i = 0; i < frames; ++i) core.run_frame(in, true);
+
+    std::printf("PANDORA cic=%s instr=%llu pc=%08X sp_running=%d\n", cic_name(core.cic()),
+                (unsigned long long)core.instructions(), unsigned(core.cpu_state().pc), int(core.sp_running()));
+    if (regs) {
+        const auto& s = core.cpu_state();
+        for (int r = 0; r < 32; ++r) std::printf("r%-2d=%016llX%s", r, (unsigned long long)s.gpr[r], (r % 4 == 3) ? "\n" : " ");
+        std::printf("status=%08X cause=%08X epc=%016llX count=%08X\n", s.status, s.cause, (unsigned long long)s.epc, s.count);
+        const auto& v = core.vi();
+        std::printf("VI ctrl=%08X origin=%06X width=%u h_video=%08X v_video=%08X xs=%08X ys=%08X\n", v.ctrl, v.origin,
+                    v.width, v.h_video, v.v_video, v.x_scale, v.y_scale);
+    }
+    if (hash) {
+        uint32_t w = 0, h = 0;
+        const uint32_t* px = core.get_framebuffer(w, h);
+        std::printf("HASH %08X\n", px ? playtendo::db::crc32(reinterpret_cast<const uint8_t*>(px), size_t(w) * h * 4) : 0u);
+    }
+    if (!png.empty()) {
+        uint32_t w = 0, h = 0;
+        const uint32_t* px = core.get_framebuffer(w, h);
+        if (px) playtendo::tools::write_png(png, px, w, h);
+    }
+    if (!fb_path.empty() && fb_w && fb_h) {
+        const auto& v = core.vi();
+        const bool b32 = (v.ctrl & 3) == 3;
+        std::vector<uint32_t> img(size_t(fb_w) * fb_h);
+        for (uint32_t y = 0; y < fb_h; ++y)
+            for (uint32_t x = 0; x < fb_w; ++x) {
+                const uint32_t idx = y * (v.width ? v.width : fb_w) + x;
+                uint32_t c;
+                if (b32) {
+                    c = core.rdram_word(v.origin + idx * 4) >> 8;
+                } else {
+                    const uint32_t a = v.origin + idx * 2;
+                    const uint32_t w = core.rdram_word(a & ~3u);
+                    const uint32_t p = (a & 2) ? (w & 0xFFFF) : (w >> 16);
+                    const uint32_t r = (p >> 11) & 31, g = (p >> 6) & 31, b = (p >> 1) & 31;
+                    c = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+                }
+                img[size_t(y) * fb_w + x] = c;
+            }
+        playtendo::tools::write_png(fb_path, img.data(), fb_w, fb_h);
+    }
+    return 0;
+}

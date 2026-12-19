@@ -85,6 +85,14 @@ add_library(playtendo_atlas STATIC
 target_include_directories(playtendo_atlas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_atlas PUBLIC playtendo_core_interface)
 
+# ---------------------------------------------------------------- Pandora (N64)
+add_library(playtendo_pandora STATIC
+  src/cores/pandora/cpu.cpp
+  src/cores/pandora/pandora_core.cpp
+)
+target_include_directories(playtendo_pandora PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(playtendo_pandora PUBLIC playtendo_core_interface)
+
 # ---------------------------------------------------------------- ferramentas
 if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(romhash tools/romhash.cpp)
@@ -96,6 +104,9 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(atlas_run tools/atlas_run.cpp)
   target_include_directories(atlas_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_link_libraries(atlas_run PRIVATE playtendo_atlas playtendo_database)
+  add_executable(pandora_run tools/pandora_run.cpp)
+  target_include_directories(pandora_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_link_libraries(pandora_run PRIVATE playtendo_pandora playtendo_database)
   # Banco de comparacao com os concorrentes (cores libretro).
   add_executable(retro_host tools/bench/retro_host.cpp)
   target_include_directories(retro_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
@@ -131,6 +142,14 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_vega_nestest PRIVATE playtendo_vega)
   add_test(NAME vega_nestest COMMAND test_vega_nestest)
   set_tests_properties(vega_nestest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_pandora_testroms tests/test_pandora_testroms.cpp)
+  find_package(Threads REQUIRED)
+  target_link_libraries(test_pandora_testroms PRIVATE playtendo_pandora playtendo_database Threads::Threads)
+  target_compile_definitions(test_pandora_testroms PRIVATE
+    PANDORA_BASELINE="${CMAKE_CURRENT_SOURCE_DIR}/tests/pandora_testroms_baseline.tsv")
+  add_test(NAME pandora_testroms COMMAND test_pandora_testroms)
+  set_tests_properties(pandora_testroms PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(test_atlas_cputest tests/test_atlas_cputest.cpp)
   target_link_libraries(test_atlas_cputest PRIVATE playtendo_atlas)
