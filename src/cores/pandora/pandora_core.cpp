@@ -1,0 +1,782 @@
+#include "pandora_core.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace playtendo::pandora {
+namespace {
+
+// Bits do MI_INTR.
+constexpr uint32_t kIntSp = 1, kIntSi = 2, kIntAi = 4, kIntVi = 8, kIntPi = 16, kIntDp = 32;
+
+// Relogios (Hz): CPU 93,75 MHz; RCP 62,5 MHz; VI NTSC 48,681812 MHz.
+constexpr double kCpuHz = 93750000.0;
+constexpr double kViHzNtsc = 48681812.0;
+constexpr double kViHzPal = 49656530.0;
+constexpr uint32_t kAudioRate = 48000;
+
+inline uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+inline void put_be32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v);
+}
+inline uint32_t rol32(uint32_t v, uint32_t n) { n &= 31; return n ? (v << n) | (v >> (32 - n)) : v; }
+
+// Soma de verificacao que o IPL3 confere no primeiro 1 MB do jogo depois do
+// boot (n64brew, "IPL3"). Cada CIC tem semente e combinacao final proprias:
+// a que bater com o header identifica o CIC do cartucho.
+bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint32_t& c2) {
+    if (rom.size() < 0x101000) return false;
+    uint32_t seed;
+    switch (cic) {
+    case Cic::C6101: case Cic::C6102: seed = 0xF8CA4DDC; break;
+    case Cic::C6103: seed = 0xA3886759; break;
+    case Cic::C6105: seed = 0xDF26F436; break;
+    case Cic::C6106: seed = 0x1FEA617A; break;
+    default: return false;
+    }
+    uint32_t t1 = seed, t2 = seed, t3 = seed, t4 = seed, t5 = seed, t6 = seed;
+    for (uint32_t i = 0x1000; i < 0x101000; i += 4) {
+        const uint32_t d = be32(&rom[i]);
+        if (t6 + d < t6) ++t4;
+        t6 += d;
+        t3 ^= d;
+        const uint32_t r = rol32(d, d & 0x1F);
+        t5 += r;
+        if (t2 > d) t2 ^= r;
+        else t2 ^= t6 ^ d;
+        if (cic == Cic::C6105) t1 += be32(&rom[0x0750 + (i & 0xFF)]) ^ d;
+        else t1 += t5 ^ d;
+    }
+    switch (cic) {
+    case Cic::C6103: c1 = (t6 ^ t4) + t3; c2 = (t5 ^ t2) + t1; break;
+    case Cic::C6106: c1 = (t6 * t4) + t3; c2 = (t5 * t2) + t1; break;
+    default: c1 = t6 ^ t4 ^ t3; c2 = t5 ^ t2 ^ t1; break;
+    }
+    return true;
+}
+
+} // namespace
+
+PandoraCore::PandoraCore() : cpu_(*this) {}
+PandoraCore::~PandoraCore() = default;
+
+void PandoraCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
+    if (id == Firmware::N64Pif && data.size() >= 0x7C0) pif_rom_.assign(data.begin(), data.begin() + 0x7C0);
+}
+
+bool PandoraCore::load_rom(std::span<const uint8_t> data) {
+    if (data.size() < 0x1000) return false;
+    rom_.assign(data.begin(), data.end());
+    const uint32_t magic = be32(rom_.data());
+    if (magic == 0x37804012) {  // .v64: pares de bytes trocados
+        for (size_t i = 0; i + 1 < rom_.size(); i += 2) std::swap(rom_[i], rom_[i + 1]);
+    } else if (magic == 0x40123780) {  // .n64: palavras em little-endian
+        for (size_t i = 0; i + 3 < rom_.size(); i += 4) {
+            std::swap(rom_[i], rom_[i + 3]);
+            std::swap(rom_[i + 1], rom_[i + 2]);
+        }
+    }
+    cic_ = Cic::C6102;
+    const uint32_t h1 = be32(&rom_[0x10]), h2 = be32(&rom_[0x14]);
+    for (Cic c : {Cic::C6102, Cic::C6105, Cic::C6103, Cic::C6106}) {
+        uint32_t c1, c2;
+        if (ipl3_checksum(rom_, c, c1, c2) && c1 == h1 && c2 == h2) {
+            cic_ = c;
+            break;
+        }
+    }
+    switch (cic_) {
+    case Cic::C6103: cic_seed_ = 0x78; break;
+    case Cic::C6105: cic_seed_ = 0x91; break;
+    case Cic::C6106: cic_seed_ = 0x85; break;
+    default: cic_seed_ = 0x3F; break;
+    }
+    reset(true);
+    return true;
+}
+
+void PandoraCore::power_on() {
+    rdram_.assign(rdram_size_, 0);
+    std::memset(spmem_, 0, sizeof spmem_);
+    std::memset(pif_ram_, 0, sizeof pif_ram_);
+    std::memset(rdram_regs_, 0, sizeof rdram_regs_);
+    mi_ = MiRegs{};
+    vi_ = ViRegs{};
+    ai_ = AiRegs{};
+    pi_ = PiRegs{};
+    si_ = SiRegs{};
+    sp_ = SpRegs{};
+    dp_ = DpRegs{};
+    ri_ = RiRegs{};
+    sys_ = SysState{};
+    sys_.next_line = vi_line_cycles();
+    cpu_.power_on();
+    // O PIF deixa na sua RAM o tipo de CIC e a semente que o IPL3 usa.
+    pif_ram_[0x24] = 0x00;
+    pif_ram_[0x25] = 0x02;
+    pif_ram_[0x26] = cic_seed_;
+    pif_ram_[0x27] = cic_seed_;
+}
+
+void PandoraCore::reset(bool /*hard_reset*/) {
+    power_on();
+    if (!pif_rom_.empty()) return;  // LLE: a CPU comeca em $BFC00000 no IPL1
+    simulated_boot();
+}
+
+// Sem o dump do PIF: faz o que o IPL1 e o IPL2 deixam pronto e entra no IPL3
+// do cartucho, que roda na CPU como no console (inicializa a RDRAM, copia o
+// jogo e confere a soma de verificacao).
+void PandoraCore::simulated_boot() {
+    std::memcpy(spmem_, rom_.data(), 0x1000);  // header + IPL3 na DMEM
+    // O IPL2 configura o dominio 1 do PI com a primeira palavra do header.
+    pi_.dom[0][0] = rom_[3];
+    pi_.dom[0][1] = rom_[2];
+    pi_.dom[0][2] = rom_[1] & 0x0F;
+    pi_.dom[0][3] = (rom_[1] >> 4) & 3;
+    CpuState& s = cpu_.s;
+    auto sx = [](uint32_t v) { return uint64_t(int64_t(int32_t(v))); };
+    s.gpr[11] = sx(0xA4000040);          // t3: entrada do IPL3
+    s.gpr[19] = 0;                       // s3: cartucho
+    s.gpr[20] = region_ == Region::PAL ? 0 : 1;  // s4: tipo de TV
+    s.gpr[21] = 0;                       // s5: reset frio
+    s.gpr[22] = cic_seed_;               // s6: semente do CIC
+    s.gpr[23] = 0;                       // s7: versao
+    s.gpr[29] = sx(0xA4001FF0);          // sp
+    s.gpr[31] = sx(0xA4001550);          // ra
+    s.status = 0x241000E0;  // como o IPL2 entrega (CU1, FR, SR, KX, SX, UX)
+    s.pc = sx(0xA4000040);
+    s.npc = s.pc + 4;
+}
+
+AvInfo PandoraCore::av_info() const {
+    AvInfo a;
+    const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
+    const double line = double((vi_.h_sync & 0xFFF) ? (vi_.h_sync & 0xFFF) + 1 : 3094);
+    a.fps = vi_hz / (line * double(vi_lines()));
+    a.sample_rate = kAudioRate;
+    a.max_width = 640;
+    a.max_height = 480;
+    a.region = region_;
+    return a;
+}
+
+// ---------------------------------------------------------------- tempo
+
+uint32_t PandoraCore::vi_line_cycles() const {
+    const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
+    const uint32_t h = (vi_.h_sync & 0xFFF) ? (vi_.h_sync & 0xFFF) + 1 : (region_ == Region::PAL ? 3178 : 3094);
+    return uint32_t(double(h) * kCpuHz / vi_hz + 0.5);
+}
+
+uint32_t PandoraCore::vi_lines() const {
+    const uint32_t vs = (vi_.v_sync & 0x3FF) ? (vi_.v_sync & 0x3FF) : (region_ == Region::PAL ? 625 : 525);
+    return (vs + 1) / 2;
+}
+
+void PandoraCore::vi_line() {
+    ++vi_.line;
+    if (vi_.line >= vi_lines()) {
+        vi_.line = 0;
+        if (vi_.ctrl & 0x40) vi_.field ^= 1;  // entrelacado
+        else vi_.field = 0;
+        if (render_) render_field();
+        sys_.frame_done = 1;
+    }
+    vi_.v_current = (vi_.line << 1) | vi_.field;
+    if ((vi_.v_current & ~1u) == (vi_.v_intr & 0x3FE)) raise(kIntVi);
+}
+
+void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
+    input_ = input;
+    render_ = render_video;
+    audio_.clear();
+    sys_.frame_done = 0;
+    // Limite de seguranca: dois quadros sem vsync (VI desligado conta linhas igual).
+    const uint64_t limit = sys_.now + uint64_t(vi_line_cycles()) * vi_lines() * 2 + 1;
+    while (!sys_.frame_done && sys_.now < limit) {
+        const uint32_t c = cpu_.step();
+        sys_.now += c;
+        ai_tick(c);
+        if (sys_.now >= sys_.next_line) {
+            sys_.next_line += vi_line_cycles();
+            vi_line();
+        }
+        if (sys_.now >= sys_.pi_done) {
+            sys_.pi_done = ~0ull;
+            pi_.status &= ~3u;
+            pi_.status |= 8;
+            raise(kIntPi);
+        }
+        if (sys_.now >= sys_.si_done) {
+            sys_.si_done = ~0ull;
+            si_.status &= ~3u;
+            si_.status |= 0x1000;
+            raise(kIntSi);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- VI
+
+void PandoraCore::render_field() {
+    const uint32_t type = vi_.ctrl & 3;
+    const uint32_t h_start = (vi_.h_video >> 16) & 0x3FF, h_end = vi_.h_video & 0x3FF;
+    const uint32_t v_start = (vi_.v_video >> 16) & 0x3FF, v_end = vi_.v_video & 0x3FF;
+    uint32_t w = h_end > h_start ? h_end - h_start : 0;
+    uint32_t h = v_end > v_start ? (v_end - v_start) / 2 : 0;
+    w = std::min<uint32_t>(w, 640);
+    h = std::min<uint32_t>(h, 288);
+    const bool interlaced = vi_.ctrl & 0x40;
+    if (type < 2 || w == 0 || h == 0) {
+        frame_w_ = 320;
+        frame_h_ = 240;
+        frame_.assign(size_t(frame_w_) * frame_h_, 0);
+        return;
+    }
+    const uint32_t out_h = interlaced ? h * 2 : h;
+    if (frame_w_ != w || frame_h_ != out_h || frame_.size() != size_t(w) * out_h) {
+        frame_w_ = w;
+        frame_h_ = out_h;
+        frame_.assign(size_t(w) * out_h, 0);
+    }
+    const uint32_t fb_w = vi_.width & 0xFFF;
+    const uint32_t origin = vi_.origin & 0xFFFFFF;
+    const uint32_t xs = vi_.x_scale & 0xFFF, ys = vi_.y_scale & 0xFFF;
+    const uint32_t x_off = (vi_.x_scale >> 16) & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
+    const uint32_t bpp = type == 3 ? 4 : 2;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t fy = (y_off + y * ys) >> 10;
+        uint32_t* out = &frame_[size_t(interlaced ? y * 2 + vi_.field : y) * w];
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t fx = (x_off + x * xs) >> 10;
+            const uint32_t a = origin + (fy * fb_w + fx) * bpp;
+            uint32_t c = 0;
+            if (a + bpp <= rdram_.size()) {
+                if (bpp == 4) {
+                    const uint32_t p = be32(&rdram_[a]);
+                    c = p >> 8;
+                } else {
+                    const uint32_t p = (uint32_t(rdram_[a]) << 8) | rdram_[a + 1];
+                    const uint32_t r = (p >> 11) & 31, g = (p >> 6) & 31, b = (p >> 1) & 31;
+                    c = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+                }
+            }
+            out[x] = c;
+        }
+    }
+}
+
+const uint32_t* PandoraCore::get_framebuffer(uint32_t& width, uint32_t& height) const {
+    width = frame_w_;
+    height = frame_h_;
+    return frame_.empty() ? nullptr : frame_.data();
+}
+
+// ---------------------------------------------------------------- AI
+
+void PandoraCore::ai_push() {
+    if (ai_.fifo_count >= 2) return;
+    ai_.fifo_addr[ai_.fifo_count] = ai_.dram_addr & 0xFFFFF8;
+    ai_.fifo_len[ai_.fifo_count] = ai_.len & 0x3FFF8;
+    ++ai_.fifo_count;
+    if (ai_.fifo_count == 1 && ai_.cur_left == 0) ai_start_next();
+}
+
+// O AI avisa (interrupcao) quando um buffer comeca a tocar e libera a fila.
+void PandoraCore::ai_start_next() {
+    if (ai_.fifo_count == 0) return;
+    ai_.cur_addr = ai_.fifo_addr[0];
+    ai_.cur_left = ai_.fifo_len[0];
+    ai_.fifo_addr[0] = ai_.fifo_addr[1];
+    ai_.fifo_len[0] = ai_.fifo_len[1];
+    --ai_.fifo_count;
+    raise(kIntAi);
+}
+
+void PandoraCore::ai_tick(uint32_t cycles) {
+    // Amostras de saida em 48 kHz: pega a amostra do AI no instante certo.
+    const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
+    const double dac_hz = vi_hz / double((ai_.dacrate & 0x3FFF) + 1);
+    sys_.audio_accum += uint64_t(cycles) * kAudioRate;
+    const uint64_t per_out = uint64_t(kCpuHz);
+    while (sys_.audio_accum >= per_out) {
+        sys_.audio_accum -= per_out;
+        audio_.push_back(ai_.last_l);
+        audio_.push_back(ai_.last_r);
+    }
+    if (!(ai_.control & 1) || ai_.cur_left == 0 || (ai_.dacrate & 0x3FFF) == 0) return;
+    // Consome amostras do buffer no ritmo do DAC (ciclos da CPU por amostra).
+    // ai_done: ciclos ate a proxima amostra do DAC.
+    const uint64_t cyc_per_sample = uint64_t(kCpuHz / dac_hz);
+    if (sys_.ai_done > cyc_per_sample) sys_.ai_done = cyc_per_sample;
+    uint64_t budget = cycles;
+    while (budget && ai_.cur_left) {
+        if (sys_.ai_done > budget) {
+            sys_.ai_done -= budget;
+            break;
+        }
+        budget -= sys_.ai_done;
+        sys_.ai_done = cyc_per_sample;
+        const uint32_t a = ai_.cur_addr & (uint32_t(rdram_.size()) - 1);
+        if (a + 4 <= rdram_.size()) {
+            ai_.last_l = int16_t((rdram_[a] << 8) | rdram_[a + 1]);
+            ai_.last_r = int16_t((rdram_[a + 2] << 8) | rdram_[a + 3]);
+        }
+        ai_.cur_addr += 4;
+        ai_.cur_left -= 4;
+        if (ai_.cur_left == 0) ai_start_next();
+    }
+}
+
+// ---------------------------------------------------------------- DMA
+
+// Regras conferidas com o teste DMAAlignment-PI do PeterLemon (capturas de
+// console): o PI copia em blocos de ate 128 bytes que terminam em fronteira de
+// 8 na RDRAM; num bloco que comeca desalinhado os primeiros (RDRAM & 7) bytes
+// se perdem. No fim a RDRAM avanca arredondada para 8 e o cartucho para 2.
+void PandoraCore::pi_dma(bool to_rdram) {
+    const uint32_t len = ((to_rdram ? pi_.wr_len : pi_.rd_len) & 0xFFFFFF) + 1;
+    const uint32_t dram0 = pi_.dram_addr & 0xFFFFFE;
+    const uint32_t cart0 = pi_.cart_addr & ~1u;
+    uint32_t dram = dram0, cart = cart0, left = len;
+    bool first = true;
+    while (left) {
+        const uint32_t m = dram & 7;
+        const uint32_t blk = std::min<uint32_t>(left, 128 - m);
+        const uint32_t n = first ? blk - std::min(blk, m) : blk;
+        if (to_rdram) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t ca = cart + i;
+                const uint8_t v = uint8_t(cart_word(ca & ~3u) >> (8 * (3 - (ca & 3))));
+                if (dram + i < rdram_.size()) rdram_[dram + i] = v;
+            }
+        }
+        // RDRAM -> cartucho: SRAM e Flash ainda nao existem; os dados se perdem.
+        dram += blk;
+        cart += blk;
+        left -= blk;
+        first = false;
+    }
+    pi_.dram_addr = (dram0 + len + 7) & 0xFFFFF8;
+    pi_.cart_addr = (cart0 + len + 1) & ~1u;
+    const uint32_t cart_start = cart0;
+    // Tempo: latencia por pagina e pulso + recuperacao por meia palavra, em
+    // ciclos do RCP (n64brew, "PI"), convertidos para a CPU (x1,5).
+    const int d = (cart_start >= 0x08000000 && cart_start < 0x10000000) || (cart_start >= 0x05000000 && cart_start < 0x06000000) ? 1 : 0;
+    const uint32_t lat = pi_.dom[d][0] & 0xFF, pwd = pi_.dom[d][1] & 0xFF;
+    const uint32_t pgs = pi_.dom[d][2] & 0xF, rls = pi_.dom[d][3] & 3;
+    const uint32_t page = 1u << (pgs + 2);
+    const uint32_t pages = (len + page - 1) / page;
+    const uint64_t rcp = uint64_t(pages) * (lat + 1) + uint64_t((len + 1) / 2) * (pwd + 1 + rls + 1);
+    pi_.status |= 1;
+    sys_.pi_done = sys_.now + rcp * 3 / 2;
+}
+
+void PandoraCore::si_dma(bool to_pif) {
+    const uint32_t dram = si_.dram_addr & 0xFFFFF8;
+    if (to_pif) {
+        for (int i = 0; i < 64; ++i) pif_ram_[i] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
+        joybus();
+    } else {
+        for (int i = 0; i < 64; ++i)
+            if (dram + i < rdram_.size()) rdram_[dram + i] = pif_ram_[i];
+    }
+    si_.status |= 1;
+    sys_.si_done = sys_.now + 6000;  // ~64 us: a troca com o PIF e lenta
+}
+
+void PandoraCore::sp_dma(bool to_sp) {
+    const uint32_t reg = to_sp ? sp_.rd_len : sp_.wr_len;
+    const uint32_t len = ((reg & 0xFFF) | 7) + 1;
+    const uint32_t count = ((reg >> 12) & 0xFF) + 1;
+    const uint32_t skip = (reg >> 20) & 0xFFF;
+    uint32_t mem = sp_.mem_addr & 0x1FF8;
+    uint32_t dram = sp_.dram_addr & 0xFFFFF8;
+    for (uint32_t r = 0; r < count; ++r) {
+        for (uint32_t i = 0; i < len; ++i) {
+            const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
+            if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
+            else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
+        }
+        mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
+        dram += len + skip;
+    }
+    sp_.mem_addr = mem;
+    sp_.dram_addr = dram & 0xFFFFF8;
+}
+
+// ---------------------------------------------------------------- PIF
+
+void PandoraCore::joybus() {
+    uint8_t* r = pif_ram_;
+    if (r[63] & 0x08) r[63] &= ~0x08;  // fim do boot: o PIF para de vigiar
+    if (!(r[63] & 0x01)) return;
+    r[63] &= ~0x01;
+    int ch = 0;
+    for (int i = 0; i < 63 && ch < 6;) {
+        const uint8_t tx = r[i];
+        if (tx == 0xFE) break;
+        if (tx == 0xFF || tx == 0xFD) { ++i; continue; }
+        if (tx == 0) { ++ch; ++i; continue; }
+        if (i + 1 >= 63) break;
+        const int t = tx & 0x3F, rx = r[i + 1] & 0x3F;
+        uint8_t* cmd = &r[i + 2];
+        uint8_t* res = cmd + t;
+        if (i + 2 + t + rx > 63) break;
+        bool ok = false;
+        if (ch < 4) {
+            const bool present = ch == 0;  // por enquanto so o controle 1
+            if (present && t >= 1) {
+                switch (cmd[0]) {
+                case 0x00: case 0xFF:
+                    if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x00; ok = true; }
+                    break;
+                case 0x01:
+                    if (rx >= 4) {
+                        const InputState& in = input_.port[size_t(ch)];
+                        const uint32_t b = in.buttons;
+                        res[0] = uint8_t(((b & BTN_A) ? 0x80 : 0) | ((b & BTN_B) ? 0x40 : 0) | ((b & BTN_Z) ? 0x20 : 0) |
+                                         ((b & BTN_START) ? 0x10 : 0) | ((b & BTN_UP) ? 0x08 : 0) |
+                                         ((b & BTN_DOWN) ? 0x04 : 0) | ((b & BTN_LEFT) ? 0x02 : 0) |
+                                         ((b & BTN_RIGHT) ? 0x01 : 0));
+                        res[1] = uint8_t(((b & BTN_L) ? 0x20 : 0) | ((b & BTN_R) ? 0x10 : 0) |
+                                         ((b & BTN_C_UP) ? 0x08 : 0) | ((b & BTN_C_DOWN) ? 0x04 : 0) |
+                                         ((b & BTN_C_LEFT) ? 0x02 : 0) | ((b & BTN_C_RIGHT) ? 0x01 : 0));
+                        res[2] = uint8_t(int8_t(in.analog_x / 400));
+                        res[3] = uint8_t(int8_t(-in.analog_y / 400));
+                        ok = true;
+                    }
+                    break;
+                default: break;
+                }
+            }
+        }
+        if (!ok) r[i + 1] |= 0x80;  // sem resposta do dispositivo
+        i += 2 + t + rx;
+        ++ch;
+    }
+}
+
+// ---------------------------------------------------------------- barramento
+
+uint32_t PandoraCore::cart_word(uint32_t a) const {
+    if (a >= 0x10000000 && a < 0x1FC00000) {
+        const uint32_t off = a - 0x10000000;
+        if (off + 4 <= rom_.size()) return be32(&rom_[off]);
+    }
+    // Endereco sem nada no PI: o barramento devolve a metade baixa do endereco.
+    return ((a & 0xFFFF) << 16) | (a & 0xFFFF);
+}
+
+uint32_t PandoraCore::rdram_word(uint32_t addr) const {
+    addr &= ~3u;
+    return addr + 4 <= rdram_.size() ? be32(&rdram_[addr]) : 0;
+}
+
+uint32_t PandoraCore::read_word(uint32_t a) {
+    if (a < 0x03F00000) return a + 4 <= rdram_.size() ? be32(&rdram_[a]) : 0;
+    if (a < 0x04000000) return rdram_regs_[(a >> 2) & 0xFF];
+    if (a < 0x04040000) return be32(&spmem_[a & 0x1FFC]);
+    if (a < 0x04080000) {
+        switch (a & 0x1F) {
+        case 0x00: return sp_.mem_addr;
+        case 0x04: return sp_.dram_addr;
+        case 0x08: return sp_.rd_len;
+        case 0x0C: return sp_.wr_len;
+        case 0x10: return sp_.status;
+        case 0x14: return 0;
+        case 0x18: return 0;
+        case 0x1C: { const uint32_t v = sp_.semaphore; sp_.semaphore = 1; return v; }
+        }
+    }
+    if (a < 0x04100000) return (a & 0xFFFF) == 0 ? sp_.pc : 0;
+    if (a < 0x04200000) {
+        switch (a & 0x1F) {
+        case 0x00: return dp_.start;
+        case 0x04: return dp_.end;
+        case 0x08: return dp_.current;
+        case 0x0C: return dp_.status;
+        case 0x10: return dp_.clock;
+        default: return 0;
+        }
+    }
+    if (a < 0x04300000) return 0;
+    if (a < 0x04400000) {
+        switch (a & 0xF) {
+        case 0x0: return mi_.mode;
+        case 0x4: return 0x02020102;
+        case 0x8: return mi_.intr;
+        default: return mi_.mask;
+        }
+    }
+    if (a < 0x04500000) {
+        switch ((a >> 2) & 0xF) {
+        case 0: return vi_.ctrl;
+        case 1: return vi_.origin;
+        case 2: return vi_.width;
+        case 3: return vi_.v_intr;
+        case 4: return vi_.v_current;
+        case 5: return vi_.burst;
+        case 6: return vi_.v_sync;
+        case 7: return vi_.h_sync;
+        case 8: return vi_.leap;
+        case 9: return vi_.h_video;
+        case 10: return vi_.v_video;
+        case 11: return vi_.v_burst;
+        case 12: return vi_.x_scale;
+        case 13: return vi_.y_scale;
+        default: return 0;
+        }
+    }
+    if (a < 0x04600000) {
+        switch (a & 0x1F) {
+        case 0x04: return ai_.cur_left;
+        case 0x0C: {
+            const bool full = ai_.fifo_count >= 2 || (ai_.fifo_count >= 1 && ai_.cur_left);
+            const bool busy = ai_.cur_left != 0;
+            return (full ? 0x80000001u : 0) | (busy ? 0x40000000u : 0) | 0x01100000u;
+        }
+        default: return ai_.cur_left;
+        }
+    }
+    if (a < 0x04700000) {
+        switch ((a >> 2) & 0xF) {
+        case 0: return pi_.dram_addr;
+        case 1: return pi_.cart_addr;
+        case 2: case 3: return 0x7F;  // os comprimentos nao se leem de volta
+        case 4: return pi_.status;
+        case 5: return pi_.dom[0][0];
+        case 6: return pi_.dom[0][1];
+        case 7: return pi_.dom[0][2];
+        case 8: return pi_.dom[0][3];
+        case 9: return pi_.dom[1][0];
+        case 10: return pi_.dom[1][1];
+        case 11: return pi_.dom[1][2];
+        case 12: return pi_.dom[1][3];
+        default: return 0;
+        }
+    }
+    if (a < 0x04800000) return ri_.r[(a >> 2) & 7];
+    if (a < 0x04900000) {
+        switch (a & 0x1F) {
+        case 0x00: return si_.dram_addr;
+        case 0x18: return si_.status | ((mi_.intr & kIntSi) ? 0x1000 : 0);
+        default: return 0;
+        }
+    }
+    if (a >= 0x1FC00000 && a < 0x1FC007C0) {
+        const uint32_t off = a - 0x1FC00000;
+        return off + 4 <= pif_rom_.size() ? be32(&pif_rom_[off]) : 0;
+    }
+    if (a >= 0x1FC007C0 && a < 0x1FC00800) return be32(&pif_ram_[a & 0x3C]);
+    if (a >= 0x05000000 && a < 0x1FC00000) {
+        pi_.cart_addr = a + 4;  // a leitura direta passa pelo mesmo contador do PI
+        return cart_word(a);
+    }
+    return 0;
+}
+
+void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
+    if (a < 0x03F00000) {
+        if (a + 4 <= rdram_.size()) {
+            const uint32_t old = be32(&rdram_[a]);
+            put_be32(&rdram_[a], (old & ~mask) | (v & mask));
+        }
+        return;
+    }
+    if (a < 0x04000000) { rdram_regs_[(a >> 2) & 0xFF] = v; return; }
+    if (a < 0x04040000) {
+        uint8_t* p = &spmem_[a & 0x1FFC];
+        put_be32(p, (be32(p) & ~mask) | (v & mask));
+        return;
+    }
+    if (a < 0x04080000) {
+        switch (a & 0x1F) {
+        case 0x00: sp_.mem_addr = v & 0x1FF8; break;
+        case 0x04: sp_.dram_addr = v & 0xFFFFF8; break;
+        case 0x08: sp_.rd_len = v; sp_dma(true); break;
+        case 0x0C: sp_.wr_len = v; sp_dma(false); break;
+        case 0x10: {
+            uint32_t& st = sp_.status;
+            auto pair = [&](int clr_bit, int set_bit, uint32_t flag) {
+                if ((v >> clr_bit) & 1) st &= ~flag;
+                if ((v >> set_bit) & 1) st |= flag;
+            };
+            pair(0, 1, 0x001);   // halt
+            if (v & 4) st &= ~0x002u;  // broke
+            if (v & 8) clear(kIntSp);
+            if (v & 16) raise(kIntSp);
+            pair(5, 6, 0x020);   // single step
+            pair(7, 8, 0x040);   // interrupcao no break
+            for (int i = 0; i < 8; ++i) pair(9 + 2 * i, 10 + 2 * i, 0x80u << i);
+            break;
+        }
+        case 0x1C: sp_.semaphore = 0; break;
+        }
+        return;
+    }
+    if (a < 0x04100000) { if ((a & 0xFFFF) == 0) sp_.pc = v & 0xFFC; return; }
+    if (a < 0x04200000) {
+        switch (a & 0x1F) {
+        case 0x00: dp_.start = dp_.current = v & 0xFFFFF8; break;
+        case 0x04: dp_.end = v & 0xFFFFF8; dp_.current = dp_.end; break;  // RDP na proxima etapa
+        case 0x0C: break;
+        }
+        return;
+    }
+    if (a < 0x04300000) return;
+    if (a < 0x04400000) {
+        switch (a & 0xF) {
+        case 0x0:
+            mi_.mode = (mi_.mode & ~0x7Fu) | (v & 0x7F);
+            if (v & 0x0080) mi_.mode &= ~0x080u;
+            if (v & 0x0100) mi_.mode |= 0x080u;
+            if (v & 0x0200) mi_.mode &= ~0x100u;
+            if (v & 0x0400) mi_.mode |= 0x100u;
+            if (v & 0x0800) clear(kIntDp);
+            if (v & 0x1000) mi_.mode &= ~0x200u;
+            if (v & 0x2000) mi_.mode |= 0x200u;
+            break;
+        case 0xC:
+            for (int i = 0; i < 6; ++i) {
+                if ((v >> (2 * i)) & 1) mi_.mask &= ~(1u << i);
+                if ((v >> (2 * i + 1)) & 1) mi_.mask |= 1u << i;
+            }
+            break;
+        }
+        return;
+    }
+    if (a < 0x04500000) {
+        switch ((a >> 2) & 0xF) {
+        case 0: vi_.ctrl = v; break;
+        case 1: vi_.origin = v & 0xFFFFFF; break;
+        case 2: vi_.width = v & 0xFFF; break;
+        case 3: vi_.v_intr = v & 0x3FF; break;
+        case 4: clear(kIntVi); break;
+        case 5: vi_.burst = v; break;
+        case 6: vi_.v_sync = v & 0x3FF; break;
+        case 7: vi_.h_sync = v; break;
+        case 8: vi_.leap = v; break;
+        case 9: vi_.h_video = v; break;
+        case 10: vi_.v_video = v; break;
+        case 11: vi_.v_burst = v; break;
+        case 12: vi_.x_scale = v; break;
+        case 13: vi_.y_scale = v; break;
+        }
+        return;
+    }
+    if (a < 0x04600000) {
+        switch (a & 0x1F) {
+        case 0x00: ai_.dram_addr = v & 0xFFFFF8; break;
+        case 0x04: ai_.len = v & 0x3FFF8; ai_push(); break;
+        case 0x08: ai_.control = v & 1; break;
+        case 0x0C: clear(kIntAi); break;
+        case 0x10: ai_.dacrate = v & 0x3FFF; break;
+        case 0x14: ai_.bitrate = v & 0xF; break;
+        }
+        return;
+    }
+    if (a < 0x04700000) {
+        switch ((a >> 2) & 0xF) {
+        case 0: pi_.dram_addr = v & 0xFFFFFE; break;
+        case 1: pi_.cart_addr = v & ~1u; break;
+        case 2: pi_.rd_len = v & 0xFFFFFF; pi_dma(false); break;
+        case 3: pi_.wr_len = v & 0xFFFFFF; pi_dma(true); break;
+        case 4:
+            if (v & 1) { pi_.status = 0; sys_.pi_done = ~0ull; }
+            if (v & 2) { pi_.status &= ~8u; clear(kIntPi); }
+            break;
+        case 5: pi_.dom[0][0] = v & 0xFF; break;
+        case 6: pi_.dom[0][1] = v & 0xFF; break;
+        case 7: pi_.dom[0][2] = v & 0xF; break;
+        case 8: pi_.dom[0][3] = v & 3; break;
+        case 9: pi_.dom[1][0] = v & 0xFF; break;
+        case 10: pi_.dom[1][1] = v & 0xFF; break;
+        case 11: pi_.dom[1][2] = v & 0xF; break;
+        case 12: pi_.dom[1][3] = v & 3; break;
+        }
+        return;
+    }
+    if (a < 0x04800000) { ri_.r[(a >> 2) & 7] = v; return; }
+    if (a < 0x04900000) {
+        switch (a & 0x1F) {
+        case 0x00: si_.dram_addr = v & 0xFFFFF8; break;
+        case 0x04: si_dma(false); break;  // PIF -> RDRAM
+        case 0x10: si_dma(true); break;   // RDRAM -> PIF
+        case 0x18: si_.status &= ~0x1000u; clear(kIntSi); break;
+        }
+        return;
+    }
+    if (a >= 0x1FC007C0 && a < 0x1FC00800) {
+        uint8_t* p = &pif_ram_[a & 0x3C];
+        put_be32(p, (be32(p) & ~mask) | (v & mask));
+        if ((a & 0x3C) == 0x3C) joybus();
+        return;
+    }
+    // Cartucho (ROM) e o resto: escritas ignoradas por enquanto.
+}
+
+uint64_t PandoraCore::phys_read(uint32_t a, int size) {
+    a &= 0x1FFFFFFF;
+    // Leituras de 8 e 16 bits no barramento do PI pegam a meia palavra
+    // seguinte quando o endereco tem o bit 1 ligado (teste DMAAlignment-PI).
+    if (size < 4 && a >= 0x05000000 && a < 0x1FC00000) a += a & 2;
+    if (size == 8) return (uint64_t(read_word(a)) << 32) | read_word(a + 4);
+    const uint32_t w = read_word(a & ~3u);
+    if (size == 4) return w;
+    if (size == 2) return (w >> (8 * (2 - (a & 2)))) & 0xFFFF;
+    return (w >> (8 * (3 - (a & 3)))) & 0xFF;
+}
+
+void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
+    a &= 0x1FFFFFFF;
+    if (size == 8) {
+        write_word(a, uint32_t(v >> 32), 0xFFFFFFFF);
+        write_word(a + 4, uint32_t(v), 0xFFFFFFFF);
+        return;
+    }
+    if (size == 4) { write_word(a, uint32_t(v), 0xFFFFFFFF); return; }
+    const uint32_t sh = size == 2 ? 8 * (2 - (a & 2)) : 8 * (3 - (a & 3));
+    const uint32_t m = (size == 2 ? 0xFFFFu : 0xFFu) << sh;
+    write_word(a & ~3u, uint32_t(v) << sh, m);
+}
+
+// ---------------------------------------------------------------- estado
+
+size_t PandoraCore::state_size() const {
+    return sizeof(CpuState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
+           sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
+}
+
+bool PandoraCore::serialize(std::span<uint8_t> buf) const {
+    if (buf.size() < state_size()) return false;
+    uint8_t* p = buf.data();
+    auto put = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
+    put(&cpu_.s, sizeof(CpuState));
+    put(rdram_.data(), rdram_.size());
+    put(spmem_, sizeof spmem_);
+    put(pif_ram_, sizeof pif_ram_);
+    put(rdram_regs_, sizeof rdram_regs_);
+    put(&mi_, sizeof mi_); put(&vi_, sizeof vi_); put(&ai_, sizeof ai_); put(&pi_, sizeof pi_);
+    put(&si_, sizeof si_); put(&sp_, sizeof sp_); put(&dp_, sizeof dp_); put(&ri_, sizeof ri_);
+    put(&sys_, sizeof sys_);
+    return true;
+}
+
+bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
+    if (buf.size() < state_size()) return false;
+    const uint8_t* p = buf.data();
+    auto get = [&](void* dst, size_t n) { std::memcpy(dst, p, n); p += n; };
+    get(&cpu_.s, sizeof(CpuState));
+    get(rdram_.data(), rdram_.size());
+    get(spmem_, sizeof spmem_);
+    get(pif_ram_, sizeof pif_ram_);
+    get(rdram_regs_, sizeof rdram_regs_);
+    get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);
+    get(&si_, sizeof si_); get(&sp_, sizeof sp_); get(&dp_, sizeof dp_); get(&ri_, sizeof ri_);
+    get(&sys_, sizeof sys_);
+    return true;
+}
+
+} // namespace playtendo::pandora

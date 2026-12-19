@@ -1,0 +1,124 @@
+#pragma once
+// VR4300: CPU MIPS III do N64 (93,75 MHz). Interpretador com COP0 (TLB de 32
+// entradas, excecoes, Count/Compare) e COP1 (FPU). Base: manual do VR4300
+// (NEC, "VR4300 User's Manual") e as notas de hardware do n64brew.
+#include <cstdint>
+#include <cstdio>
+#include <type_traits>
+
+namespace playtendo::pandora {
+
+// Acesso fisico ao barramento. size = 1, 2, 4 ou 8 bytes, endereco alinhado.
+class CpuBus {
+public:
+    virtual ~CpuBus() = default;
+    virtual uint64_t phys_read(uint32_t paddr, int size) = 0;
+    virtual void phys_write(uint32_t paddr, uint64_t value, int size) = 0;
+    // Linha de interrupcao externa do RCP (MI): vai para IP2.
+    virtual bool rcp_irq() const = 0;
+};
+
+struct TlbEntry {
+    uint64_t entry_hi = 0;   // VPN2, R e ASID (G guardado a parte)
+    uint32_t page_mask = 0;
+    uint32_t lo0 = 0, lo1 = 0;
+    uint8_t global = 0, pad_[3] = {};
+};
+static_assert(std::has_unique_object_representations_v<TlbEntry>);
+
+struct CpuState {
+    uint64_t gpr[32] = {};
+    uint64_t hi = 0, lo = 0;
+    uint64_t pc = 0, npc = 0;
+    uint64_t pc_cur = 0;           // endereco da instrucao em execucao
+    uint64_t fpr[32] = {};
+    // COP0
+    uint64_t entry_lo0 = 0, entry_lo1 = 0, context = 0, entry_hi = 0;
+    uint64_t bad_vaddr = 0, epc = 0, xcontext = 0, error_epc = 0;
+    uint64_t latch = 0;            // ultimo valor escrito em qualquer registro do COP0
+    uint64_t cycles = 0;           // ciclos da CPU desde que ligou
+    uint32_t index = 0, random = 31, page_mask = 0, wired = 0;
+    uint32_t count = 0, compare = 0, status = 0, cause = 0;
+    uint32_t config = 0, ll_addr = 0, watch_lo = 0, watch_hi = 0;
+    uint32_t tag_lo = 0, parity = 0;
+    uint32_t fcr31 = 0;
+    uint8_t ll_bit = 0;
+    uint8_t delay = 0;             // a instrucao atual esta no delay slot
+    uint8_t branch = 0;            // a instrucao anterior foi desvio: a proxima e delay slot
+    uint8_t count_half = 0;        // Count anda a cada 2 ciclos
+    TlbEntry tlb[32];
+};
+static_assert(std::has_unique_object_representations_v<CpuState>);
+
+class Cpu {
+public:
+    explicit Cpu(CpuBus& bus) : bus_(bus) {}
+
+    void power_on();
+    // Executa uma instrucao (ou toma uma excecao); devolve os ciclos gastos.
+    uint32_t step();
+
+    void set_trace(std::FILE* out, uint64_t from, uint64_t count) {
+        trace_ = out;
+        trace_from_ = from;
+        trace_count_ = count;
+    }
+    uint64_t instructions() const { return instr_; }
+
+    // Leitura virtual sem efeito colateral (ferramentas); false se nao mapeia.
+    bool debug_translate(uint64_t vaddr, uint32_t& paddr);
+
+    CpuState s;
+
+private:
+    enum Exc : uint32_t {
+        kInt = 0, kMod = 1, kTlbl = 2, kTlbs = 3, kAdel = 4, kAdes = 5, kIbe = 6, kDbe = 7,
+        kSys = 8, kBp = 9, kRi = 10, kCpu = 11, kOv = 12, kTr = 13, kFpe = 15, kWatch = 23,
+    };
+    enum class Access { Fetch, Load, Store };
+
+    void exception(uint32_t code, uint32_t ce = 0, bool tlb_refill = false, bool xtlb = false);
+    void tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb);
+    void address_error(uint64_t vaddr, Access acc);
+    // Traduz; em erro toma a excecao e devolve false.
+    bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
+    bool tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise);
+
+    bool load(uint64_t vaddr, int size, uint64_t& out);
+    bool store(uint64_t vaddr, int size, uint64_t value);
+
+    void execute(uint32_t op);
+    void special(uint32_t op);
+    void regimm(uint32_t op);
+    void cop0(uint32_t op);
+    void cop1(uint32_t op);
+    bool cop1_usable();
+
+    void branch(bool taken, uint64_t target, bool likely, bool link_ra);
+    void set_rd(int r, uint64_t v) { if (r) s.gpr[r] = v; }
+
+    uint64_t cop0_read(int reg) const;
+    void cop0_write(int reg, uint64_t v);
+    void tick_count(uint32_t cycles);
+    bool kernel_mode() const;
+    bool mode64_kernel() const { return s.status & 0x80; }
+
+    // FPU
+    uint32_t fpr_s(int r) const;
+    void set_fpr_s(int r, uint32_t v);
+    uint64_t fpr_d(int r) const;
+    void set_fpr_d(int r, uint64_t v);
+    bool fpu_check(uint32_t cause_bits);  // grava causa e flags; true se a excecao deve ser tomada
+    void fpu_op_s(uint32_t op);
+    void fpu_op_d(uint32_t op);
+    void fpu_op_int(uint32_t op, bool is_long);
+
+    CpuBus& bus_;
+    uint64_t instr_ = 0;
+    bool exc_taken_ = false;
+    uint32_t extra_ = 0;  // ciclos extras desta instrucao (multiplicacao, divisao)
+    std::FILE* trace_ = nullptr;
+    uint64_t trace_from_ = 0, trace_count_ = 0;
+};
+
+} // namespace playtendo::pandora

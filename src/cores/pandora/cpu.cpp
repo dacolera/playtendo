@@ -1,0 +1,1085 @@
+#include "cpu.hpp"
+
+#include <cfenv>
+#include <cmath>
+#include <cstring>
+
+#pragma STDC FENV_ACCESS ON
+
+namespace playtendo::pandora {
+namespace {
+
+inline uint64_t sext32(uint32_t v) { return uint64_t(int64_t(int32_t(v))); }
+inline uint64_t sext16(uint16_t v) { return uint64_t(int64_t(int16_t(v))); }
+inline uint64_t sext8(uint8_t v) { return uint64_t(int64_t(int8_t(v))); }
+
+inline int rs_of(uint32_t op) { return (op >> 21) & 31; }
+inline int rt_of(uint32_t op) { return (op >> 16) & 31; }
+inline int rd_of(uint32_t op) { return (op >> 11) & 31; }
+inline int sa_of(uint32_t op) { return (op >> 6) & 31; }
+inline uint64_t simm(uint32_t op) { return sext16(uint16_t(op)); }
+
+// Causas da FPU (bits 12-17 do FCR31, na mesma ordem dos flags e enables).
+constexpr uint32_t kFpI = 1, kFpU = 2, kFpO = 4, kFpZ = 8, kFpV = 16, kFpE = 32;
+
+// NaN no formato antigo do MIPS: bit mais alto da fracao em 1 = sinalizador.
+constexpr uint32_t kNanS = 0x7FBFFFFF;
+constexpr uint64_t kNanD = 0x7FF7FFFFFFFFFFFFull;
+
+inline bool nan_s(uint32_t b) { return (b & 0x7F800000) == 0x7F800000 && (b & 0x007FFFFF); }
+inline bool den_s(uint32_t b) { return (b & 0x7F800000) == 0 && (b & 0x007FFFFF); }
+inline bool inf_s(uint32_t b) { return (b & 0x7FFFFFFF) == 0x7F800000; }
+inline bool nan_d(uint64_t b) { return (b & 0x7FF0000000000000ull) == 0x7FF0000000000000ull && (b & 0x000FFFFFFFFFFFFFull); }
+inline bool den_d(uint64_t b) { return (b & 0x7FF0000000000000ull) == 0 && (b & 0x000FFFFFFFFFFFFFull); }
+inline bool inf_d(uint64_t b) { return (b & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; }
+
+inline float as_f(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
+inline double as_d(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+inline uint32_t bits_f(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
+inline uint64_t bits_d(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
+
+constexpr int kHostRound[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+
+// Executa f no modo de arredondamento do FCR31 e devolve as causas do host.
+template <class F>
+uint32_t host_fp(uint32_t fcr31, F&& f) {
+    std::feclearexcept(FE_ALL_EXCEPT);
+    std::fesetround(kHostRound[fcr31 & 3]);
+    f();
+    const int e = std::fetestexcept(FE_ALL_EXCEPT);
+    std::fesetround(FE_TONEAREST);
+    uint32_t c = 0;
+    if (e & FE_INEXACT) c |= kFpI;
+    if (e & FE_UNDERFLOW) c |= kFpU;
+    if (e & FE_OVERFLOW) c |= kFpO;
+    if (e & FE_DIVBYZERO) c |= kFpZ;
+    if (e & FE_INVALID) c |= kFpV;
+    return c;
+}
+
+} // namespace
+
+void Cpu::power_on() {
+    s = CpuState{};
+    s.random = 31;
+    s.status = 0x00400004;  // reset frio: ERL e BEV
+    s.config = 0x7006E463;
+    // Registros que o reset nao define. Valores lidos num console depois do
+    // boot (testes de excecao do PeterLemon): o IPL nao mexe neles.
+    s.epc = s.error_epc = s.bad_vaddr = ~0ull;
+    s.context = 0x7FFFF0;
+    s.cause = 0xB000007C;
+    // A TLB liga com lixo; aqui cada entrada aponta para o ckseg0, que nunca
+    // passa pela TLB, e nenhum endereco mapeado casa antes do jogo escrever.
+    for (int i = 0; i < 32; ++i) s.tlb[i].entry_hi = 0xFFFFFFFF80000000ull | (uint64_t(i) << 13);
+    s.pc = 0xFFFFFFFFBFC00000ull;
+    s.npc = s.pc + 4;
+    instr_ = 0;
+}
+
+bool Cpu::kernel_mode() const { return (s.status & 6) || ((s.status >> 3) & 3) == 0; }
+
+// ---------------------------------------------------------------- excecoes
+
+void Cpu::exception(uint32_t code, uint32_t ce, bool tlb_refill, bool xtlb) {
+    const bool exl = s.status & 2;
+    if (!exl) {
+        s.epc = s.delay ? s.pc_cur - 4 : s.pc_cur;
+        s.cause = s.delay ? (s.cause | 0x80000000u) : (s.cause & ~0x80000000u);
+    }
+    s.cause = (s.cause & ~(0x3000007Cu)) | (code << 2) | (ce << 28);
+    s.status |= 2;
+    uint64_t base = (s.status & 0x400000) ? 0xFFFFFFFFBFC00200ull : 0xFFFFFFFF80000000ull;
+    uint64_t off = 0x180;
+    if (tlb_refill && !exl) off = xtlb ? 0x080 : 0x000;
+    s.pc = base + off;
+    s.npc = s.pc + 4;
+    s.branch = 0;
+    exc_taken_ = true;
+}
+
+void Cpu::address_error(uint64_t vaddr, Access acc) {
+    s.bad_vaddr = vaddr;
+    // O erro de endereco tambem grava o BadVPN2 em Context e XContext.
+    s.context = (s.context & ~0x7FFFF0ull) | ((vaddr >> 9) & 0x7FFFF0ull);
+    s.xcontext = (s.xcontext & ~0x1FFFFFFF0ull) | ((vaddr >> 9) & 0x7FFFFFF0ull) | ((vaddr >> 31) & 0x180000000ull);
+    exception(acc == Access::Store ? kAdes : kAdel);
+}
+
+void Cpu::tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb) {
+    s.bad_vaddr = vaddr;
+    s.context = (s.context & ~0x7FFFF0ull) | ((vaddr >> 9) & 0x7FFFF0ull);
+    s.xcontext = (s.xcontext & ~0x1FFFFFFF0ull) | ((vaddr >> 9) & 0x7FFFFFF0ull) | ((vaddr >> 31) & 0x180000000ull);
+    s.entry_hi = (vaddr & 0xC00000FFFFFFE000ull) | (s.entry_hi & 0xFF);
+    if (modified) exception(kMod);
+    else exception(acc == Access::Store ? kTlbs : kTlbl, 0, miss, xtlb);
+}
+
+// ---------------------------------------------------------------- traducao
+
+bool Cpu::tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise) {
+    const uint8_t asid = uint8_t(s.entry_hi);
+    const bool xtlb = mode64_kernel();  // vetor de refill de 64 bits
+    for (const TlbEntry& e : s.tlb) {
+        const uint64_t mask = uint64_t(e.page_mask) | 0x1FFF;
+        const uint64_t cmp = 0xC00000FFFFFFE000ull & ~mask;
+        if ((e.entry_hi & cmp) != (vaddr & cmp)) continue;
+        if (!e.global && uint8_t(e.entry_hi) != asid) continue;
+        const uint64_t half = (mask + 1) >> 1;
+        const uint32_t lo = (vaddr & half) ? e.lo1 : e.lo0;
+        if (!(lo & 2)) {
+            if (raise) tlb_exception(vaddr, acc, false, false, xtlb);
+            return false;
+        }
+        if (acc == Access::Store && !(lo & 4)) {
+            if (raise) tlb_exception(vaddr, acc, false, true, xtlb);
+            return false;
+        }
+        const uint64_t frame = (uint64_t((lo >> 6) & 0xFFFFF) << 12) & ~(half - 1);
+        paddr = uint32_t(frame | (vaddr & (half - 1)));
+        return true;
+    }
+    if (raise) tlb_exception(vaddr, acc, true, false, xtlb);
+    return false;
+}
+
+bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
+    const bool exl_erl = s.status & 6;
+    const uint32_t ksu = (s.status >> 3) & 3;
+    const bool kernel = exl_erl || ksu == 0;
+    const bool super = !kernel && ksu == 1;
+    const bool wide = kernel ? (s.status & 0x80) : super ? (s.status & 0x40) : (s.status & 0x20);
+    if (!wide) {
+        if (vaddr != sext32(uint32_t(vaddr))) { address_error(vaddr, acc); return false; }
+        const uint32_t a = uint32_t(vaddr);
+        if (a < 0x80000000u) return tlb_lookup(vaddr, acc, paddr, true);
+        if (!kernel) {
+            if (super && a >= 0xC0000000u && a < 0xE0000000u) return tlb_lookup(vaddr, acc, paddr, true);
+            address_error(vaddr, acc);
+            return false;
+        }
+        if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
+        return tlb_lookup(vaddr, acc, paddr, true);
+    }
+    switch (vaddr >> 62) {
+    case 0:  // xkuseg
+        if (vaddr < (1ull << 40)) return tlb_lookup(vaddr, acc, paddr, true);
+        break;
+    case 1:  // xksseg
+        if ((kernel || super) && (vaddr & 0x3FFFFFFFFFFFFFFFull) < (1ull << 40)) return tlb_lookup(vaddr, acc, paddr, true);
+        break;
+    case 2:  // xkphys
+        if (kernel && !(vaddr & 0x07FFFFFF00000000ull)) { paddr = uint32_t(vaddr); return true; }
+        break;
+    case 3:
+        if (!kernel) {
+            if (super && vaddr >= 0xFFFFFFFFC0000000ull && vaddr < 0xFFFFFFFFE0000000ull)
+                return tlb_lookup(vaddr, acc, paddr, true);
+            break;
+        }
+        if (vaddr >= 0xFFFFFFFF80000000ull) {
+            const uint32_t a = uint32_t(vaddr);
+            if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
+            return tlb_lookup(vaddr, acc, paddr, true);
+        }
+        if (vaddr < 0xC00000FF80000000ull) return tlb_lookup(vaddr, acc, paddr, true);
+        break;
+    }
+    address_error(vaddr, acc);
+    return false;
+}
+
+bool Cpu::debug_translate(uint64_t vaddr, uint32_t& paddr) {
+    const uint32_t a = uint32_t(vaddr);
+    if (a >= 0x80000000u && a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
+    return tlb_lookup(vaddr, Access::Load, paddr, false);
+}
+
+bool Cpu::load(uint64_t vaddr, int size, uint64_t& out) {
+    if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Load); return false; }
+    uint32_t paddr;
+    if (!translate(vaddr, Access::Load, paddr)) return false;
+    out = bus_.phys_read(paddr, size);
+    return true;
+}
+
+bool Cpu::store(uint64_t vaddr, int size, uint64_t value) {
+    if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Store); return false; }
+    uint32_t paddr;
+    if (!translate(vaddr, Access::Store, paddr)) return false;
+    bus_.phys_write(paddr, value, size);
+    return true;
+}
+
+// ---------------------------------------------------------------- COP0
+
+uint64_t Cpu::cop0_read(int reg) const {
+    switch (reg) {
+    case 0: return s.index;
+    case 1: return s.random;
+    case 2: return s.entry_lo0;
+    case 3: return s.entry_lo1;
+    case 4: return s.context;
+    case 5: return s.page_mask;
+    case 6: return s.wired;
+    case 8: return s.bad_vaddr;
+    case 9: return s.count;
+    case 10: return s.entry_hi;
+    case 11: return s.compare;
+    case 12: return s.status;
+    case 13: return s.cause;
+    case 14: return s.epc;
+    case 15: return 0x00000B22;
+    case 16: return s.config;
+    case 17: return s.ll_addr;
+    case 18: return s.watch_lo;
+    case 19: return s.watch_hi;
+    case 20: return s.xcontext;
+    case 26: return s.parity;
+    case 27: return 0;
+    case 28: return s.tag_lo;
+    case 29: return 0;
+    case 30: return s.error_epc;
+    default: return s.latch;  // registros sem uso devolvem o ultimo valor escrito
+    }
+}
+
+void Cpu::cop0_write(int reg, uint64_t v) {
+    s.latch = v;
+    switch (reg) {
+    case 0: s.index = (s.index & 0x80000000u) | uint32_t(v & 0x3F); break;
+    case 2: s.entry_lo0 = v & 0x3FFFFFFF; break;
+    case 3: s.entry_lo1 = v & 0x3FFFFFFF; break;
+    case 4: s.context = (s.context & 0x7FFFF0ull) | (v & ~0x7FFFFFull); break;
+    case 5: s.page_mask = uint32_t(v) & 0x01FFE000; break;
+    case 6: s.wired = uint32_t(v) & 0x3F; s.random = 31; break;
+    case 8: break;
+    case 9: s.count = uint32_t(v); s.count_half = 0; break;
+    case 10: s.entry_hi = v & 0xC00000FFFFFFE0FFull; break;
+    case 11: s.compare = uint32_t(v); s.cause &= ~0x8000u; break;
+    case 12: s.status = uint32_t(v) & 0xFF57FFFF; break;
+    case 13: s.cause = (s.cause & ~0x300u) | (uint32_t(v) & 0x300); break;
+    case 14: s.epc = v; break;
+    case 16: s.config = (s.config & ~0x0F00800Fu) | (uint32_t(v) & 0x0F00800F); break;
+    case 17: s.ll_addr = uint32_t(v); break;
+    case 18: s.watch_lo = uint32_t(v) & 0xFFFFFFFB; break;
+    case 19: s.watch_hi = uint32_t(v) & 0x0F; break;
+    case 20: s.xcontext = (s.xcontext & 0x1FFFFFFF0ull) | (v & ~0x1FFFFFFFFull); break;
+    case 26: s.parity = uint32_t(v) & 0xFF; break;
+    case 28: s.tag_lo = uint32_t(v) & 0x0FFFFFC0; break;
+    case 30: s.error_epc = v; break;
+    default: break;
+    }
+}
+
+void Cpu::tick_count(uint32_t cycles) {
+    s.count_half = uint8_t(s.count_half + cycles);
+    while (s.count_half >= 2) {
+        s.count_half = uint8_t(s.count_half - 2);
+        if (++s.count == s.compare) s.cause |= 0x8000;  // IP7
+    }
+}
+
+void Cpu::cop0(uint32_t op) {
+    if (!kernel_mode() && !(s.status & 0x10000000)) { exception(kCpu, 0); return; }
+    const int rt = rt_of(op), rd = rd_of(op);
+    switch (rs_of(op)) {
+    case 0x00: set_rd(rt, sext32(uint32_t(cop0_read(rd)))); return;
+    case 0x01: set_rd(rt, cop0_read(rd)); return;
+    case 0x04: cop0_write(rd, sext32(uint32_t(s.gpr[rt]))); return;
+    case 0x05: cop0_write(rd, s.gpr[rt]); return;
+    case 0x10: break;
+    default: exception(kRi); return;
+    }
+    switch (op & 0x3F) {
+    case 0x01: {  // TLBR
+        const TlbEntry& e = s.tlb[s.index & 31];
+        s.page_mask = e.page_mask;
+        s.entry_hi = e.entry_hi & ~uint64_t(e.page_mask);
+        s.entry_lo0 = e.lo0 | e.global;
+        s.entry_lo1 = e.lo1 | e.global;
+        return;
+    }
+    case 0x02: case 0x06: {  // TLBWI, TLBWR
+        TlbEntry& e = s.tlb[((op & 0x3F) == 0x02 ? s.index : s.random) & 31];
+        e.page_mask = s.page_mask;
+        e.entry_hi = s.entry_hi & ~uint64_t(s.page_mask);
+        e.global = uint8_t(s.entry_lo0 & s.entry_lo1 & 1);
+        e.lo0 = uint32_t(s.entry_lo0) & ~1u;
+        e.lo1 = uint32_t(s.entry_lo1) & ~1u;
+        return;
+    }
+    case 0x08: {  // TLBP
+        s.index = 0x80000000u;
+        const uint8_t asid = uint8_t(s.entry_hi);
+        for (int i = 0; i < 32; ++i) {
+            const TlbEntry& e = s.tlb[i];
+            const uint64_t cmp = 0xC00000FFFFFFE000ull & ~(uint64_t(e.page_mask) | 0x1FFF);
+            if ((e.entry_hi & cmp) == (s.entry_hi & cmp) && (e.global || uint8_t(e.entry_hi) == asid)) {
+                s.index = uint32_t(i);
+                break;
+            }
+        }
+        return;
+    }
+    case 0x18:  // ERET
+        if (s.status & 4) {
+            s.pc = s.error_epc;
+            s.status &= ~4u;
+        } else {
+            s.pc = s.epc;
+            s.status &= ~2u;
+        }
+        s.npc = s.pc + 4;
+        s.branch = 0;
+        s.ll_bit = 0;
+        return;
+    default: exception(kRi); return;
+    }
+}
+
+// ---------------------------------------------------------------- execucao
+
+uint32_t Cpu::step() {
+    extra_ = 0;
+    exc_taken_ = false;
+    s.pc_cur = s.pc;
+    s.delay = s.branch;
+    s.branch = 0;
+
+    if (bus_.rcp_irq()) s.cause |= 0x400;
+    else s.cause &= ~0x400u;
+    if ((s.status & 7) == 1 && (s.cause & s.status & 0xFF00)) {
+        exception(kInt);
+    } else if (s.pc & 3) {
+        address_error(s.pc, Access::Fetch);
+    } else {
+        uint32_t paddr;
+        if (translate(s.pc, Access::Fetch, paddr)) {
+            const uint32_t op = uint32_t(bus_.phys_read(paddr, 4));
+            if (trace_ && instr_ >= trace_from_ && instr_ < trace_from_ + trace_count_)
+                std::fprintf(trace_, "%08X %08X\n", uint32_t(s.pc), op);
+            s.pc = s.npc;
+            s.npc += 4;
+            execute(op);
+            ++instr_;
+        }
+    }
+    const uint32_t cycles = 1 + extra_;
+    if (s.random <= s.wired || s.random == 0) s.random = 31;
+    else --s.random;
+    tick_count(cycles);
+    s.cycles += cycles;
+    return cycles;
+}
+
+void Cpu::branch(bool taken, uint64_t target, bool likely, bool link_ra) {
+    if (link_ra) s.gpr[31] = s.npc;  // endereco depois do delay slot
+    if (taken) {
+        s.npc = target;
+        s.branch = 1;
+    } else if (likely) {
+        s.pc = s.npc;  // anula o delay slot
+        s.npc += 4;
+    } else {
+        s.branch = 1;
+    }
+}
+
+void Cpu::execute(uint32_t op) {
+    const int rs = rs_of(op), rt = rt_of(op);
+    const uint64_t a = s.gpr[rs], b = s.gpr[rt];
+    const uint64_t target = s.pc + (simm(op) << 2);  // s.pc ja aponta o delay slot
+    uint64_t v = 0;
+    switch (op >> 26) {
+    case 0x00: special(op); return;
+    case 0x01: regimm(op); return;
+    case 0x02: branch(true, (s.pc & ~0x0FFFFFFFull) | ((op & 0x03FFFFFF) << 2), false, false); return;
+    case 0x03: branch(true, (s.pc & ~0x0FFFFFFFull) | ((op & 0x03FFFFFF) << 2), false, true); return;
+    case 0x04: branch(a == b, target, false, false); return;
+    case 0x05: branch(a != b, target, false, false); return;
+    case 0x06: branch(int64_t(a) <= 0, target, false, false); return;
+    case 0x07: branch(int64_t(a) > 0, target, false, false); return;
+    case 0x08: {  // ADDI
+        int32_t r;
+        if (__builtin_add_overflow(int32_t(a), int32_t(int16_t(op)), &r)) { exception(kOv); return; }
+        set_rd(rt, sext32(uint32_t(r)));
+        return;
+    }
+    case 0x09: set_rd(rt, sext32(uint32_t(a + simm(op)))); return;
+    case 0x0A: set_rd(rt, int64_t(a) < int64_t(simm(op))); return;
+    case 0x0B: set_rd(rt, a < simm(op)); return;
+    case 0x0C: set_rd(rt, a & (op & 0xFFFF)); return;
+    case 0x0D: set_rd(rt, a | (op & 0xFFFF)); return;
+    case 0x0E: set_rd(rt, a ^ (op & 0xFFFF)); return;
+    case 0x0F: set_rd(rt, sext32((op & 0xFFFF) << 16)); return;
+    case 0x10: cop0(op); return;
+    case 0x11: cop1(op); return;
+    case 0x12: exception(kCpu, 2); return;
+    case 0x13: exception(kRi); return;
+    case 0x14: branch(a == b, target, true, false); return;
+    case 0x15: branch(a != b, target, true, false); return;
+    case 0x16: branch(int64_t(a) <= 0, target, true, false); return;
+    case 0x17: branch(int64_t(a) > 0, target, true, false); return;
+    case 0x18: {  // DADDI
+        int64_t r;
+        if (__builtin_add_overflow(int64_t(a), int64_t(simm(op)), &r)) { exception(kOv); return; }
+        set_rd(rt, uint64_t(r));
+        return;
+    }
+    case 0x19: set_rd(rt, a + simm(op)); return;
+    case 0x1A: case 0x1B: {  // LDL, LDR
+        const uint64_t addr = a + simm(op);
+        uint64_t d;
+        if (!load(addr & ~7ull, 8, d)) return;
+        if ((op >> 26) == 0x1A) {
+            const int sh = int(addr & 7) * 8;
+            const uint64_t keep = sh ? (b & ((1ull << sh) - 1)) : 0;
+            set_rd(rt, (d << sh) | keep);
+        } else {
+            const int sh = int(7 - (addr & 7)) * 8;
+            const uint64_t keep = sh ? (b & ~(~0ull >> sh)) : 0;
+            set_rd(rt, (d >> sh) | keep);
+        }
+        return;
+    }
+    case 0x20: if (load(a + simm(op), 1, v)) set_rd(rt, sext8(uint8_t(v))); return;
+    case 0x21: if (load(a + simm(op), 2, v)) set_rd(rt, sext16(uint16_t(v))); return;
+    case 0x22: case 0x26: {  // LWL, LWR
+        const uint64_t addr = a + simm(op);
+        if (!load(addr & ~3ull, 4, v)) return;
+        const uint32_t w = uint32_t(v), old = uint32_t(b);
+        uint32_t r;
+        if ((op >> 26) == 0x22) {
+            const int sh = int(addr & 3) * 8;
+            r = (w << sh) | (sh ? (old & ((1u << sh) - 1)) : 0);
+        } else {
+            const int sh = int(3 - (addr & 3)) * 8;
+            r = (w >> sh) | (sh ? (old & ~(0xFFFFFFFFu >> sh)) : 0);
+        }
+        set_rd(rt, sext32(r));
+        return;
+    }
+    case 0x23: if (load(a + simm(op), 4, v)) set_rd(rt, sext32(uint32_t(v))); return;
+    case 0x24: if (load(a + simm(op), 1, v)) set_rd(rt, uint8_t(v)); return;
+    case 0x25: if (load(a + simm(op), 2, v)) set_rd(rt, uint16_t(v)); return;
+    case 0x27: if (load(a + simm(op), 4, v)) set_rd(rt, uint32_t(v)); return;
+    case 0x28: store(a + simm(op), 1, uint8_t(b)); return;
+    case 0x29: store(a + simm(op), 2, uint16_t(b)); return;
+    case 0x2A: case 0x2E: {  // SWL, SWR: le e grava a palavra alinhada
+        const uint64_t addr = a + simm(op);
+        uint32_t pa;
+        if (!translate(addr & ~3ull, Access::Store, pa)) return;
+        const uint32_t m = uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
+        uint32_t w;
+        if ((op >> 26) == 0x2A) {
+            const int sh = int(addr & 3) * 8;
+            w = (r32 >> sh) | (sh ? (m & ~(0xFFFFFFFFu >> sh)) : 0);
+        } else {
+            const int sh = int(3 - (addr & 3)) * 8;
+            w = (r32 << sh) | (sh ? (m & ((1u << sh) - 1)) : 0);
+        }
+        bus_.phys_write(pa, w, 4);
+        return;
+    }
+    case 0x2B: store(a + simm(op), 4, uint32_t(b)); return;
+    case 0x2C: case 0x2D: {  // SDL, SDR
+        const uint64_t addr = a + simm(op);
+        uint32_t pa;
+        if (!translate(addr & ~7ull, Access::Store, pa)) return;
+        const uint64_t m = bus_.phys_read(pa, 8);
+        uint64_t w;
+        if ((op >> 26) == 0x2C) {
+            const int sh = int(addr & 7) * 8;
+            w = (b >> sh) | (sh ? (m & ~(~0ull >> sh)) : 0);
+        } else {
+            const int sh = int(7 - (addr & 7)) * 8;
+            w = (b << sh) | (sh ? (m & ((1ull << sh) - 1)) : 0);
+        }
+        bus_.phys_write(pa, w, 8);
+        return;
+    }
+    case 0x2F: return;  // CACHE: caches ainda nao emuladas
+    case 0x30: {  // LL
+        const uint64_t addr = a + simm(op);
+        uint32_t pa;
+        if (!load(addr, 4, v)) return;
+        set_rd(rt, sext32(uint32_t(v)));
+        if (debug_translate(addr, pa)) s.ll_addr = pa >> 4;
+        s.ll_bit = 1;
+        return;
+    }
+    case 0x31: {  // LWC1
+        if (!cop1_usable()) return;
+        if (load(a + simm(op), 4, v)) set_fpr_s(rt, uint32_t(v));
+        return;
+    }
+    case 0x34: {  // LLD
+        const uint64_t addr = a + simm(op);
+        uint32_t pa;
+        if (!load(addr, 8, v)) return;
+        set_rd(rt, v);
+        if (debug_translate(addr, pa)) s.ll_addr = pa >> 4;
+        s.ll_bit = 1;
+        return;
+    }
+    case 0x35: {  // LDC1
+        if (!cop1_usable()) return;
+        if (load(a + simm(op), 8, v)) set_fpr_d(rt, v);
+        return;
+    }
+    case 0x37: if (load(a + simm(op), 8, v)) set_rd(rt, v); return;
+    case 0x38: {  // SC
+        const uint64_t addr = a + simm(op);
+        if (s.ll_bit) {
+            if (!store(addr, 4, uint32_t(b))) return;
+        } else if (addr & 3) {
+            address_error(addr, Access::Store);
+            return;
+        }
+        set_rd(rt, s.ll_bit);
+        return;
+    }
+    case 0x39: {  // SWC1
+        if (!cop1_usable()) return;
+        store(a + simm(op), 4, fpr_s(rt));
+        return;
+    }
+    case 0x3C: {  // SCD
+        const uint64_t addr = a + simm(op);
+        if (s.ll_bit) {
+            if (!store(addr, 8, b)) return;
+        } else if (addr & 7) {
+            address_error(addr, Access::Store);
+            return;
+        }
+        set_rd(rt, s.ll_bit);
+        return;
+    }
+    case 0x3D: {  // SDC1
+        if (!cop1_usable()) return;
+        store(a + simm(op), 8, fpr_d(rt));
+        return;
+    }
+    case 0x3F: store(a + simm(op), 8, b); return;
+    case 0x32: case 0x36: case 0x3A: case 0x3E:  // LWC2, LDC2, SWC2, SDC2
+        exception(kCpu, 2);
+        return;
+    default: exception(kRi); return;
+    }
+}
+
+void Cpu::special(uint32_t op) {
+    const int rs = rs_of(op), rt = rt_of(op), rd = rd_of(op), sa = sa_of(op);
+    const uint64_t a = s.gpr[rs], b = s.gpr[rt];
+    switch (op & 0x3F) {
+    case 0x00: set_rd(rd, sext32(uint32_t(b) << sa)); return;
+    case 0x02: set_rd(rd, sext32(uint32_t(b) >> sa)); return;
+    // SRA e SRAV deslocam o registro de 64 bits e ficam com os 32 de baixo.
+    case 0x03: set_rd(rd, sext32(uint32_t(int64_t(b) >> sa))); return;
+    case 0x04: set_rd(rd, sext32(uint32_t(b) << (a & 31))); return;
+    case 0x06: set_rd(rd, sext32(uint32_t(b) >> (a & 31))); return;
+    case 0x07: set_rd(rd, sext32(uint32_t(int64_t(b) >> (a & 31)))); return;
+    case 0x08: branch(true, a, false, false); return;
+    case 0x09: {  // JALR
+        const uint64_t link = s.npc;
+        branch(true, a, false, false);
+        set_rd(rd, link);
+        return;
+    }
+    case 0x0C: exception(kSys); return;
+    case 0x0D: exception(kBp); return;
+    case 0x0F: return;  // SYNC
+    case 0x10: set_rd(rd, s.hi); return;
+    case 0x11: s.hi = a; return;
+    case 0x12: set_rd(rd, s.lo); return;
+    case 0x13: s.lo = a; return;
+    case 0x14: set_rd(rd, b << (a & 63)); return;
+    case 0x16: set_rd(rd, b >> (a & 63)); return;
+    case 0x17: set_rd(rd, uint64_t(int64_t(b) >> (a & 63))); return;
+    case 0x18: {  // MULT
+        const int64_t r = int64_t(int32_t(a)) * int64_t(int32_t(b));
+        s.lo = sext32(uint32_t(r));
+        s.hi = sext32(uint32_t(uint64_t(r) >> 32));
+        extra_ += 4;
+        return;
+    }
+    case 0x19: {  // MULTU
+        const uint64_t r = uint64_t(uint32_t(a)) * uint64_t(uint32_t(b));
+        s.lo = sext32(uint32_t(r));
+        s.hi = sext32(uint32_t(r >> 32));
+        extra_ += 4;
+        return;
+    }
+    case 0x1A: {  // DIV
+        const int32_t n = int32_t(a), d = int32_t(b);
+        if (d == 0) {
+            s.lo = n < 0 ? 1 : ~0ull;
+            s.hi = sext32(uint32_t(n));
+        } else if (n == INT32_MIN && d == -1) {
+            s.lo = sext32(uint32_t(n));
+            s.hi = 0;
+        } else {
+            s.lo = sext32(uint32_t(n / d));
+            s.hi = sext32(uint32_t(n % d));
+        }
+        extra_ += 36;
+        return;
+    }
+    case 0x1B: {  // DIVU
+        const uint32_t n = uint32_t(a), d = uint32_t(b);
+        if (d == 0) {
+            s.lo = ~0ull;
+            s.hi = sext32(n);
+        } else {
+            s.lo = sext32(n / d);
+            s.hi = sext32(n % d);
+        }
+        extra_ += 36;
+        return;
+    }
+    case 0x1C: {  // DMULT
+        const __int128 r = __int128(int64_t(a)) * __int128(int64_t(b));
+        s.lo = uint64_t(r);
+        s.hi = uint64_t(r >> 64);
+        extra_ += 7;
+        return;
+    }
+    case 0x1D: {  // DMULTU
+        const unsigned __int128 r = (unsigned __int128)a * b;
+        s.lo = uint64_t(r);
+        s.hi = uint64_t(r >> 64);
+        extra_ += 7;
+        return;
+    }
+    case 0x1E: {  // DDIV
+        const int64_t n = int64_t(a), d = int64_t(b);
+        if (d == 0) {
+            s.lo = n < 0 ? 1 : ~0ull;
+            s.hi = uint64_t(n);
+        } else if (n == INT64_MIN && d == -1) {
+            s.lo = uint64_t(n);
+            s.hi = 0;
+        } else {
+            s.lo = uint64_t(n / d);
+            s.hi = uint64_t(n % d);
+        }
+        extra_ += 68;
+        return;
+    }
+    case 0x1F: {  // DDIVU
+        if (b == 0) {
+            s.lo = ~0ull;
+            s.hi = a;
+        } else {
+            s.lo = a / b;
+            s.hi = a % b;
+        }
+        extra_ += 68;
+        return;
+    }
+    case 0x20: {  // ADD
+        int32_t r;
+        if (__builtin_add_overflow(int32_t(a), int32_t(b), &r)) { exception(kOv); return; }
+        set_rd(rd, sext32(uint32_t(r)));
+        return;
+    }
+    case 0x21: set_rd(rd, sext32(uint32_t(a + b))); return;
+    case 0x22: {  // SUB
+        int32_t r;
+        if (__builtin_sub_overflow(int32_t(a), int32_t(b), &r)) { exception(kOv); return; }
+        set_rd(rd, sext32(uint32_t(r)));
+        return;
+    }
+    case 0x23: set_rd(rd, sext32(uint32_t(a - b))); return;
+    case 0x24: set_rd(rd, a & b); return;
+    case 0x25: set_rd(rd, a | b); return;
+    case 0x26: set_rd(rd, a ^ b); return;
+    case 0x27: set_rd(rd, ~(a | b)); return;
+    case 0x2A: set_rd(rd, int64_t(a) < int64_t(b)); return;
+    case 0x2B: set_rd(rd, a < b); return;
+    case 0x2C: {  // DADD
+        int64_t r;
+        if (__builtin_add_overflow(int64_t(a), int64_t(b), &r)) { exception(kOv); return; }
+        set_rd(rd, uint64_t(r));
+        return;
+    }
+    case 0x2D: set_rd(rd, a + b); return;
+    case 0x2E: {  // DSUB
+        int64_t r;
+        if (__builtin_sub_overflow(int64_t(a), int64_t(b), &r)) { exception(kOv); return; }
+        set_rd(rd, uint64_t(r));
+        return;
+    }
+    case 0x2F: set_rd(rd, a - b); return;
+    case 0x30: if (int64_t(a) >= int64_t(b)) exception(kTr); return;
+    case 0x31: if (a >= b) exception(kTr); return;
+    case 0x32: if (int64_t(a) < int64_t(b)) exception(kTr); return;
+    case 0x33: if (a < b) exception(kTr); return;
+    case 0x34: if (a == b) exception(kTr); return;
+    case 0x36: if (a != b) exception(kTr); return;
+    case 0x38: set_rd(rd, b << sa); return;
+    case 0x3A: set_rd(rd, b >> sa); return;
+    case 0x3B: set_rd(rd, uint64_t(int64_t(b) >> sa)); return;
+    case 0x3C: set_rd(rd, b << (sa + 32)); return;
+    case 0x3E: set_rd(rd, b >> (sa + 32)); return;
+    case 0x3F: set_rd(rd, uint64_t(int64_t(b) >> (sa + 32))); return;
+    default: exception(kRi); return;
+    }
+}
+
+void Cpu::regimm(uint32_t op) {
+    const int64_t a = int64_t(s.gpr[rs_of(op)]);
+    const uint64_t target = s.pc + (simm(op) << 2);
+    const int64_t imm = int64_t(simm(op));
+    switch (rt_of(op)) {
+    case 0x00: branch(a < 0, target, false, false); return;
+    case 0x01: branch(a >= 0, target, false, false); return;
+    case 0x02: branch(a < 0, target, true, false); return;
+    case 0x03: branch(a >= 0, target, true, false); return;
+    case 0x08: if (a >= imm) exception(kTr); return;
+    case 0x09: if (uint64_t(a) >= uint64_t(imm)) exception(kTr); return;
+    case 0x0A: if (a < imm) exception(kTr); return;
+    case 0x0B: if (uint64_t(a) < uint64_t(imm)) exception(kTr); return;
+    case 0x0C: if (a == imm) exception(kTr); return;
+    case 0x0E: if (a != imm) exception(kTr); return;
+    case 0x10: branch(a < 0, target, false, true); return;
+    case 0x11: branch(a >= 0, target, false, true); return;
+    case 0x12: branch(a < 0, target, true, true); return;
+    case 0x13: branch(a >= 0, target, true, true); return;
+    default: exception(kRi); return;
+    }
+}
+
+// ---------------------------------------------------------------- COP1 (FPU)
+
+bool Cpu::cop1_usable() {
+    if (s.status & 0x20000000) return true;
+    exception(kCpu, 1);
+    return false;
+}
+
+// Com FR = 0 so ha 16 registros de 64 bits; os impares sao a metade alta dos pares.
+uint32_t Cpu::fpr_s(int r) const {
+    if (s.status & 0x04000000) return uint32_t(s.fpr[r]);
+    return (r & 1) ? uint32_t(s.fpr[r & ~1] >> 32) : uint32_t(s.fpr[r]);
+}
+void Cpu::set_fpr_s(int r, uint32_t v) {
+    if (s.status & 0x04000000) {
+        s.fpr[r] = (s.fpr[r] & 0xFFFFFFFF00000000ull) | v;
+    } else if (r & 1) {
+        s.fpr[r & ~1] = (s.fpr[r & ~1] & 0xFFFFFFFFull) | (uint64_t(v) << 32);
+    } else {
+        s.fpr[r] = (s.fpr[r] & 0xFFFFFFFF00000000ull) | v;
+    }
+}
+uint64_t Cpu::fpr_d(int r) const { return (s.status & 0x04000000) ? s.fpr[r] : s.fpr[r & ~1]; }
+void Cpu::set_fpr_d(int r, uint64_t v) {
+    if (s.status & 0x04000000) s.fpr[r] = v;
+    else s.fpr[r & ~1] = v;
+}
+
+bool Cpu::fpu_check(uint32_t cause) {
+    s.fcr31 = (s.fcr31 & ~0x3F000u) | (cause << 12);
+    const uint32_t enables = (s.fcr31 >> 7) & 0x1F;
+    if ((cause & kFpE) || (cause & enables)) {
+        exception(kFpe);
+        return true;
+    }
+    s.fcr31 |= (cause & 0x1F) << 2;
+    return false;
+}
+
+void Cpu::cop1(uint32_t op) {
+    if (!cop1_usable()) return;
+    const int ft = rt_of(op), fs = rd_of(op);
+    switch (rs_of(op)) {
+    case 0x00: set_rd(ft, sext32(fpr_s(fs))); return;          // MFC1
+    case 0x01: set_rd(ft, fpr_d(fs)); return;                  // DMFC1
+    case 0x02:                                                 // CFC1
+        if (fs == 31) set_rd(ft, sext32(s.fcr31));
+        else if (fs == 0) set_rd(ft, 0x00000A00);
+        else set_rd(ft, 0);
+        return;
+    case 0x04: set_fpr_s(fs, uint32_t(s.gpr[ft])); return;     // MTC1
+    case 0x05: set_fpr_d(fs, s.gpr[ft]); return;               // DMTC1
+    case 0x06:                                                 // CTC1
+        if (fs == 31) {
+            s.fcr31 = uint32_t(s.gpr[ft]) & 0x0183FFFF;
+            const uint32_t cause = (s.fcr31 >> 12) & 0x3F;
+            if ((cause & kFpE) || (cause & ((s.fcr31 >> 7) & 0x1F))) exception(kFpe);
+        }
+        return;
+    case 0x08: {                                               // BC1F/BC1T/BC1FL/BC1TL
+        const bool c = s.fcr31 & 0x00800000;
+        const bool want = ft & 1;
+        branch(c == want, s.pc + (simm(op) << 2), ft & 2, false);
+        return;
+    }
+    case 0x10: fpu_op_s(op); return;
+    case 0x11: fpu_op_d(op); return;
+    case 0x14: fpu_op_int(op, false); return;
+    case 0x15: fpu_op_int(op, true); return;
+    default:
+        fpu_check(kFpE);
+        return;
+    }
+}
+
+namespace {
+
+// Arredondamento para inteiro pelos 4 modos fixos ou pelo modo do FCR31.
+template <class T>
+T round_mode(T x, int mode) {
+    switch (mode) {
+    case 0: return std::nearbyint(x);  // modo atual ja e "mais proximo"
+    case 1: return std::trunc(x);
+    case 2: return std::ceil(x);
+    default: return std::floor(x);
+    }
+}
+
+} // namespace
+
+void Cpu::fpu_op_s(uint32_t op) {
+    const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
+    const uint32_t a = fpr_s(fs), b = fpr_s(ft);
+    const uint32_t fn = op & 0x3F;
+    if (fn >= 0x30) {  // C.cond.S
+        const uint32_t c = fn & 15;
+        bool r;
+        uint32_t cause = 0;
+        if (nan_s(a) || nan_s(b)) {
+            r = c & 1;
+            if ((c & 8) || (nan_s(a) && (a & 0x400000)) || (nan_s(b) && (b & 0x400000))) cause = kFpV;
+        } else {
+            const float x = as_f(a), y = as_f(b);
+            r = ((c & 2) && x == y) || ((c & 4) && x < y);
+        }
+        if (fpu_check(cause)) return;
+        s.fcr31 = r ? (s.fcr31 | 0x00800000u) : (s.fcr31 & ~0x00800000u);
+        return;
+    }
+    auto bad_in = [](uint32_t x) { return nan_s(x) || den_s(x); };
+    auto finish = [&](float rf, uint32_t cause) {
+        uint32_t r = bits_f(rf);
+        if (nan_s(r)) r = kNanS;
+        if (den_s(r) || ((cause & kFpU) && (r & 0x7FFFFFFF) == 0)) {
+            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
+            r &= 0x80000000u;
+            cause |= kFpU | kFpI;
+        }
+        if (fpu_check(cause)) return;
+        set_fpr_s(fd, r);
+    };
+    float rf = 0;
+    uint32_t cause = 0;
+    switch (fn) {
+    case 0x00:  // ADD.S
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x + y; });
+        extra_ += 2;
+        finish(rf, cause);
+        return;
+    case 0x01:  // SUB.S
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x - y; });
+        extra_ += 2;
+        finish(rf, cause);
+        return;
+    case 0x02:  // MUL.S
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x * y; });
+        extra_ += 4;
+        finish(rf, cause);
+        return;
+    case 0x03:  // DIV.S
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x / y; });
+        extra_ += 28;
+        finish(rf, cause);
+        return;
+    case 0x04:  // SQRT.S
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); rf = std::sqrt(float(x)); });
+        extra_ += 28;
+        finish(rf, cause);
+        return;
+    case 0x05:  // ABS.S
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (fpu_check(0)) return;
+        set_fpr_s(fd, a & 0x7FFFFFFF);
+        return;
+    case 0x06:  // MOV.S
+        set_fpr_s(fd, a);
+        return;
+    case 0x07:  // NEG.S
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (fpu_check(0)) return;
+        set_fpr_s(fd, a ^ 0x80000000u);
+        return;
+    case 0x08: case 0x09: case 0x0A: case 0x0B:  // ROUND/TRUNC/CEIL/FLOOR.L.S
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F:  // ROUND/TRUNC/CEIL/FLOOR.W.S
+    case 0x24: case 0x25: {                      // CVT.W.S, CVT.L.S
+        const bool is_long = fn == 0x25 || (fn >= 0x08 && fn <= 0x0B);
+        if (bad_in(a) || inf_s(a)) { fpu_check(kFpE); return; }
+        const int mode = fn >= 0x24 ? int(s.fcr31 & 3) : int(fn & 3);
+        float r = 0;
+        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); r = round_mode(float(x), mode); });
+        cause &= kFpI;
+        if (r != as_f(a)) cause |= kFpI;
+        const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
+        if (double(r) >= lim || double(r) < -lim) { fpu_check(kFpE); return; }
+        if (fpu_check(cause)) return;
+        if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
+        else set_fpr_s(fd, uint32_t(int32_t(r)));
+        return;
+    }
+    case 0x21: {  // CVT.D.S
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (fpu_check(0)) return;
+        set_fpr_d(fd, bits_d(double(as_f(a))));
+        return;
+    }
+    default:
+        fpu_check(kFpE);
+        return;
+    }
+}
+
+void Cpu::fpu_op_d(uint32_t op) {
+    const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
+    const uint64_t a = fpr_d(fs), b = fpr_d(ft);
+    const uint32_t fn = op & 0x3F;
+    if (fn >= 0x30) {  // C.cond.D
+        const uint32_t c = fn & 15;
+        bool r;
+        uint32_t cause = 0;
+        if (nan_d(a) || nan_d(b)) {
+            r = c & 1;
+            if ((c & 8) || (nan_d(a) && (a & (1ull << 51))) || (nan_d(b) && (b & (1ull << 51)))) cause = kFpV;
+        } else {
+            const double x = as_d(a), y = as_d(b);
+            r = ((c & 2) && x == y) || ((c & 4) && x < y);
+        }
+        if (fpu_check(cause)) return;
+        s.fcr31 = r ? (s.fcr31 | 0x00800000u) : (s.fcr31 & ~0x00800000u);
+        return;
+    }
+    auto bad_in = [](uint64_t x) { return nan_d(x) || den_d(x); };
+    auto finish = [&](double rd, uint32_t cause) {
+        uint64_t r = bits_d(rd);
+        if (nan_d(r)) r = kNanD;
+        if (den_d(r) || ((cause & kFpU) && (r & 0x7FFFFFFFFFFFFFFFull) == 0)) {
+            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
+            r &= 0x8000000000000000ull;
+            cause |= kFpU | kFpI;
+        }
+        if (fpu_check(cause)) return;
+        set_fpr_d(fd, r);
+    };
+    double rd = 0;
+    uint32_t cause = 0;
+    switch (fn) {
+    case 0x00:
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x + y; });
+        extra_ += 2;
+        finish(rd, cause);
+        return;
+    case 0x01:
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x - y; });
+        extra_ += 2;
+        finish(rd, cause);
+        return;
+    case 0x02:
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x * y; });
+        extra_ += 7;
+        finish(rd, cause);
+        return;
+    case 0x03:
+        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x / y; });
+        extra_ += 57;
+        finish(rd, cause);
+        return;
+    case 0x04:
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rd = std::sqrt(double(x)); });
+        extra_ += 57;
+        finish(rd, cause);
+        return;
+    case 0x05:
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (fpu_check(0)) return;
+        set_fpr_d(fd, a & 0x7FFFFFFFFFFFFFFFull);
+        return;
+    case 0x06:
+        set_fpr_d(fd, a);
+        return;
+    case 0x07:
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (fpu_check(0)) return;
+        set_fpr_d(fd, a ^ 0x8000000000000000ull);
+        return;
+    case 0x08: case 0x09: case 0x0A: case 0x0B:
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+    case 0x24: case 0x25: {
+        const bool is_long = fn == 0x25 || (fn >= 0x08 && fn <= 0x0B);
+        if (bad_in(a) || inf_d(a)) { fpu_check(kFpE); return; }
+        const int mode = fn >= 0x24 ? int(s.fcr31 & 3) : int(fn & 3);
+        double r = 0;
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); r = round_mode(double(x), mode); });
+        cause &= kFpI;
+        if (r != as_d(a)) cause |= kFpI;
+        const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
+        if (r >= lim || r < -lim) { fpu_check(kFpE); return; }
+        if (fpu_check(cause)) return;
+        if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
+        else set_fpr_s(fd, uint32_t(int32_t(r)));
+        return;
+    }
+    case 0x20: {  // CVT.S.D
+        if (bad_in(a)) { fpu_check(kFpE); return; }
+        float rf = 0;
+        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rf = float(x); });
+        uint32_t r = bits_f(rf);
+        if (den_s(r) || ((cause & kFpU) && (r & 0x7FFFFFFF) == 0)) {
+            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
+            r &= 0x80000000u;
+            cause |= kFpU | kFpI;
+        }
+        if (fpu_check(cause)) return;
+        set_fpr_s(fd, r);
+        return;
+    }
+    default:
+        fpu_check(kFpE);
+        return;
+    }
+}
+
+void Cpu::fpu_op_int(uint32_t op, bool is_long) {
+    const int fs = rd_of(op), fd = sa_of(op);
+    const uint32_t fn = op & 0x3F;
+    const int64_t v = is_long ? int64_t(fpr_d(fs)) : int64_t(int32_t(fpr_s(fs)));
+    // Inteiros de 64 bits alem de 2^55 nao cabem no conversor: excecao.
+    if (is_long && (v >= (1ll << 55) || v < -(1ll << 55))) { fpu_check(kFpE); return; }
+    if (fn == 0x20) {  // CVT.S.W/L
+        float rf = 0;
+        const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
+        if (fpu_check(cause & (kFpI | kFpO))) return;
+        set_fpr_s(fd, bits_f(rf));
+    } else if (fn == 0x21) {  // CVT.D.W/L
+        double rd = 0;
+        const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rd = double(x); });
+        if (fpu_check(cause & kFpI)) return;
+        set_fpr_d(fd, bits_d(rd));
+    } else {
+        fpu_check(kFpE);
+    }
+}
+
+} // namespace playtendo::pandora

@@ -24,7 +24,7 @@ imagem de jogo vai para o repositório.
 | --- | --- | --- | --- |
 | NES / Famicom | Vega | `src/cores/vega` | CPU, PPU e APU ciclo a ciclo; centenas de mappers, UNIF, Famicom Disk System, Vs. System, áudio de expansão (VRC6, VRC7, MMC5, N163, Sunsoft 5B, FDS) |
 | SNES / Super Famicom | Atlas | `src/cores/atlas` | CPU, PPU, SMP e DSP; coprocessadores Super FX, SA-1, DSP-1 a 4 e ST010/011 (uPD7725/96050), Cx4, S-DD1, OBC1, ST018 (ARM) e MSU-1 |
-| Nintendo 64 | Pandora | `src/cores/pandora` | Começa quando Vega e Atlas igualarem ou superarem o melhor concorrente em tudo |
+| Nintendo 64 | Pandora | `src/cores/pandora` | Em construção: CPU VR4300 (COP0, TLB, FPU), barramento, RDRAM, PI, SI/PIF, VI e AI; boot pelo IPL3 do cartucho. RSP e RDP a seguir |
 
 Todos seguem o contrato `src/core_interface/icore.hpp` (4 controles, timing,
 firmwares, saves, save states, vibração e mídia externa) e priorizam emulação de

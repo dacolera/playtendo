@@ -1,0 +1,140 @@
+#pragma once
+// Pandora: console N64 atras do contrato ICore. Esta etapa tem a CPU
+// (VR4300), o barramento, a RDRAM e as interfaces do RCP (MI, VI, AI, PI,
+// RI, SI e os registros do SP e do DP), mais o PIF com joybus. O RSP e o RDP
+// vem nas proximas etapas.
+#include <cstdio>
+#include <type_traits>
+#include <vector>
+
+#include "core_interface/icore.hpp"
+#include "cpu.hpp"
+
+namespace playtendo::pandora {
+
+enum class Cic : uint8_t { Unknown, C6101, C6102, C6103, C6105, C6106 };
+
+struct MiRegs { uint32_t mode = 0, intr = 0, mask = 0, pad_ = 0; };
+struct ViRegs {
+    uint32_t ctrl = 0, origin = 0, width = 0, v_intr = 0x3FF, v_current = 0, burst = 0;
+    uint32_t v_sync = 0, h_sync = 0, leap = 0, h_video = 0, v_video = 0, v_burst = 0;
+    uint32_t x_scale = 0, y_scale = 0, test_addr = 0, staged = 0;
+    uint32_t line = 0, field = 0;
+};
+struct AiRegs {
+    uint32_t dram_addr = 0, len = 0, control = 0, dacrate = 0, bitrate = 0;
+    uint32_t fifo_addr[2] = {}, fifo_len[2] = {};
+    uint32_t fifo_count = 0;
+    uint32_t cur_addr = 0, cur_left = 0;  // buffer tocando
+    int16_t last_l = 0, last_r = 0;
+};
+struct PiRegs {
+    uint32_t dram_addr = 0, cart_addr = 0, rd_len = 0x7F, wr_len = 0x7F, status = 0;
+    uint32_t dom[2][4] = {};  // LAT, PWD, PGS, RLS
+    uint32_t pad_ = 0;
+};
+struct SiRegs { uint32_t dram_addr = 0, status = 0, pending = 0, to_pif = 0; };
+struct SpRegs {
+    uint32_t mem_addr = 0, dram_addr = 0, rd_len = 0, wr_len = 0, status = 1, semaphore = 0, pc = 0, pad_ = 0;
+};
+struct DpRegs { uint32_t start = 0, end = 0, current = 0, status = 0x80, clock = 0, pad_ = 0; };
+struct RiRegs { uint32_t r[8] = {}; };
+
+struct SysState {
+    uint64_t now = 0;             // ciclos da CPU
+    uint64_t next_line = 0;       // proxima linha do VI
+    uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
+    uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
+    uint32_t frame_done = 0, pad_ = 0;
+};
+
+static_assert(std::has_unique_object_representations_v<ViRegs>);
+static_assert(std::has_unique_object_representations_v<AiRegs>);
+static_assert(std::has_unique_object_representations_v<SysState>);
+
+class PandoraCore final : public ICore, private CpuBus {
+public:
+    PandoraCore();
+    ~PandoraCore() override;
+
+    void set_firmware(Firmware id, std::span<const uint8_t> data) override;
+    void set_region(Region region) override { region_ = region; }
+    bool load_rom(std::span<const uint8_t> rom_data) override;
+    void reset(bool hard_reset) override;
+    AvInfo av_info() const override;
+    void run_frame(const InputFrame& input, bool render_video) override;
+
+    size_t state_size() const override;
+    bool serialize(std::span<uint8_t> buffer) const override;
+    bool unserialize(std::span<const uint8_t> buffer) override;
+
+    std::span<uint8_t> battery_ram() override { return {}; }
+    const uint32_t* get_framebuffer(uint32_t& width, uint32_t& height) const override;
+    std::span<const int16_t> get_audio_samples() const override { return audio_; }
+
+    // Ferramentas e testes.
+    void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
+    void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
+    const CpuState& cpu_state() const { return cpu_.s; }
+    uint64_t instructions() const { return cpu_.instructions(); }
+    Cic cic() const { return cic_; }
+    const ViRegs& vi() const { return vi_; }
+    // Le a RDRAM (endereco fisico) sem efeito colateral.
+    uint32_t rdram_word(uint32_t addr) const;
+    bool sp_running() const { return !(sp_.status & 1); }
+
+private:
+    // CpuBus
+    uint64_t phys_read(uint32_t paddr, int size) override;
+    void phys_write(uint32_t paddr, uint64_t value, int size) override;
+    bool rcp_irq() const override { return (mi_.intr & mi_.mask) != 0; }
+
+    uint32_t read_word(uint32_t paddr);
+    void write_word(uint32_t paddr, uint32_t value, uint32_t mask);
+    uint32_t cart_word(uint32_t paddr) const;
+
+    void raise(uint32_t bit) { mi_.intr |= bit; }
+    void clear(uint32_t bit) { mi_.intr &= ~bit; }
+
+    void power_on();
+    void simulated_boot();
+    void vi_line();
+    void render_field();
+    void pi_dma(bool to_rdram);
+    void si_dma(bool to_pif);
+    void sp_dma(bool to_sp);
+    void ai_push();
+    void ai_start_next();
+    void ai_tick(uint32_t cycles);
+    void joybus();
+    uint32_t vi_line_cycles() const;
+    uint32_t vi_lines() const;
+
+    Cpu cpu_;
+    std::vector<uint8_t> rom_;
+    std::vector<uint8_t> rdram_;
+    std::vector<uint8_t> pif_rom_;
+    uint8_t spmem_[0x2000] = {};
+    uint8_t pif_ram_[64] = {};
+    uint32_t rdram_regs_[256] = {};
+    MiRegs mi_;
+    ViRegs vi_;
+    AiRegs ai_;
+    PiRegs pi_;
+    SiRegs si_;
+    SpRegs sp_;
+    DpRegs dp_;
+    RiRegs ri_;
+    SysState sys_;
+    InputFrame input_{};
+    Cic cic_ = Cic::Unknown;
+    uint8_t cic_seed_ = 0x3F;
+    Region region_ = Region::NTSC;
+    uint32_t rdram_size_ = 8u << 20;
+    bool render_ = true;
+    std::vector<uint32_t> frame_;
+    uint32_t frame_w_ = 640, frame_h_ = 480;
+    std::vector<int16_t> audio_;
+};
+
+} // namespace playtendo::pandora
