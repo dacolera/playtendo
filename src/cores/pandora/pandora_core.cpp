@@ -16,6 +16,7 @@ constexpr double kCpuHz = 93750000.0;
 constexpr double kViHzNtsc = 48681812.0;
 constexpr double kViHzPal = 49656530.0;
 constexpr uint32_t kAudioRate = 48000;
+constexpr uint64_t kPiWriteCycles = 200;  // IO ocupado depois de uma escrita da CPU no cartucho
 
 inline uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
 inline void put_be32(uint8_t* p, uint32_t v) {
@@ -618,29 +619,49 @@ void PandoraCore::pi_dma(bool to_rdram) {
     const uint32_t len = ((to_rdram ? pi_.wr_len : pi_.rd_len) & 0xFFFFFF) + 1;
     const uint32_t dram0 = pi_.dram_addr & 0xFFFFFE;
     const uint32_t cart0 = pi_.cart_addr & ~1u;
-    uint32_t dram = dram0, cart = cart0, left = len;
-    if (to_rdram) rdp_touch(dram, len + 8, true);
-    bool first = true;
-    while (left) {
-        const uint32_t m = dram & 7;
-        const uint32_t blk = std::min<uint32_t>(left, 128 - m);
-        const uint32_t n = first ? blk - std::min(blk, m) : blk;
-        if (to_rdram) {
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t ca = cart + i;
-                const uint8_t v = uint8_t(cart_word(ca & ~3u) >> (8 * (3 - (ca & 3))));
-                if (dram + i < rdram_.size()) rdram_[dram + i] = v;
+    uint32_t dram = dram0, cart = cart0;
+    if (to_rdram) {
+        // Cartucho -> RDRAM em blocos de ate 128 bytes no buffer do PI, sem
+        // cruzar a linha de 2 KB da RDRAM. O cartucho anda de meia em meia
+        // palavra; o bloco sai na RDRAM a partir do endereco desalinhado, mas
+        // perde no fim os bytes do desalinhamento (dram & 7). So o primeiro
+        // bloco, se for curto, grava byte a byte; os outros, aos pares. Depois
+        // de cada bloco o endereco da RDRAM sobe para o multiplo de 8.
+        // Comportamento medido pelo n64-systemtest (cart_memory).
+        rdp_touch(dram, len + 128, true);
+        int32_t left = int32_t(len);
+        int32_t max_blk = 128;
+        bool first = true;
+        uint8_t buf[128];
+        while (left > 0) {
+            const int32_t mis = int32_t(dram & 7);
+            const int32_t to_row = 0x800 - int32_t(dram & 0x7FF);
+            const int32_t blk = std::min(max_blk - mis, to_row);
+            const int32_t cur = std::min(left, blk);
+            for (int32_t i = 0; i < cur; i += 2) {
+                const uint32_t w = cart_word(cart & ~3u);
+                const uint16_t h = uint16_t((cart & 2) ? w : w >> 16);
+                buf[i] = uint8_t(h >> 8);
+                buf[i + 1] = uint8_t(h);
+                cart += 2;
+                left -= 2;
             }
+            int32_t n = cur - mis;
+            if (!(first && cur < 127 - mis)) n = (n + 1) & ~1;  // aos pares
+            for (int32_t i = 0; i < n; ++i, ++dram)
+                if (dram < rdram_.size()) rdram_[dram] = buf[i];
+            dram = (dram + 7) & ~7u;
+            first = false;
+            max_blk = to_row < 8 ? 128 - mis : 128;
         }
+        cpu_.invalidate_ram(dram0, uint32_t(dram - dram0) + 8);
+        pi_.dram_addr = dram & 0xFFFFFF;
+        pi_.cart_addr = cart;
+    } else {
         // RDRAM -> cartucho: SRAM e Flash ainda nao existem; os dados se perdem.
-        dram += blk;
-        cart += blk;
-        left -= blk;
-        first = false;
+        pi_.dram_addr = (dram0 + len + 7) & 0xFFFFF8;
+        pi_.cart_addr = (cart0 + len + 1) & ~1u;
     }
-    if (to_rdram) cpu_.invalidate_ram(dram0, len + 8);
-    pi_.dram_addr = (dram0 + len + 7) & 0xFFFFF8;
-    pi_.cart_addr = (cart0 + len + 1) & ~1u;
     const uint32_t cart_start = cart0;
     // Tempo: latencia por pagina e pulso + recuperacao por meia palavra, em
     // ciclos do RCP (n64brew, "PI"), convertidos para a CPU (x1,5).
@@ -948,7 +969,7 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         case 0: return pi_.dram_addr;
         case 1: return pi_.cart_addr;
         case 2: case 3: return 0x7F;  // os comprimentos nao se leem de volta
-        case 4: return pi_.status;
+        case 4: return pi_.status | (sys_.now < sys_.pi_io_until ? 2u : 0u);
         case 5: return pi_.dom[0][0];
         case 6: return pi_.dom[0][1];
         case 7: return pi_.dom[0][2];
@@ -975,6 +996,11 @@ uint32_t PandoraCore::read_word(uint32_t a) {
     if (a >= 0x1FC007C0 && a < 0x1FC00800) return be32(&pif_ram_[a & 0x3C]);
     if (a >= 0x05000000 && a < 0x1FC00000) {
         pi_.cart_addr = a + 4;  // a leitura direta passa pelo mesmo contador do PI
+        if (a >= 0x10000000 && sys_.now < sys_.pi_io_until) {
+            // Logo depois de uma escrita a leitura devolve o valor escrito e encerra o IO.
+            sys_.pi_io_until = 0;
+            return pi_.latch;
+        }
         return cart_word(a);
     }
     return 0;
@@ -1145,6 +1171,11 @@ uint64_t PandoraCore::phys_read(uint32_t a, int size) {
     else if (a - 0x04500000u < 0x100000u) ai_flush();
     // Leituras de 8 e 16 bits no barramento do PI pegam a meia palavra
     // seguinte quando o endereco tem o bit 1 ligado (teste DMAAlignment-PI).
+    if (size < 4 && a >= 0x10000000 && a < 0x1FC00000 && sys_.now < sys_.pi_io_until) {
+        // Valor da escrita ainda no barramento: leituras menores pegam os bits altos.
+        sys_.pi_io_until = 0;
+        return pi_.latch >> (32 - 8 * size);
+    }
     if (size < 4 && a >= 0x05000000 && a < 0x1FC00000) a += a & 2;
     if (size == 8) return (uint64_t(read_word(a)) << 32) | read_word(a + 4);
     const uint32_t w = read_word(a & ~3u);
@@ -1159,6 +1190,20 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
     else cpu_.invalidate_ram(a, uint32_t(size));
     if (a - 0x04000000u < 0x400000u) rsp_catch_up();
     else if (a - 0x04500000u < 0x100000u) ai_flush();
+    if (a >= 0x10000000 && a < 0x1FC00000) {
+        // Escrita na ROM do cartucho: nada muda, mas o valor fica no barramento
+        // do PI (IO ocupado) e a proxima leitura do cartucho o devolve. Com o
+        // IO ocupado as escritas seguintes se perdem. 8 bytes usam a metade
+        // alta; 1 e 2 bytes levam o registrador deslocado para a faixa (com
+        // zeros abaixo). O tempo vem do n64-systemtest: o valor ainda aparece
+        // depois de 10 voltas de um laco de 3 instrucoes e some antes de 110.
+        if (sys_.now >= sys_.pi_io_until) {
+            const uint32_t sh = size == 1 ? 8 * (3 - (a & 3)) : size == 2 ? 8 * (2 - (a & 2)) : 0;
+            pi_.latch = size == 8 ? uint32_t(v >> 32) : uint32_t(v << sh);
+            sys_.pi_io_until = sys_.now + kPiWriteCycles;
+        }
+        return;
+    }
     if (size == 8) {
         write_word(a, uint32_t(v >> 32), 0xFFFFFFFF);
         write_word(a + 4, uint32_t(v), 0xFFFFFFFF);

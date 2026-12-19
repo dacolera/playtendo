@@ -670,8 +670,10 @@ void Cpu::execute(uint32_t op) {
     case 0x24: if (load(a + simm(op), 1, v)) set_rd(rt, uint8_t(v)); return;
     case 0x25: if (load(a + simm(op), 2, v)) set_rd(rt, uint16_t(v)); return;
     case 0x27: if (load(a + simm(op), 4, v)) set_rd(rt, uint32_t(v)); return;
-    case 0x28: store(a + simm(op), 1, uint8_t(b)); return;
-    case 0x29: store(a + simm(op), 2, uint16_t(b)); return;
+    // SB e SH poem no barramento o registrador inteiro deslocado para a faixa
+    // do byte; a memoria grava so a faixa, mas o latch do PI ve tudo.
+    case 0x28: store(a + simm(op), 1, b); return;
+    case 0x29: store(a + simm(op), 2, b); return;
     case 0x2A: case 0x2E: {  // SWL, SWR: le e grava a palavra alinhada
         const uint64_t addr = a + simm(op);
         uint32_t pa;
