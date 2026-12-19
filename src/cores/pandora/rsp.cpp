@@ -4,6 +4,10 @@
 
 #include <cstring>
 
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
+
 namespace playtendo::pandora {
 namespace {
 
@@ -264,7 +268,19 @@ uint32_t divide(int32_t data, bool dp, const uint16_t* rom) {
 
 } // namespace
 
-void Rsp::vector_op(uint32_t op) {
+void Rsp::vector_op_scalar(uint32_t op) {
+    int64_t acc[8];
+    for (int i = 0; i < 8; ++i)
+        acc[i] = wrap48(int64_t((uint64_t(s.acc_h[i]) << 32) | (uint64_t(s.acc_m[i]) << 16) | s.acc_l[i]));
+    vector_op_core(op, acc);
+    for (int i = 0; i < 8; ++i) {
+        s.acc_l[i] = acc_lo(acc[i]);
+        s.acc_m[i] = acc_mid(acc[i]);
+        s.acc_h[i] = acc_hi(acc[i]);
+    }
+}
+
+void Rsp::vector_op_core(uint32_t op, int64_t* acc) {
     const int e = (op >> 21) & 15;
     const int vt = (op >> 16) & 31, vs = (op >> 11) & 31, vd = (op >> 6) & 31;
     const uint32_t fn = op & 0x3F;
@@ -274,7 +290,6 @@ void Rsp::vector_op(uint32_t op) {
         sv[i] = int16_t(s.vr[vs][i]);
     }
     uint16_t out[8];
-    int64_t* acc = s.acc;
     switch (fn) {
     case 0x00: case 0x01:  // VMULF, VMULU
         for (int i = 0; i < 8; ++i) {
@@ -590,6 +605,316 @@ void Rsp::vector_op(uint32_t op) {
     std::memcpy(s.vr[vd], out, sizeof out);
 }
 
+#if defined(__SSE4_1__)
+namespace {
+
+// Mascaras do pshufb para o seletor de elemento (campo e) e lanes a partir de
+// 8 bits de flag (bit i -> elemento i todo em 1).
+struct SimdTables {
+    alignas(16) uint8_t sel[16][16];
+    alignas(16) uint16_t bits[256][8];
+    constexpr SimdTables() : sel{}, bits{} {
+        for (int e = 0; e < 16; ++e)
+            for (int i = 0; i < 8; ++i) {
+                sel[e][2 * i] = uint8_t(2 * kSel.lane[e][i]);
+                sel[e][2 * i + 1] = uint8_t(2 * kSel.lane[e][i] + 1);
+            }
+        for (int m = 0; m < 256; ++m)
+            for (int i = 0; i < 8; ++i) bits[m][i] = (m >> i) & 1 ? 0xFFFF : 0;
+    }
+};
+constexpr SimdTables kSimd;
+
+inline __m128i ld(const uint16_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
+inline void st(uint16_t* p, __m128i v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); }
+inline __m128i lanes(uint32_t bits8) { return _mm_load_si128(reinterpret_cast<const __m128i*>(kSimd.bits[bits8 & 0xFF])); }
+// 8 lanes de mascara (0 ou 0xFFFF) para 8 bits.
+inline uint32_t mask8(__m128i m) { return uint32_t(_mm_movemask_epi8(_mm_packs_epi16(m, _mm_setzero_si128()))) & 0xFF; }
+inline __m128i sign_bias() { return _mm_set1_epi16(int16_t(0x8000)); }
+// a < b sem sinal.
+inline __m128i ltu(__m128i a, __m128i b) { return _mm_cmpgt_epi16(_mm_xor_si128(b, sign_bias()), _mm_xor_si128(a, sign_bias())); }
+
+// acc (h:m:l) += (h2:m2:l2), 48 bits.
+inline void add48(__m128i& h, __m128i& m, __m128i& l, __m128i h2, __m128i m2, __m128i l2) {
+    const __m128i nl = _mm_add_epi16(l, l2);
+    const __m128i c0 = ltu(nl, l);  // -1 onde houve vai-um
+    const __m128i m1 = _mm_add_epi16(m, m2);
+    const __m128i c1 = ltu(m1, m);
+    const __m128i nm = _mm_sub_epi16(m1, c0);
+    const __m128i c2 = _mm_and_si128(c0, _mm_cmpeq_epi16(nm, _mm_setzero_si128()));
+    h = _mm_sub_epi16(_mm_add_epi16(h, h2), _mm_or_si128(c1, c2));
+    m = nm;
+    l = nl;
+}
+
+// Saidas a partir de (h:m) = acc >> 16 como inteiro de 32 bits.
+inline __m128i sat_signed_v(__m128i h, __m128i m) {
+    return _mm_packs_epi32(_mm_unpacklo_epi16(m, h), _mm_unpackhi_epi16(m, h));
+}
+inline __m128i sat_unsigned_v(__m128i h, __m128i m) {
+    const __m128i r = _mm_packus_epi32(_mm_unpacklo_epi16(m, h), _mm_unpackhi_epi16(m, h));
+    return _mm_or_si128(r, _mm_srai_epi16(r, 15));
+}
+inline __m128i sat_low_v(__m128i h, __m128i m, __m128i l) {
+    const __m128i in_range = _mm_cmpeq_epi16(h, _mm_srai_epi16(m, 15));
+    const __m128i out = _mm_xor_si128(_mm_srai_epi16(h, 15), _mm_set1_epi16(-1));
+    return _mm_blendv_epi8(out, l, in_range);
+}
+// Valor exato com sinal em 32 bits, saturado para 16.
+inline __m128i clamp_sum(__m128i lo32, __m128i hi32) { return _mm_packs_epi32(lo32, hi32); }
+
+} // namespace
+
+void Rsp::vector_op(uint32_t op) {
+    const uint32_t fn = op & 0x3F;
+    const int e = (op >> 21) & 15;
+    const int vt = (op >> 16) & 31, vs = (op >> 11) & 31, vd = (op >> 6) & 31;
+    const __m128i a = ld(s.vr[vs]);
+    const __m128i b = _mm_shuffle_epi8(ld(s.vr[vt]), _mm_load_si128(reinterpret_cast<const __m128i*>(kSimd.sel[e])));
+    const __m128i zero = _mm_setzero_si128();
+    __m128i h = ld(s.acc_h), m = ld(s.acc_m), l = ld(s.acc_l);
+    __m128i out;
+    switch (fn) {
+    case 0x00: case 0x01: case 0x08: case 0x09: {  // VMULF, VMULU, VMACF, VMACU
+        const __m128i lo = _mm_mullo_epi16(a, b), hi = _mm_mulhi_epi16(a, b);
+        // 2 * produto em 33 bits.
+        const __m128i l2 = _mm_slli_epi16(lo, 1);
+        const __m128i m2 = _mm_or_si128(_mm_slli_epi16(hi, 1), _mm_srli_epi16(lo, 15));
+        const __m128i h2 = _mm_srai_epi16(hi, 15);
+        if (fn < 0x08) {  // acc = 2p + 0x8000
+            h = h2;
+            m = m2;
+            l = l2;
+            add48(h, m, l, zero, zero, _mm_set1_epi16(int16_t(0x8000)));
+        } else {
+            add48(h, m, l, h2, m2, l2);
+        }
+        out = (fn & 1) ? sat_unsigned_v(h, m) : sat_signed_v(h, m);
+        break;
+    }
+    case 0x04: case 0x0C: {  // VMUDL, VMADL
+        const __m128i p = _mm_mulhi_epu16(a, b);
+        if (fn == 0x04) {
+            h = zero;
+            m = zero;
+            l = p;
+        } else {
+            add48(h, m, l, zero, zero, p);
+        }
+        out = sat_low_v(h, m, l);
+        break;
+    }
+    case 0x05: case 0x0D: {  // VMUDM, VMADM: vs com sinal x vt sem sinal
+        const __m128i lo = _mm_mullo_epi16(a, b);
+        const __m128i hi = _mm_sub_epi16(_mm_mulhi_epu16(a, b), _mm_and_si128(b, _mm_srai_epi16(a, 15)));
+        if (fn == 0x05) {
+            h = _mm_srai_epi16(hi, 15);
+            m = hi;
+            l = lo;
+        } else {
+            add48(h, m, l, _mm_srai_epi16(hi, 15), hi, lo);
+        }
+        out = sat_signed_v(h, m);
+        break;
+    }
+    case 0x06: case 0x0E: {  // VMUDN, VMADN: vs sem sinal x vt com sinal
+        const __m128i lo = _mm_mullo_epi16(a, b);
+        const __m128i hi = _mm_sub_epi16(_mm_mulhi_epu16(a, b), _mm_and_si128(a, _mm_srai_epi16(b, 15)));
+        if (fn == 0x06) {
+            h = _mm_srai_epi16(hi, 15);
+            m = hi;
+            l = lo;
+        } else {
+            add48(h, m, l, _mm_srai_epi16(hi, 15), hi, lo);
+        }
+        out = sat_low_v(h, m, l);
+        break;
+    }
+    case 0x07: case 0x0F: {  // VMUDH, VMADH
+        const __m128i lo = _mm_mullo_epi16(a, b), hi = _mm_mulhi_epi16(a, b);
+        if (fn == 0x07) {
+            h = hi;
+            m = lo;
+            l = zero;
+        } else {
+            add48(h, m, l, hi, lo, zero);
+        }
+        out = sat_signed_v(h, m);
+        break;
+    }
+    case 0x10: case 0x11: {  // VADD, VSUB: conta exata em 32 bits
+        const __m128i c = _mm_and_si128(lanes(s.vco), _mm_set1_epi16(1));
+        const __m128i a0 = _mm_cvtepi16_epi32(a), a1 = _mm_cvtepi16_epi32(_mm_srli_si128(a, 8));
+        const __m128i b0 = _mm_cvtepi16_epi32(b), b1 = _mm_cvtepi16_epi32(_mm_srli_si128(b, 8));
+        const __m128i c0 = _mm_cvtepi16_epi32(c), c1 = _mm_cvtepi16_epi32(_mm_srli_si128(c, 8));
+        __m128i r0, r1;
+        if (fn == 0x10) {
+            r0 = _mm_add_epi32(_mm_add_epi32(a0, b0), c0);
+            r1 = _mm_add_epi32(_mm_add_epi32(a1, b1), c1);
+            l = _mm_add_epi16(_mm_add_epi16(a, b), c);
+        } else {
+            r0 = _mm_sub_epi32(_mm_sub_epi32(a0, b0), c0);
+            r1 = _mm_sub_epi32(_mm_sub_epi32(a1, b1), c1);
+            l = _mm_sub_epi16(_mm_sub_epi16(a, b), c);
+        }
+        out = clamp_sum(r0, r1);
+        s.vco = 0;
+        break;
+    }
+    case 0x14: {  // VADDC
+        out = _mm_add_epi16(a, b);
+        l = out;
+        s.vco = uint16_t(mask8(ltu(out, a)));
+        break;
+    }
+    case 0x15: {  // VSUBC
+        out = _mm_sub_epi16(a, b);
+        l = out;
+        const uint32_t borrow = mask8(ltu(a, b));
+        const uint32_t ne = mask8(_mm_cmpeq_epi16(a, b)) ^ 0xFF;
+        s.vco = uint16_t(borrow | (ne << 8));
+        break;
+    }
+    case 0x1D:  // VSAR
+        out = e == 8 ? h : e == 9 ? m : e == 10 ? l : zero;
+        break;
+    case 0x20: case 0x21: case 0x22: case 0x23: {  // VLT, VEQ, VNE, VGE
+        const __m128i carry = lanes(s.vco), ne = lanes(s.vco >> 8);
+        const __m128i eq = _mm_cmpeq_epi16(a, b);
+        __m128i c;
+        if (fn == 0x20) c = _mm_or_si128(_mm_cmpgt_epi16(b, a), _mm_and_si128(eq, _mm_and_si128(carry, ne)));
+        else if (fn == 0x21) c = _mm_andnot_si128(ne, eq);
+        else if (fn == 0x22) c = _mm_or_si128(_mm_xor_si128(eq, _mm_set1_epi16(-1)), ne);
+        else c = _mm_or_si128(_mm_cmpgt_epi16(a, b), _mm_andnot_si128(_mm_and_si128(carry, ne), eq));
+        out = _mm_blendv_epi8(b, a, c);
+        l = out;
+        s.vcc = uint16_t(mask8(c));
+        s.vco = 0;
+        break;
+    }
+    case 0x25: {  // VCH
+        const __m128i sign = _mm_cmplt_epi16(_mm_xor_si128(a, b), zero);
+        const __m128i sum = _mm_add_epi16(a, b), diff = _mm_sub_epi16(a, b);
+        const __m128i bneg = _mm_cmplt_epi16(b, zero);
+        // sign: ge = b < 0, le = sum <= 0; senao: le = b < 0, ge = diff >= 0.
+        const __m128i sum_le = _mm_cmpgt_epi16(_mm_set1_epi16(1), sum);
+        const __m128i diff_ge = _mm_cmpgt_epi16(diff, _mm_set1_epi16(-1));
+        const __m128i le = _mm_blendv_epi8(bneg, sum_le, sign);
+        const __m128i ge = _mm_blendv_epi8(diff_ge, bneg, sign);
+        const __m128i ce = _mm_and_si128(sign, _mm_cmpeq_epi16(sum, _mm_set1_epi16(-1)));
+        const __m128i eq = _mm_cmpeq_epi16(_mm_blendv_epi8(diff, sum, sign), zero);
+        const __m128i ne = _mm_xor_si128(_mm_or_si128(eq, ce), _mm_set1_epi16(-1));
+        const __m128i neg_b = _mm_sub_epi16(zero, b);
+        const __m128i res_sign = _mm_blendv_epi8(a, neg_b, le);
+        const __m128i res_same = _mm_blendv_epi8(a, b, ge);
+        out = _mm_blendv_epi8(res_same, res_sign, sign);
+        l = out;
+        s.vcc = uint16_t(mask8(le) | (mask8(ge) << 8));
+        s.vco = uint16_t(mask8(sign) | (mask8(ne) << 8));
+        s.vce = uint8_t(mask8(ce));
+        break;
+    }
+    case 0x26: {  // VCR
+        const __m128i sign = _mm_cmplt_epi16(_mm_xor_si128(a, b), zero);
+        const __m128i sum = _mm_add_epi16(a, b), diff = _mm_sub_epi16(a, b);
+        const __m128i bneg = _mm_cmplt_epi16(b, zero);
+        const __m128i sum_le = _mm_cmplt_epi16(sum, zero);  // a + b + 1 <= 0
+        const __m128i diff_ge = _mm_cmpgt_epi16(diff, _mm_set1_epi16(-1));
+        const __m128i le = _mm_blendv_epi8(bneg, sum_le, sign);
+        const __m128i ge = _mm_blendv_epi8(diff_ge, bneg, sign);
+        const __m128i not_b = _mm_xor_si128(b, _mm_set1_epi16(-1));
+        const __m128i res_sign = _mm_blendv_epi8(a, not_b, le);
+        const __m128i res_same = _mm_blendv_epi8(a, b, ge);
+        out = _mm_blendv_epi8(res_same, res_sign, sign);
+        l = out;
+        s.vcc = uint16_t(mask8(le) | (mask8(ge) << 8));
+        s.vco = 0;
+        s.vce = 0;
+        break;
+    }
+    case 0x13: {  // VABS
+        l = _mm_sign_epi16(b, a);
+        out = _mm_add_epi16(l, _mm_and_si128(_mm_cmplt_epi16(a, zero), _mm_cmpeq_epi16(b, sign_bias())));
+        break;
+    }
+    case 0x24: {  // VCL
+        const __m128i sign = lanes(s.vco), ne = lanes(s.vco >> 8), ce = lanes(s.vce);
+        const __m128i sum = _mm_add_epi16(a, b);
+        const __m128i carry = ltu(sum, a), lz = _mm_cmpeq_epi16(sum, zero);
+        const __m128i le_new = _mm_blendv_epi8(_mm_and_si128(lz, carry), _mm_or_si128(lz, carry), ce);
+        const __m128i ge_new = _mm_xor_si128(ltu(a, b), _mm_set1_epi16(-1));
+        const __m128i le = _mm_blendv_epi8(lanes(s.vcc), le_new, _mm_andnot_si128(ne, sign));
+        const __m128i ge = _mm_blendv_epi8(lanes(s.vcc >> 8), ge_new, _mm_andnot_si128(_mm_or_si128(ne, sign), _mm_set1_epi16(-1)));
+        const __m128i res_sign = _mm_blendv_epi8(a, _mm_sub_epi16(zero, b), le);
+        const __m128i res_same = _mm_blendv_epi8(a, b, ge);
+        out = _mm_blendv_epi8(res_same, res_sign, sign);
+        l = out;
+        s.vcc = uint16_t(mask8(le) | (mask8(ge) << 8));
+        s.vco = 0;
+        s.vce = 0;
+        break;
+    }
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: {
+        // VRCP, VRCPL, VRCPH, VMOV, VRSQ, VRSQL, VRSQH: so um elemento de saida (de = vs)
+        st(s.acc_l, b);
+        alignas(16) uint16_t tv[8];
+        _mm_store_si128(reinterpret_cast<__m128i*>(tv), b);
+        const int de = vs & 7;
+        const uint16_t in = tv[de];
+        uint16_t res;
+        switch (fn) {
+        case 0x32: case 0x36:
+            s.divin = in;
+            s.dph = 1;
+            res = s.divout;
+            break;
+        case 0x33:
+            res = in;
+            break;
+        default: {
+            const bool dp = (fn == 0x31 || fn == 0x35) && s.dph;
+            const int32_t data = dp ? int32_t((uint32_t(s.divin) << 16) | in) : int32_t(int16_t(in));
+            const uint32_t r = (fn >= 0x34) ? divide<true>(data, dp, rsq_rom_) : divide<false>(data, dp, rcp_rom_);
+            s.divout = uint16_t(r >> 16);
+            s.dph = 0;
+            res = uint16_t(r);
+            break;
+        }
+        }
+        s.vr[vd][de] = res;
+        return;
+    }
+    case 0x27:  // VMRG
+        out = _mm_blendv_epi8(b, a, lanes(s.vcc));
+        l = out;
+        s.vco = 0;
+        break;
+    case 0x28: out = _mm_and_si128(a, b); l = out; break;
+    case 0x29: out = _mm_xor_si128(_mm_and_si128(a, b), _mm_set1_epi16(-1)); l = out; break;
+    case 0x2A: out = _mm_or_si128(a, b); l = out; break;
+    case 0x2B: out = _mm_xor_si128(_mm_or_si128(a, b), _mm_set1_epi16(-1)); l = out; break;
+    case 0x2C: out = _mm_xor_si128(a, b); l = out; break;
+    case 0x2D: out = _mm_xor_si128(_mm_xor_si128(a, b), _mm_set1_epi16(-1)); l = out; break;
+    case 0x37:  // VNOP
+        return;
+    case 0x3F:  // VNULL
+        st(s.acc_h, zero);
+        st(s.acc_m, zero);
+        st(s.acc_l, zero);
+        return;
+    default:
+        vector_op_scalar(op);
+        return;
+    }
+    st(s.acc_h, h);
+    st(s.acc_m, m);
+    st(s.acc_l, l);
+    st(s.vr[vd], out);
+}
+#else
+void Rsp::vector_op(uint32_t op) { vector_op_scalar(op); }
+#endif
+
 // ---------------------------------------------------------------- loads e stores vetoriais
 
 void Rsp::lwc2(uint32_t op) {
@@ -605,6 +930,14 @@ void Rsp::lwc2(uint32_t op) {
     }
     case 4: {  // LQV: ate a fronteira de 16 bytes
         const uint32_t addr = base + uint32_t(off * 16);
+#if defined(__SSE4_1__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (e == 0 && (addr & 15) == 0) {  // caso comum: 16 bytes alinhados
+            const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mem_ + (addr & 0xFF0)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(s.vr[vt]), _mm_shuffle_epi8(v, swap));
+            return;
+        }
+#endif
         const int n = 16 - int(addr & 15);
         for (int i = 0; i < n && e + i < 16; ++i) set_vbyte(vt, e + i, dmem(addr + uint32_t(i)));
         return;
@@ -668,6 +1001,14 @@ void Rsp::swc2(uint32_t op) {
     }
     case 4: {  // SQV
         const uint32_t addr = base + uint32_t(off * 16);
+#if defined(__SSE4_1__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (e == 0 && (addr & 15) == 0) {
+            const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.vr[vt]));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(mem_ + (addr & 0xFF0)), _mm_shuffle_epi8(v, swap));
+            return;
+        }
+#endif
         const int n = 16 - int(addr & 15);
         for (int i = 0; i < n; ++i) set_dmem(addr + uint32_t(i), vbyte(vt, (e + i) & 15));
         return;
