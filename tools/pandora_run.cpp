@@ -6,6 +6,7 @@
 //   --rdp-trace imprime cada comando do RDP (stderr)
 //   --no-rsp-jit RSP so no interpretador
 //   --no-cpu-jit CPU so no interpretador
+//   --emux       mostra o texto das extensoes de emulador (XLOG) do homebrew
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
 //   --hash       imprime o CRC32 da imagem do VI no fim
@@ -45,12 +46,12 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ] [--pif ARQ] [--eeprom 0|4|16]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ] [--pif ARQ] [--eeprom 0|4|16] [--emux]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
     std::string frametimes_path;
-    bool rdp_trace = false, rsp_jit = true, cpu_jit = true;
+    bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false;
     int rdp_threads = -1;
     std::string png, fb_path, pif_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
+        else if (a == "--emux") emux = true;
         else if (a == "--rdp-threads" && i + 1 < argc) rdp_threads = int(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--pif" && i + 1 < argc) pif_path = argv[++i];
         else if (a == "--eeprom" && i + 1 < argc) eeprom = int(std::strtol(argv[++i], nullptr, 10));
@@ -95,6 +97,8 @@ int main(int argc, char** argv) {
     if (rdp_trace) core.set_rdp_trace(stderr);
     core.set_rsp_jit(rsp_jit);
     core.set_cpu_jit(cpu_jit);
+    // Texto que o homebrew manda pelas extensoes de emulador (XLOG) vai para a saida.
+    if (emux) core.set_debug_log([](void*, const char* t, size_t n) { std::fwrite(t, 1, n, stdout); }, nullptr);
     if (rdp_threads >= 0) core.set_rdp_threads(unsigned(rdp_threads));
     if (eeprom >= 0) core.set_eeprom_kbit(eeprom);
     if (!pif_path.empty()) {
