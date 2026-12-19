@@ -382,7 +382,38 @@ void Cpu::cop0(uint32_t op) {
         s.branch = 0;
         s.ll_bit = 0;
         return;
-    default: return;  // funcao indefinida do CO: o VR4300 nao gera excecao (NOP)
+    default:  // funcao indefinida do CO: o VR4300 nao gera excecao (NOP)
+        if (debug_log_) emux(op);
+        return;
+    }
+}
+
+// Extensoes de emulador para depuracao (so com destino ligado). Campos: rd
+// nos bits 20 a 24, rt nos bits 15 a 19, codigo nos bits 6 a 14.
+void Cpu::emux(uint32_t op) {
+    const int rd = int((op >> 20) & 31), rt = int((op >> 15) & 31);
+    const uint32_t code = (op >> 6) & 0x1FF;
+    switch (op & 0x3F) {
+    case 0x20:  // XDETECT: codigo 1 lista as funcoes 0x20 a 0x3F presentes
+        set_rd(rd, code == 1 ? uint64_t((1u << 0) | (1u << 5)) : 0);
+        return;
+    case 0x25: {  // XLOG: texto em rd; codigo 1 com o tamanho em rt, 0 ate o zero
+        uint64_t va = s.gpr[rd];
+        const uint64_t len = code == 1 ? s.gpr[rt] : 4096;
+        char buf[256];
+        size_t n = 0;
+        for (uint64_t i = 0; i < len; ++i, ++va) {
+            // So KSEG0 e KSEG1, de mapeamento direto.
+            if ((va & 0xFFFFFFFFC0000000ull) != 0xFFFFFFFF80000000ull) break;
+            const char ch = char(bus_.phys_read(uint32_t(va) & 0x1FFFFFFF, 1));
+            if (code == 0 && ch == 0) break;
+            buf[n++] = ch;
+            if (n == sizeof buf) { debug_log_(debug_ctx_, buf, n); n = 0; }
+        }
+        if (n) debug_log_(debug_ctx_, buf, n);
+        return;
+    }
+    default: return;
     }
 }
 

@@ -71,6 +71,11 @@ public:
     // Ciclos ja gastos no bloco nativo em andamento (0 fora dele).
     uint32_t pending_cycles() const { return jctx_.pending; }
     void set_jit_enabled(bool on);
+    // Depuracao (desligada por padrao, como no hardware): as extensoes de
+    // emulador do COP0 (XDETECT e XLOG, funcoes 0x20 e 0x25 do CO) que o
+    // homebrew usa para mandar texto. Sem destino elas seguem NOP.
+    using DebugLog = void (*)(void* ctx, const char* text, size_t len);
+    void set_debug_log(DebugLog fn, void* ctx) { debug_log_ = fn; debug_ctx_ = ctx; }
     // A RDRAM mudou em [paddr, paddr + size): descarta os blocos daquelas linhas.
     void invalidate_ram(uint32_t paddr, uint32_t size) {
         if (!code_lines_ || size == 0) return;
@@ -174,6 +179,9 @@ private:
     const uint32_t* irq_mask_ = nullptr;
     CpuJitCtx jctx_;
     std::unique_ptr<CpuJit> jit_;
+    DebugLog debug_log_ = nullptr;
+    void* debug_ctx_ = nullptr;
+    void emux(uint32_t op);
     const uint8_t* code_lines_ = nullptr;
     bool jit_on_ = true;
 };
