@@ -1,6 +1,6 @@
 # Baseline da suite Canario do Pandora (tools/pandora_canary.py --update).
 # jogo	status	hash da imagem do VI no ultimo quadro	cores
-n64-systemtest.z64	preto	82ECC096	1
+n64-systemtest.z64	ok	18F331DE	295
 Super Mario 64 (USA).zip	ok	E2E97483	24911
 F-Zero X (USA).zip	ok	15E957C8	10625
 Legend of Zelda, The - Ocarina of Time (USA).zip	ok	BC6F676E	43277

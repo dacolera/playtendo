@@ -34,6 +34,7 @@ struct CpuState {
     uint64_t hi = 0, lo = 0;
     uint64_t pc = 0, npc = 0;
     uint64_t pc_cur = 0;           // endereco da instrucao em execucao
+    uint64_t cop2_latch = 0;       // o COP2 do VR4300 so tem este latch de 64 bits
     uint64_t fpr[32] = {};
     // COP0
     uint64_t entry_lo0 = 0, entry_lo1 = 0, context = 0, entry_hi = 0;
@@ -123,6 +124,7 @@ private:
     enum class Access { Fetch, Load, Store };
 
     void exception(uint32_t code, uint32_t ce = 0, bool tlb_refill = false, bool xtlb = false);
+    void cop2(uint32_t op);
     void tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb);
     void address_error(uint64_t vaddr, Access acc);
     // Traduz; em erro toma a excecao e devolve false.
