@@ -537,10 +537,16 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
     uint32_t dram = sp_.dram_addr & 0xFFFFF8;
     if (to_sp && (mem & 0x1000)) rsp_.invalidate_imem(0, 0x1000);  // codigo novo para o recompilador
     for (uint32_t r = 0; r < count; ++r) {
-        for (uint32_t i = 0; i < len; ++i) {
-            const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
-            if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
-            else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
+        if ((mem & 0xFFF) + len <= 0x1000 && uint64_t(dram) + len <= rdram_.size()) {
+            // Linha sem dar a volta na memoria do SP e toda dentro da RDRAM.
+            if (to_sp) std::memcpy(&spmem_[mem], &rdram_[dram], len);
+            else std::memcpy(&rdram_[dram], &spmem_[mem], len);
+        } else {
+            for (uint32_t i = 0; i < len; ++i) {
+                const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
+                if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
+                else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
+            }
         }
         if (!to_sp) cpu_.invalidate_ram(dram, len);
         mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
