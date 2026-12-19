@@ -334,8 +334,10 @@ void Cpu::cop0(uint32_t op) {
     case 0x01: set_rd(rt, cop0_read(rd)); return;
     case 0x04: cop0_write(rd, sext32(uint32_t(s.gpr[rt]))); return;
     case 0x05: cop0_write(rd, s.gpr[rt]); return;
-    case 0x10: break;
-    default: exception(kRi); return;
+    default:
+        if (rs_of(op) & 0x10) break;  // CO: o resto do campo rs nao importa
+        exception(kRi);
+        return;
     }
     switch (op & 0x3F) {
     case 0x01: {  // TLBR
@@ -380,7 +382,20 @@ void Cpu::cop0(uint32_t op) {
         s.branch = 0;
         s.ll_bit = 0;
         return;
-    default: exception(kRi); return;
+    default: return;  // funcao indefinida do CO: o VR4300 nao gera excecao (NOP)
+    }
+}
+
+// COP2 do VR4300: nao ha coprocessador, so um latch de 64 bits que as
+// transferencias gravam e leem (as de 32 bits leem com extensao de sinal).
+void Cpu::cop2(uint32_t op) {
+    if (!(s.status & 0x40000000)) { exception(kCpu, 2); return; }
+    const int rt = rt_of(op);
+    switch (rs_of(op)) {
+    case 0x00: case 0x02: set_rd(rt, sext32(uint32_t(s.cop2_latch))); return;  // MFC2, CFC2
+    case 0x01: set_rd(rt, s.cop2_latch); return;                                // DMFC2
+    case 0x04: case 0x05: case 0x06: s.cop2_latch = s.gpr[rt]; return;          // MTC2, DMTC2, CTC2
+    default: exception(kRi, 2); return;
     }
 }
 
@@ -546,7 +561,7 @@ void Cpu::execute(uint32_t op) {
     case 0x0F: set_rd(rt, sext32((op & 0xFFFF) << 16)); return;
     case 0x10: cop0(op); return;
     case 0x11: cop1(op); return;
-    case 0x12: exception(kCpu, 2); return;
+    case 0x12: cop2(op); return;
     case 0x13: exception(kRi); return;
     case 0x14: branch(a == b, target, true, false); return;
     case 0x15: branch(a != b, target, true, false); return;
@@ -694,7 +709,8 @@ void Cpu::execute(uint32_t op) {
     }
     case 0x3F: store(a + simm(op), 8, b); return;
     case 0x32: case 0x36: case 0x3A: case 0x3E:  // LWC2, LDC2, SWC2, SDC2
-        exception(kCpu, 2);
+        if (!(s.status & 0x40000000)) exception(kCpu, 2);
+        else exception(kRi, 2);
         return;
     default: exception(kRi); return;
     }
