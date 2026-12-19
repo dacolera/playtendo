@@ -1,6 +1,7 @@
 #include "cores/pandora/cpu_jit.hpp"
 
 #include <cstring>
+#include <immintrin.h>
 #include <vector>
 
 #include "cores/pandora/cpu.hpp"
@@ -28,6 +29,9 @@ constexpr int32_t kInstrs = int32_t(offsetof(CpuJitCtx, instrs));
 constexpr int32_t kPending = int32_t(offsetof(CpuJitCtx, pending));
 constexpr int32_t kExit = int32_t(offsetof(CpuJitCtx, exit));
 constexpr int32_t kRamLimit = int32_t(offsetof(CpuJitCtx, ram_limit));
+constexpr int32_t kHostCsr = int32_t(offsetof(CpuJitCtx, host_csr));
+constexpr int32_t kFcr31 = int32_t(offsetof(CpuState, fcr31));
+constexpr int32_t kCsrSlot = 0;
 
 // Pilha do bloco: [rsp+8] condicao do desvio, [rsp+16] proximo pc.
 constexpr int32_t kCondSlot = 8;
@@ -221,6 +225,9 @@ uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped) {
     if (!body) return 0;
     cpu_.jctx_.instrs = 0;
     cpu_.jctx_.ram_limit = cpu_.fast_ram_size_ - 4;
+#if defined(__x86_64__)
+    cpu_.jctx_.host_csr = _mm_getcsr() & ~0x603Fu;
+#endif
     return enter_(&cpu_.s, &cpu_, cpu_.fast_ram_, budget, &cpu_.jctx_, body);
 }
 
@@ -352,6 +359,144 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     };
     auto fpr_d_store = [&](int r, Reg src) {
         fr_split(r, [&] { e.mov64_m_r(RBX, fpr_off(r), src); }, [&] { e.mov64_m_r(RBX, fpr_off(r & ~1), src); });
+    };
+
+    // Contas da FPU mais comuns (ADD/SUB/MUL/MOV/TRUNC.W/C.cond em precisao
+    // simples e CVT.S.W). O caminho nativo cobre o caso comum, em que a unica
+    // causa possivel e o inexato com a excecao dele desligada; todo o resto
+    // volta ao interpretador antes de qualquer mudanca de estado.
+    auto fpu_s = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
+        const int ft = (op >> 16) & 31, fs = (op >> 11) & 31, fd = (op >> 6) & 31;
+        const uint32_t fmt = (op >> 21) & 31, fn = op & 0x3F;
+        Label slow, done;
+        cu1_check(slow);
+        // Expoente 255 (NaN, e infinito se inf_ruim) ou denormal: lento.
+        auto bad_in = [&](Reg r, bool inf_bad, bool den_bad) {
+            Label ok;
+            e.mov_r_r(RCX, r);
+            e.alu_r_imm(AND, RCX, 0x7FFFFFFF);
+            e.alu_r_imm(CMP, RCX, 0x7F800000);
+            e.jcc(inf_bad ? AE : A, slow);
+            if (den_bad) {
+                e.alu_r_imm(CMP, RCX, 0x00800000);
+                e.jcc(AE, ok);
+                e.test_r_r(RCX, RCX);
+                e.jcc(NE, slow);
+            }
+            e.bind(ok);
+        };
+        // Conta no modo de arredondamento do FCR31; RCX = MXCSR depois dela.
+        auto with_round = [&](auto&& emit_op) {
+            e.mov_r_m(RAX, RBX, kFcr31);
+            e.neg_r(RAX);  // FCR31 0, 1, 2, 3 -> RC 0, 3, 2, 1
+            e.alu_r_imm(AND, RAX, 3);
+            e.shift_imm(SHL, RAX, 13);
+            e.alu_r_m(OR, RAX, R15, kHostCsr);
+            e.mov_m_r(RSP, kCsrSlot, RAX);
+            e.ldmxcsr(RSP, kCsrSlot);
+            emit_op();
+            e.stmxcsr(RSP, kCsrSlot);
+            e.ldmxcsr(R15, kHostCsr);
+            e.mov_r_m(RCX, RSP, kCsrSlot);
+        };
+        // fpu_check com causa = RCX (0 ou 1, o inexato): causa no bit 12,
+        // flag no bit 2; inexato com a excecao ligada vai para o lento.
+        auto check_inexact = [&] {
+            e.mov_r_m(RDX, RBX, kFcr31);
+            Label no_trap;
+            e.test_r_r(RCX, RCX);
+            e.jcc(E, no_trap);
+            e.test_r_imm(RDX, 0x80);
+            e.jcc(NE, slow);
+            e.bind(no_trap);
+            e.alu_r_imm(AND, RDX, ~0x3F000u);
+            e.mov_r_r(R8, RCX);
+            e.shift_imm(SHL, R8, 12);
+            e.alu_r_r(OR, RDX, R8);
+            e.shift_imm(SHL, RCX, 2);
+            e.alu_r_r(OR, RDX, RCX);
+            e.mov_m_r(RBX, kFcr31, RDX);
+        };
+        if (fmt == 0x14) {  // CVT.S.W: so o inexato e possivel
+            fpr_s_load(RAX, fs);
+            e.mov_m_r(RSP, kCsrSlot + 4, RAX);
+            with_round([&] {
+                e.mov_r_m(RAX, RSP, kCsrSlot + 4);
+                e.cvtsi2ss_x_r(0, RAX);
+            });
+            e.shift_imm(SHR, RCX, 5);
+            e.alu_r_imm(AND, RCX, 1);
+            check_inexact();
+            e.movd_r_x(RAX, 0);
+            fpr_s_store(fd, RAX);
+        } else if (fn == 6) {  // MOV.S: copia sem conferir nada
+            fpr_s_load(RAX, fs);
+            fpr_s_store(fd, RAX);
+        } else if (fn >= 0x30) {  // C.cond.S sem NaN: causa 0, so o bit C muda
+            const uint32_t c = fn & 15;
+            fpr_s_load(RAX, fs);
+            bad_in(RAX, false, false);
+            e.movd_x_r(0, RAX);
+            fpr_s_load(RAX, ft);
+            bad_in(RAX, false, false);
+            e.movd_x_r(1, RAX);
+            e.mov_r_m(RDX, RBX, kFcr31);
+            e.alu_r_imm(AND, RDX, ~(0x3F000u | 0x800000u));
+            if (c & 6) {
+                e.alu_r_r(XOR, RCX, RCX);
+                e.ucomiss_x_x(0, 1);
+                e.setcc((c & 6) == 6 ? BE : (c & 2) ? E : B, RCX);
+                e.shift_imm(SHL, RCX, 23);
+                e.alu_r_r(OR, RDX, RCX);
+            }
+            e.mov_m_r(RBX, kFcr31, RDX);
+        } else if (fn == 0x0D) {  // TRUNC.W.S com |x| < 2^31
+            fpr_s_load(RAX, fs);
+            bad_in(RAX, true, true);
+            e.alu_r_imm(CMP, RCX, 0x4F000000);
+            e.jcc(AE, slow);
+            e.movd_x_r(0, RAX);
+            e.cvttss2si_r_x(RAX, 0);
+            e.cvtsi2ss_x_r(1, RAX);  // exato: o valor truncado cabe num float
+            e.alu_r_r(XOR, RCX, RCX);
+            e.ucomiss_x_x(0, 1);
+            e.setcc(NE, RCX);  // inexato se mudou (sem NaN nao ha PF)
+            e.mov_m_r(RSP, kCsrSlot + 4, RAX);
+            check_inexact();
+            e.mov_r_m(RAX, RSP, kCsrSlot + 4);
+            fpr_s_store(fd, RAX);
+        } else {  // ADD.S, SUB.S, MUL.S
+            fpr_s_load(RAX, fs);
+            bad_in(RAX, false, true);
+            e.movd_x_r(0, RAX);
+            fpr_s_load(RAX, ft);
+            bad_in(RAX, false, true);
+            e.movd_x_r(1, RAX);
+            with_round([&] { e.sse_ss(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 0, 1); });
+            e.test_r_imm(RCX, 0x1D);  // invalido, divisao por zero, overflow, underflow
+            e.jcc(NE, slow);
+            e.movd_r_x(RAX, 0);
+            Label normal;
+            e.mov_r_r(RDX, RAX);
+            e.alu_r_imm(AND, RDX, 0x7F800000);
+            e.jcc(NE, normal);
+            e.mov_r_r(RDX, RAX);
+            e.alu_r_imm(AND, RDX, 0x007FFFFF);
+            e.jcc(NE, slow);  // resultado denormal
+            e.bind(normal);
+            e.shift_imm(SHR, RCX, 5);
+            e.alu_r_imm(AND, RCX, 1);
+            check_inexact();
+            fpr_s_store(fd, RAX);
+            // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na multiplicacao.
+            const uint32_t extra = fn == 2 ? 4 : 2;
+            e.alu_r_imm(ADD, R14, extra);
+            e.alu_r_imm(SUB, RBP, extra);
+        }
+        e.jmp(done);
+        e.bind(slow);
+        helper(op, i, pc, delay);
+        e.bind(done);
     };
 
     // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
@@ -561,8 +706,13 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.bind(done);
             return;
         }
-        case 0x11: {  // COP1: so as transferencias; contas ficam com o interpretador
+        case 0x11: {  // COP1: transferencias e as contas simples de precisao simples
             const uint32_t fmt = (op >> 21) & 31;
+            const uint32_t fn = op & 0x3F;
+            if ((fmt == 0x10 && (fn <= 2 || fn == 6 || fn == 0x0D || fn >= 0x30)) || (fmt == 0x14 && fn == 0x20)) {
+                fpu_s(op, i, pc, delay);
+                return;
+            }
             if (fmt != 0 && fmt != 1 && fmt != 4 && fmt != 5) {
                 helper(op, i, pc, delay);
                 return;

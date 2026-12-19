@@ -19,6 +19,7 @@ struct CpuJitCtx {
     uint32_t instrs = 0;     // instrucoes executadas pela ultima entrada no codigo nativo
     uint32_t pending = 0;    // ciclos ja gastos nela (para sincronizar o barramento)
     uint32_t ram_limit = 0;  // ultimo endereco fisico de onde um bloco pode comecar
+    uint32_t host_csr = 0;   // MXCSR do host sem os flags (restaurado depois das contas da FPU)
     uint8_t exit = 0;        // pedido para sair do bloco depois da instrucao atual
     uint8_t pad_[3] = {};
 };
