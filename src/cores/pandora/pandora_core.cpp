@@ -1030,14 +1030,17 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         case 0x0C: sp_dma(false, v); break;
         case 0x10: {
             uint32_t& st = sp_.status;
+            // Em cada par, set e clear juntos nao mudam nada (n64brew, "MIPS
+            // Interface"; n64-systemtest, SP Set/Clear).
             auto pair = [&](int clr_bit, int set_bit, uint32_t flag) {
-                if ((v >> clr_bit) & 1) st &= ~flag;
-                if ((v >> set_bit) & 1) st |= flag;
+                const bool c = (v >> clr_bit) & 1, t = (v >> set_bit) & 1;
+                if (c && !t) st &= ~flag;
+                if (t && !c) st |= flag;
             };
             pair(0, 1, 0x001);   // halt
             if (v & 4) st &= ~0x002u;  // broke
-            if (v & 8) clear(kIntSp);
-            if (v & 16) raise(kIntSp);
+            if ((v & 24) == 8) clear(kIntSp);
+            if ((v & 24) == 16) raise(kIntSp);
             pair(5, 6, 0x020);   // single step
             pair(7, 8, 0x040);   // interrupcao no break
             for (int i = 0; i < 8; ++i) pair(9 + 2 * i, 10 + 2 * i, 0x80u << i);
@@ -1076,19 +1079,27 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     if (a < 0x04400000) {
         switch (a & 0xF) {
         case 0x0:
+        {
+            // Pares set/clear: os dois juntos nao mudam nada.
+            auto pair = [&](uint32_t& r, int clr_bit, uint32_t flag) {
+                const uint32_t b = (v >> clr_bit) & 3;
+                if (b == 1) r &= ~flag;
+                if (b == 2) r |= flag;
+            };
             mi_.mode = (mi_.mode & ~0x7Fu) | (v & 0x7F);
-            if (v & 0x0080) mi_.mode &= ~0x080u;
-            if (v & 0x0100) mi_.mode |= 0x080u;
-            if (v & 0x0200) mi_.mode &= ~0x100u;
-            if (v & 0x0400) mi_.mode |= 0x100u;
+            pair(mi_.mode, 7, 0x080);    // repeat
+            cpu_.set_slow_mem(mi_.mode & 0x080);
+            if (mi_.mode & 0x080) cpu_.request_exit();  // o proximo store nao pode ir pelo JIT
+            pair(mi_.mode, 9, 0x100);    // ebus
             if (v & 0x0800) clear(kIntDp);
-            if (v & 0x1000) mi_.mode &= ~0x200u;
-            if (v & 0x2000) mi_.mode |= 0x200u;
+            pair(mi_.mode, 12, 0x200);   // upper
             break;
+        }
         case 0xC:
             for (int i = 0; i < 6; ++i) {
-                if ((v >> (2 * i)) & 1) mi_.mask &= ~(1u << i);
-                if ((v >> (2 * i + 1)) & 1) mi_.mask |= 1u << i;
+                const uint32_t b = (v >> (2 * i)) & 3;
+                if (b == 1) mi_.mask &= ~(1u << i);
+                if (b == 2) mi_.mask |= 1u << i;
             }
             break;
         }
@@ -1190,6 +1201,28 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
     else cpu_.invalidate_ram(a, uint32_t(size));
     if (a - 0x04000000u < 0x400000u) rsp_catch_up();
     else if (a - 0x04500000u < 0x100000u) ai_flush();
+    if ((mi_.mode & 0x080) && a < rdram_.size()) {
+        // Modo repeat do MI: a escrita vira um padrao de (contagem + 1) bytes
+        // a partir do endereco, menos o desalinhamento dentro dos 8 bytes, dando
+        // a volta na linha de 2 KB. O padrao e o valor de 64 bits; escritas
+        // menores repetem a palavra de 32 bits com o registrador deslocado para
+        // a faixa. O modo desliga depois de uma escrita. Regras do n64-systemtest
+        // (mi/repeat) e do n64brew ("MIPS Interface").
+        mi_.mode &= ~0x080u;
+        cpu_.set_slow_mem(false);
+        const uint32_t sh = size == 1 ? 8 * (3 - (a & 3)) : size == 2 ? 8 * (2 - (a & 2)) : 0;
+        const uint32_t w = uint32_t(v) << sh;
+        const uint64_t pat = size == 8 ? v : (uint64_t(w) << 32) | w;
+        const int32_t n = int32_t((mi_.mode & 0x7F) + 1) - int32_t(a & 7);
+        const uint32_t row = a & ~0x7FFu;
+        rdp_touch(row, 0x800, true);
+        for (int32_t k = 0; k < n; ++k) {
+            const uint32_t ad = row | ((a + uint32_t(k)) & 0x7FF);
+            if (ad < rdram_.size()) rdram_[ad] = uint8_t(pat >> (56 - 8 * (ad & 7)));
+        }
+        cpu_.invalidate_ram(row, 0x800);
+        return;
+    }
     if (a >= 0x10000000 && a < 0x1FC00000) {
         // Escrita na ROM do cartucho: nada muda, mas o valor fica no barramento
         // do PI (IO ocupado) e a proxima leitura do cartucho o devolve. Com o
@@ -1262,6 +1295,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(eeprom_, sizeof eeprom_);
     get(rdram_regs_, sizeof rdram_regs_);
     get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);
+    cpu_.set_slow_mem(mi_.mode & 0x080);
     get(&si_, sizeof si_); get(&sp_, sizeof sp_); get(&dp_, sizeof dp_); get(&ri_, sizeof ri_);
     get(&sys_, sizeof sys_);
     return true;

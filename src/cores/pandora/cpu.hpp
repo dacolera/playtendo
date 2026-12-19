@@ -71,6 +71,9 @@ public:
     // Ciclos ja gastos no bloco nativo em andamento (0 fora dele).
     uint32_t pending_cycles() const { return jctx_.pending; }
     void set_jit_enabled(bool on);
+    // Toda escrita precisa passar pelo barramento (modo repeat do MI armado):
+    // so o interpretador, ate desligar.
+    void set_slow_mem(bool on) { slow_mem_ = on; }
     // Depuracao (desligada por padrao, como no hardware): as extensoes de
     // emulador do COP0 (XDETECT e XLOG, funcoes 0x20 e 0x25 do CO) que o
     // homebrew usa para mandar texto. Sem destino elas seguem NOP.
@@ -187,6 +190,7 @@ private:
     void emux(uint32_t op);
     const uint8_t* code_lines_ = nullptr;
     bool jit_on_ = true;
+    bool slow_mem_ = false;
 };
 
 } // namespace playtendo::pandora
