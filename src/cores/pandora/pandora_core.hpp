@@ -1,14 +1,14 @@
 #pragma once
-// Pandora: console N64 atras do contrato ICore. Esta etapa tem a CPU
-// (VR4300), o barramento, a RDRAM e as interfaces do RCP (MI, VI, AI, PI,
-// RI, SI e os registros do SP e do DP), mais o PIF com joybus. O RSP e o RDP
-// vem nas proximas etapas.
+// Pandora: console N64 atras do contrato ICore. CPU (VR4300), RSP, barramento,
+// RDRAM e as interfaces do RCP (MI, VI, AI, PI, RI, SI, SP e os registros do
+// DP), mais o PIF com joybus. O RDP vem na proxima etapa.
 #include <cstdio>
 #include <type_traits>
 #include <vector>
 
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
+#include "rsp.hpp"
 
 namespace playtendo::pandora {
 
@@ -35,7 +35,9 @@ struct PiRegs {
 };
 struct SiRegs { uint32_t dram_addr = 0, status = 0, pending = 0, to_pif = 0; };
 struct SpRegs {
-    uint32_t mem_addr = 0, dram_addr = 0, rd_len = 0, wr_len = 0, status = 1, semaphore = 0, pc = 0, pad_ = 0;
+    // mem_addr e dram_addr sao os valores escritos pela CPU; a leitura mostra
+    // os enderecos do DMA em curso (cur_*), que so mudam quando um DMA comeca.
+    uint32_t mem_addr = 0, dram_addr = 0, len = 0, cur_mem = 0, cur_dram = 0, status = 1, semaphore = 0, pad_ = 0;
 };
 struct DpRegs { uint32_t start = 0, end = 0, current = 0, status = 0x80, clock = 0, pad_ = 0; };
 struct RiRegs { uint32_t r[8] = {}; };
@@ -45,14 +47,14 @@ struct SysState {
     uint64_t next_line = 0;       // proxima linha do VI
     uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
     uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
-    uint32_t frame_done = 0, pad_ = 0;
+    uint32_t frame_done = 0, rsp_debt = 0;  // rsp_debt: ciclos da CPU x2 ainda nao gastos pelo RSP
 };
 
 static_assert(std::has_unique_object_representations_v<ViRegs>);
 static_assert(std::has_unique_object_representations_v<AiRegs>);
 static_assert(std::has_unique_object_representations_v<SysState>);
 
-class PandoraCore final : public ICore, private CpuBus {
+class PandoraCore final : public ICore, private CpuBus, private RspBus {
 public:
     PandoraCore();
     ~PandoraCore() override;
@@ -74,6 +76,8 @@ public:
 
     // Ferramentas e testes.
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
+    void set_rsp_trace(std::FILE* out) { rsp_.set_trace(out); }
+    const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }
     uint64_t instructions() const { return cpu_.instructions(); }
@@ -89,6 +93,13 @@ private:
     void phys_write(uint32_t paddr, uint64_t value, int size) override;
     bool rcp_irq() const override { return (mi_.intr & mi_.mask) != 0; }
 
+    // RspBus
+    uint8_t* sp_mem() override { return spmem_; }
+    uint32_t rsp_cop0_read(int reg) override;
+    void rsp_cop0_write(int reg, uint32_t value) override;
+    void rsp_break() override;
+    void run_rsp(uint32_t cpu_cycles);
+
     uint32_t read_word(uint32_t paddr);
     void write_word(uint32_t paddr, uint32_t value, uint32_t mask);
     uint32_t cart_word(uint32_t paddr) const;
@@ -102,7 +113,7 @@ private:
     void render_field();
     void pi_dma(bool to_rdram);
     void si_dma(bool to_pif);
-    void sp_dma(bool to_sp);
+    void sp_dma(bool to_sp, uint32_t reg);
     void ai_push();
     void ai_start_next();
     void ai_tick(uint32_t cycles);
@@ -111,6 +122,7 @@ private:
     uint32_t vi_lines() const;
 
     Cpu cpu_;
+    Rsp rsp_;
     std::vector<uint8_t> rom_;
     std::vector<uint8_t> rdram_;
     std::vector<uint8_t> pif_rom_;

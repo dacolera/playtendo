@@ -57,7 +57,7 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 
 } // namespace
 
-PandoraCore::PandoraCore() : cpu_(*this) {}
+PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {}
 PandoraCore::~PandoraCore() = default;
 
 void PandoraCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
@@ -111,6 +111,7 @@ void PandoraCore::power_on() {
     sys_ = SysState{};
     sys_.next_line = vi_line_cycles();
     cpu_.power_on();
+    rsp_.power_on();
     // O PIF deixa na sua RAM o tipo de CIC e a semente que o IPL3 usa.
     pif_ram_[0x24] = 0x00;
     pif_ram_[0x25] = 0x02;
@@ -197,6 +198,7 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
     while (!sys_.frame_done && sys_.now < limit) {
         const uint32_t c = cpu_.step();
         sys_.now += c;
+        run_rsp(c);
         ai_tick(c);
         if (sys_.now >= sys_.next_line) {
             sys_.next_line += vi_line_cycles();
@@ -215,6 +217,39 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
             raise(kIntSi);
         }
     }
+}
+
+// ---------------------------------------------------------------- RSP
+
+// O RSP anda a 62,5 MHz: 2 ciclos para cada 3 da CPU, uma instrucao por ciclo.
+void PandoraCore::run_rsp(uint32_t cpu_cycles) {
+    sys_.rsp_debt += cpu_cycles * 2;
+    if (sp_.status & 1) {
+        sys_.rsp_debt %= 3;
+        return;
+    }
+    while (sys_.rsp_debt >= 3) {
+        sys_.rsp_debt -= 3;
+        rsp_.step();
+        if (sp_.status & 0x20) sp_.status |= 1;  // passo a passo: para depois de uma instrucao
+        if (sp_.status & 1) {
+            sys_.rsp_debt %= 3;
+            break;
+        }
+    }
+}
+
+uint32_t PandoraCore::rsp_cop0_read(int reg) {
+    return read_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4);
+}
+
+void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
+    write_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4, v, 0xFFFFFFFF);
+}
+
+void PandoraCore::rsp_break() {
+    sp_.status |= 3;  // halt e broke
+    if (sp_.status & 0x40) raise(kIntSp);
 }
 
 // ---------------------------------------------------------------- VI
@@ -386,8 +421,9 @@ void PandoraCore::si_dma(bool to_pif) {
     sys_.si_done = sys_.now + 6000;  // ~64 us: a troca com o PIF e lenta
 }
 
-void PandoraCore::sp_dma(bool to_sp) {
-    const uint32_t reg = to_sp ? sp_.rd_len : sp_.wr_len;
+void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
+    // Cada linha copia len bytes alinhados a 8; o salto (skip) entra entre
+    // as linhas e o endereco da RDRAM volta a ser alinhado a cada linha.
     const uint32_t len = ((reg & 0xFFF) | 7) + 1;
     const uint32_t count = ((reg >> 12) & 0xFF) + 1;
     const uint32_t skip = (reg >> 20) & 0xFFF;
@@ -400,10 +436,12 @@ void PandoraCore::sp_dma(bool to_sp) {
             else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
         }
         mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
-        dram += len + skip;
+        dram = (dram + len) & 0xFFFFF8;
+        if (r + 1 < count) dram = (dram + skip) & 0xFFFFF8;
     }
-    sp_.mem_addr = mem;
-    sp_.dram_addr = dram & 0xFFFFF8;
+    sp_.cur_mem = mem;
+    sp_.cur_dram = dram;
+    sp_.len = (reg & 0xFFF00000) | 0xFF8;  // contador esgotado: len = -8, count = 0
 }
 
 // ---------------------------------------------------------------- PIF
@@ -480,17 +518,16 @@ uint32_t PandoraCore::read_word(uint32_t a) {
     if (a < 0x04040000) return be32(&spmem_[a & 0x1FFC]);
     if (a < 0x04080000) {
         switch (a & 0x1F) {
-        case 0x00: return sp_.mem_addr;
-        case 0x04: return sp_.dram_addr;
-        case 0x08: return sp_.rd_len;
-        case 0x0C: return sp_.wr_len;
+        case 0x00: return sp_.cur_mem;
+        case 0x04: return sp_.cur_dram;
+        case 0x08: case 0x0C: return sp_.len;
         case 0x10: return sp_.status;
         case 0x14: return 0;
         case 0x18: return 0;
         case 0x1C: { const uint32_t v = sp_.semaphore; sp_.semaphore = 1; return v; }
         }
     }
-    if (a < 0x04100000) return (a & 0xFFFF) == 0 ? sp_.pc : 0;
+    if (a < 0x04100000) return (a & 0xFFFF) == 0 ? rsp_.s.pc : 0;
     if (a < 0x04200000) {
         switch (a & 0x1F) {
         case 0x00: return dp_.start;
@@ -595,8 +632,8 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         switch (a & 0x1F) {
         case 0x00: sp_.mem_addr = v & 0x1FF8; break;
         case 0x04: sp_.dram_addr = v & 0xFFFFF8; break;
-        case 0x08: sp_.rd_len = v; sp_dma(true); break;
-        case 0x0C: sp_.wr_len = v; sp_dma(false); break;
+        case 0x08: sp_dma(true, v); break;
+        case 0x0C: sp_dma(false, v); break;
         case 0x10: {
             uint32_t& st = sp_.status;
             auto pair = [&](int clr_bit, int set_bit, uint32_t flag) {
@@ -616,7 +653,10 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         }
         return;
     }
-    if (a < 0x04100000) { if ((a & 0xFFFF) == 0) sp_.pc = v & 0xFFC; return; }
+    if (a < 0x04100000) {
+        if ((a & 0xFFFF) == 0 && (sp_.status & 1)) rsp_.set_pc(v);  // so com o RSP parado
+        return;
+    }
     if (a < 0x04200000) {
         switch (a & 0x1F) {
         case 0x00: dp_.start = dp_.current = v & 0xFFFFF8; break;
@@ -745,7 +785,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -754,6 +794,7 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     uint8_t* p = buf.data();
     auto put = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
     put(&cpu_.s, sizeof(CpuState));
+    put(&rsp_.s, sizeof(RspState));
     put(rdram_.data(), rdram_.size());
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
@@ -769,6 +810,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     const uint8_t* p = buf.data();
     auto get = [&](void* dst, size_t n) { std::memcpy(dst, p, n); p += n; };
     get(&cpu_.s, sizeof(CpuState));
+    get(&rsp_.s, sizeof(RspState));
     get(rdram_.data(), rdram_.size());
     get(spmem_, sizeof spmem_);
     get(pif_ram_, sizeof pif_ram_);
