@@ -510,6 +510,17 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     };
 
     // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
+    // Byte de marca [arr + rdx] comparado com 0: relativo a r12 (o Cpu) quando
+    // o deslocamento cabe em 32 bits, senao pelo endereco absoluto.
+    auto mark_check = [&](const uint8_t* arr) {
+        const int64_t d = int64_t(reinterpret_cast<intptr_t>(arr) - reinterpret_cast<intptr_t>(&cpu_));
+        if (d == int64_t(int32_t(d))) {
+            e.cmp8_mid_imm(R12, RDX, int32_t(d), 0);
+        } else {
+            e.mov_r64_imm(R8, uint64_t(arr));
+            e.cmp8_mi_imm(R8, RDX, 0);
+        }
+    };
     auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const uint32_t kind = op >> 26;
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
@@ -527,16 +538,14 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (fpu) cu1_check(slow);
         ld(RAX, rs);
         if (imm) e.alu64_r_imm(ADD, RAX, imm);
-        e.movsxd(RCX, RAX);
-        e.cmp64_r_r(RCX, RAX);
-        e.jcc(NE, slow);
-        e.mov_r_r(RCX, RAX);
-        e.alu_r_imm(SUB, RCX, 0x80000000u);
-        e.alu_r_imm(CMP, RCX, 0x40000000u);
+        // kseg0/kseg1 com o endereco estendido de 32 bits numa comparacao so:
+        // rcx = vaddr - 0xFFFFFFFF80000000 abaixo de 0x40000000.
+        e.mov_r64_r64(RCX, RAX);
+        e.alu64_r_imm(SUB, RCX, int32_t(0x80000000u));
+        e.alu64_r_imm(CMP, RCX, 0x40000000);
         e.jcc(AE, slow);
         if (size > 1) {
-            e.mov_r_r(RDX, RAX);
-            e.alu_r_imm(AND, RDX, size - 1);
+            e.test_r_imm(RAX, size - 1);
             e.jcc(NE, slow);
         }
         e.alu_r_imm(AND, RCX, 0x1FFFFFFF);
@@ -545,13 +554,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (is_store) {
             e.mov_r_r(RDX, RCX);
             e.shift_imm(SHR, RDX, kLineShift);
-            e.mov_r64_imm(R8, uint64_t(code_line_));
-            e.cmp8_mi_imm(R8, RDX, 0);
+            mark_check(code_line_);
             e.jcc(NE, slow);
             e.mov_r_r(RDX, RCX);
             e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            e.mov_r64_imm(R8, uint64_t(cpu_.rdp_st_));
-            e.cmp8_mi_imm(R8, RDX, 0);
+            mark_check(cpu_.rdp_st_);
             e.jcc(NE, slow);
             if (kind == 0x39) fpr_s_load(RAX, rt);
             else if (kind == 0x3D) fpr_d_load(RAX, rt);
@@ -565,8 +572,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         } else {
             e.mov_r_r(RDX, RCX);
             e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            e.mov_r64_imm(R8, uint64_t(cpu_.rdp_ld_));
-            e.cmp8_mi_imm(R8, RDX, 0);
+            mark_check(cpu_.rdp_ld_);
             e.jcc(NE, slow);
         }
         if (is_store) {
