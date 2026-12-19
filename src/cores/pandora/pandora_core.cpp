@@ -181,7 +181,13 @@ void PandoraCore::simulated_boot() {
     s.gpr[31] = sx(0xA4001550);          // ra
     s.status = 0x241000E0;  // como o IPL2 entrega (CU1, FR, SR, KX, SX, UX)
     s.pc = sx(0xA4000040);
-    s.npc = s.pc + 4;
+    s.npc = s.pc + 4;    // O IPL3 do 6105 monta na IMEM, com XOR sobre o IPL2 que o PIF deixou ali,
+    // um programa do RSP que copia 24 linhas de 8 bytes do proprio IPL3 (do
+    // trecho que a CPU levou para 0x1E8 da RDRAM) para 0x2FB1F0 em diante, com
+    // passo 0xFF0, e jogos da Rare conferem esse resto. Sem o PIF a IMEM nao
+    // tem o IPL2 e o programa sai errado: grava direto o que ele deixaria.
+    if (cic_ == Cic::C6105)
+        for (uint32_t k = 0; k < 24; ++k) std::memcpy(&rdram_[0x2FB1F0 + k * 0xFF0], &rom_[0x738 + 8 * k], 8);
 }
 
 AvInfo PandoraCore::av_info() const {
@@ -629,6 +635,7 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
 
 // ---------------------------------------------------------------- PIF
 
+
 void PandoraCore::joybus() {
     uint8_t* r = pif_ram_;
     if (r[63] & 0x08) r[63] &= ~0x08;  // fim do boot: o PIF para de vigiar
@@ -897,6 +904,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         case 0x04: if (rdp_.write_end(dp_, v)) raise(kIntDp); break;
         case 0x0C: {
             uint32_t& st = dp_.status;
+            const bool was_frozen = st & 0x002u;
             if (v & 0x001) st &= ~0x001u;  // XBUS
             if (v & 0x002) st |= 0x001u;
             if (v & 0x004) st &= ~0x002u;  // freeze
@@ -904,6 +912,8 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
             if (v & 0x010) st &= ~0x004u;  // flush
             if (v & 0x020) st |= 0x004u;
             if (v & 0x200) dp_.clock = 0;
+            // Descongelado com lista pendente: o RDP retoma de onde parou.
+            if (was_frozen && !(st & 0x002u) && dp_.current < dp_.end && rdp_.write_end(dp_, dp_.end)) raise(kIntDp);
             break;
         }
         }
