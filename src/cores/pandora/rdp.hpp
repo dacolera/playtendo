@@ -109,6 +109,17 @@ private:
     };
     void prepare_plan();
     Plan plan_{};
+    // Modos do pixel ja decodificados de other_modes e das cores fixas: valem
+    // a primitiva inteira (prepare_plan monta junto com o plano).
+    struct PixMode {
+        uint8_t ia[2][4], ib[2][4], ic[2][4], id[2][4];  // copia dos indices do plano
+        Color blend, fog;
+        uint32_t ci_addr, ci_width, zi_addr, prim_z;
+        uint8_t m1a[2], m1b[2], m2a[2], m2b[2];  // entradas do blender por ciclo
+        bool aa, cvg_x_alpha, alpha_cvg_sel, alpha_cmp, alpha_rand, z_prim, zcmp, zupd, image_read, color_on_cvg, force;
+        uint8_t zmode, cvg_dest, dither;
+    };
+    PixMode mode_{};
 
     bool execute(const uint64_t* w, uint32_t op);
     void triangle(const uint64_t* w, bool shade, bool tex, bool zbuf);

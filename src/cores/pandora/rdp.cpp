@@ -602,17 +602,49 @@ void Rdp::prepare_plan() {
         plan_.d[cyc][3] = pick_a(ada);
         plan_.c[cyc][3] = mua == 0 ? kLod : mua == 6 ? kPrimLod : mua == 7 ? kZero : pick_a(mua);
     }
+    PixMode& m = mode_;
+    std::memcpy(m.ia, plan_.a, sizeof m.ia);
+    std::memcpy(m.ib, plan_.b, sizeof m.ib);
+    std::memcpy(m.ic, plan_.c, sizeof m.ic);
+    std::memcpy(m.id, plan_.d, sizeof m.id);
+    auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
+    m.blend = unpack(s.blend_color);
+    m.fog = unpack(s.fog_color);
+    m.ci_addr = s.ci_addr;
+    m.ci_width = s.ci_width;
+    m.zi_addr = s.zi_addr;
+    m.prim_z = (s.prim_z & 0x7FFF) << 3;
+    for (int cyc = 0; cyc < 2; ++cyc) {
+        m.m1a[cyc] = uint8_t(cyc ? bits(om, 28, 2) : bits(om, 30, 2));
+        m.m1b[cyc] = uint8_t(cyc ? bits(om, 24, 2) : bits(om, 26, 2));
+        m.m2a[cyc] = uint8_t(cyc ? bits(om, 20, 2) : bits(om, 22, 2));
+        m.m2b[cyc] = uint8_t(cyc ? bits(om, 16, 2) : bits(om, 18, 2));
+    }
+    m.aa = (om >> 3) & 1;
+    m.cvg_x_alpha = (om >> 12) & 1;
+    m.alpha_cvg_sel = (om >> 13) & 1;
+    m.alpha_cmp = om & 1;
+    m.alpha_rand = (om >> 1) & 1;
+    m.z_prim = (om >> 2) & 1;
+    m.zcmp = (om >> 4) & 1;
+    m.zupd = (om >> 5) & 1;
+    m.image_read = (om >> 6) & 1;
+    m.color_on_cvg = (om >> 7) & 1;
+    m.force = (om >> 14) & 1;
+    m.zmode = uint8_t((om >> 10) & 3);
+    m.cvg_dest = uint8_t((om >> 8) & 3);
+    m.dither = uint8_t((om >> 38) & 3);
 }
 
 template <bool Two, bool Bpp32, bool Tex>
 void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
-    const uint64_t om = s.other_modes;
+    const PixMode& md = mode_;
     constexpr bool two = Two;
-    const bool aa = (om >> 3) & 1;
+    const bool aa = md.aa;
     if (!aa) cvg = 8;
-
+    const Color& blend = md.blend;
+    const Color& fog = md.fog;
     auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
-    const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
     int32_t* sl = cx.sl;
     auto rand9 = [&cx] {
         *cx.noise = *cx.noise * 1103515245u + 12345u;
@@ -622,10 +654,10 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     // Indices do combiner em copia local: sendo uint8_t, os do membro teriam
     // de ser relidos depois de cada escrita em sl (aliasing de char).
     uint8_t ia[2][4], ib[2][4], ic[2][4], id[2][4];
-    std::memcpy(ia, plan_.a, sizeof ia);
-    std::memcpy(ib, plan_.b, sizeof ib);
-    std::memcpy(ic, plan_.c, sizeof ic);
-    std::memcpy(id, plan_.d, sizeof id);
+    std::memcpy(ia, md.ia, sizeof ia);
+    std::memcpy(ib, md.ib, sizeof ib);
+    std::memcpy(ic, md.ic, sizeof ic);
+    std::memcpy(id, md.id, sizeof id);
     if constexpr (Tex) {
         const Color t0 = sample(tile, p.s, p.t);
         const Color t1 = two ? sample((tile + 1) & 7, p.s, p.t) : t0;
@@ -659,19 +691,19 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     // Alpha usado no blender e no teste de alpha.
     // cvg_times_alpha multiplica a cobertura pelo alpha; alpha_cvg_select troca o alpha pela cobertura.
     int32_t alpha = combined.a;
-    const bool cvg_x_alpha = (om >> 12) & 1;
+    const bool cvg_x_alpha = md.cvg_x_alpha;
     uint32_t pcvg = cvg;  // 0..8
     if (cvg_x_alpha) pcvg = (uint32_t(alpha) * cvg) >> 8;
     if (aa && pcvg == 0) return;  // com AA, cobertura zero descarta o pixel
-    if ((om >> 13) & 1) alpha = cvg_x_alpha ? std::min<int32_t>((alpha * int32_t(cvg)) >> 3, 255) : std::min<int32_t>(int32_t(cvg) << 5, 255);
-    if (om & 1) {
-        const int32_t thr = ((om >> 1) & 1) ? int32_t(rand9() & 0xFF) : blend.a;
+    if (md.alpha_cvg_sel) alpha = cvg_x_alpha ? std::min<int32_t>((alpha * int32_t(cvg)) >> 3, 255) : std::min<int32_t>(int32_t(cvg) << 5, 255);
+    if (md.alpha_cmp) {
+        const int32_t thr = md.alpha_rand ? int32_t(rand9() & 0xFF) : blend.a;
         if (alpha < thr) return;
     }
 
     // Leitura do framebuffer.
     constexpr uint32_t bpp = Bpp32 ? 4 : 2;
-    const uint32_t ca = s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * bpp;
+    const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * bpp;
     Color mem{0, 0, 0, 0};
     uint32_t mem_cvg = 7;
     if constexpr (bpp == 4) {
@@ -684,16 +716,16 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         mem = {int32_t(r << 3), int32_t(g << 3), int32_t(b << 3), (v & 1) ? 0xE0 : 0};  // leitura sem replicar os bits baixos
         mem_cvg = (v & 1) ? 7 : 0;
     }
-    if (!((om >> 6) & 1)) mem_cvg = 7;
+    if (!md.image_read) mem_cvg = 7;
 
     // Z-buffer.
-    const bool zcmp = (om >> 4) & 1, zupd = (om >> 5) & 1;
+    const bool zcmp = md.zcmp, zupd = md.zupd;
     uint32_t z = p.z;
-    if ((om >> 2) & 1) z = (s.prim_z & 0x7FFF) << 3;
-    const uint32_t za = s.zi_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 2;
+    if (md.z_prim) z = md.prim_z;
+    const uint32_t za = md.zi_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * 2;
     if (zcmp) {
         const uint32_t oz = z_decompress(rd16(za) >> 2);
-        const uint32_t zmode = (om >> 10) & 3;
+        const uint32_t zmode = md.zmode;
         bool pass;
         if (zmode == 3) {
             const int32_t dz = std::max<int32_t>(p.dzpix, 1 << 3);
@@ -706,10 +738,7 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
 
     // Blender: (P * A + M * B) / (A + B), fatores de 5 bits.
     auto blend_cycle = [&](int cyc, const Color& pix, int32_t pa, bool apply) -> Color {
-        const uint32_t m1a = cyc ? bits(om, 28, 2) : bits(om, 30, 2);
-        const uint32_t m1b = cyc ? bits(om, 24, 2) : bits(om, 26, 2);
-        const uint32_t m2a = cyc ? bits(om, 20, 2) : bits(om, 22, 2);
-        const uint32_t m2b = cyc ? bits(om, 16, 2) : bits(om, 18, 2);
+        const uint32_t m1a = md.m1a[cyc], m1b = md.m1b[cyc], m2a = md.m2a[cyc], m2b = md.m2b[cyc];
         const Color* sel[4] = {&pix, &mem, &blend, &fog};
         const Color& P = *sel[m1a];
         const Color& M = *sel[m2a];
@@ -719,13 +748,13 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         const int32_t a5 = A >> 3, b5 = B >> 3;
         auto mix = [&](int32_t pc, int32_t mc) {
             int32_t v;
-            if ((om >> 14) & 1) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
+            if (md.force) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
             else v = int32_t((uint64_t(pc * a5 + mc * (b5 + 1) + (a5 + b5)) * kRecip[a5 + b5 + 1]) >> 32);
             return std::clamp(v, 0, 255);
         };
         return Color{mix(P.r, M.r), mix(P.g, M.g), mix(P.b, M.b), pix.a};
     };
-    const bool force = (om >> 14) & 1;
+    const bool force = md.force;
     const bool blend_on = force || (aa && pcvg < 8);
     const bool overflow = pcvg + mem_cvg >= 8;
     Color out;
@@ -736,15 +765,15 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         out = blend_cycle(0, combined, alpha, blend_on);
     }
     // color_on_cvg: sem estouro da cobertura so a cobertura muda; a cor sai da entrada M do blender.
-    if (((om >> 7) & 1) && !overflow) {
-        const uint32_t m2a = two ? bits(om, 20, 2) : bits(om, 22, 2);
+    if (md.color_on_cvg && !overflow) {
+        const uint32_t m2a = md.m2a[two ? 1 : 0];
         const Color* sel[4] = {&combined, &mem, &blend, &fog};
         out = *sel[m2a];
     }
 
     // Cobertura gravada.
     uint32_t new_cvg;
-    switch ((om >> 8) & 3) {
+    switch (md.cvg_dest) {
     case 0: new_cvg = blend_on ? std::min<uint32_t>(pcvg + mem_cvg, 7) : (pcvg - 1) & 7; break;
     case 1: new_cvg = (pcvg + mem_cvg) & 7; break;
     case 2: new_cvg = 7; break;
@@ -755,7 +784,7 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         wr32(ca, (uint32_t(out.r) << 24) | (uint32_t(out.g) << 16) | (uint32_t(out.b) << 8) | (new_cvg << 5));
     } else {
         int32_t r = out.r, g = out.g, b = out.b;
-        const uint32_t dsel = (om >> 38) & 3;
+        const uint32_t dsel = md.dither;
         if (dsel != 3) {
             int32_t dv;
             if (dsel == 0) dv = kMagic[(y & 3) * 4 + (x & 3)];
