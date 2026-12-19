@@ -88,7 +88,7 @@ uint32_t host_fp(uint32_t fcr31, F&& f) {
 Cpu::Cpu(CpuBus& bus) : bus_(bus) {
     jit_ = std::make_unique<CpuJit>(*this);
     if (!jit_->available()) jit_.reset();
-    else code_pages_ = jit_->code_pages();
+    else code_lines_ = jit_->code_lines();
 }
 
 Cpu::~Cpu() = default;
