@@ -227,7 +227,7 @@ bool Rdp::execute(const uint64_t* w, uint32_t op) {
     case 0x37: s.fill_color = uint32_t(w0); break;
     case 0x38: s.fog_color = uint32_t(w0); break;
     case 0x39: s.blend_color = uint32_t(w0); break;
-    case 0x3A: s.prim_color = uint32_t(w0); s.prim_lod_frac = bits(w0, 32, 8); break;
+    case 0x3A: s.prim_color = uint32_t(w0); s.prim_lod_frac = bits(w0, 32, 8); s.min_level = bits(w0, 40, 5); break;
     case 0x3B: s.env_color = uint32_t(w0); break;
     case 0x3C: s.combine = w0 & 0x00FFFFFFFFFFFFFFull; break;
     case 0x3D: s.ti_format = bits(w0, 53, 3); s.ti_size = bits(w0, 51, 2); s.ti_width = bits(w0, 32, 10) + 1; s.ti_addr = bits(w0, 0, 26); break;
@@ -352,9 +352,9 @@ constexpr RcpTable kRcp;
 
 // Divisao de perspectiva como o RDP faz: W (16 bits, positivo) e normalizado,
 // o reciproco de 15 bits sai da tabela com interpolacao, e s e t sao
-// multiplicados por ele. O resultado tem 17 bits mais avisos de estouro e
-// depois e saturado em 16 bits; W <= 0 satura para o maximo.
-void Rdp::persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t) {
+// multiplicados por ele. O resultado tem 17 bits mais dois avisos de estouro
+// (0x40000 para cima, 0x20000 para baixo); W <= 0 conta como estouro para cima.
+void Rdp::persp_raw(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t) {
     const bool w_carry = sext(uint32_t(sw), 16) <= 0;
     const uint32_t w = uint32_t(sw) & 0x7FFF;
     const int shift = w ? std::min(14, 15 - int(std::bit_width(w))) : 14;
@@ -364,14 +364,123 @@ void Rdp::persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t&
     const int32_t oob_mask = ((1 << 30) - 1) & -((1 << 29) >> shift);
     auto one = [&](int32_t c) -> int32_t {
         const int32_t prod = sext(uint32_t(c), 16) * rcp;
-        if (w_carry) return 0x7FFF;
         const int32_t oob = prod & oob_mask;
-        if (oob != 0 && oob != oob_mask) return (prod & (1 << 29)) ? -0x8000 : 0x7FFF;
+        int32_t flags = 0;
+        if (oob != 0 && oob != oob_mask) flags = (prod & (1 << 29)) ? 0x20000 : 0x40000;
+        if (w_carry) flags |= 0x40000;
         const int32_t r = shift != 14 ? prod >> (13 - shift) : int32_t(uint32_t(prod) << 1);
-        return std::clamp(sext(uint32_t(r) & 0x1FFFF, 17), -0x8000, 0x7FFF);
+        return (r & 0x1FFFF) | flags;
     };
     out_s = one(ss);
     out_t = one(st);
+}
+
+namespace {
+// Coordenada de 17 bits com avisos -> 16 bits saturados.
+inline int32_t tc_sat(int32_t raw) {
+    if (raw & 0x40000) return 0x7FFF;
+    if (raw & 0x20000) return -0x8000;
+    return std::clamp(sext(uint32_t(raw) & 0x1FFFF, 17), -0x8000, 0x7FFF);
+}
+}  // namespace
+
+void Rdp::persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t) {
+    persp_raw(ss, st, sw, out_s, out_t);
+    out_s = tc_sat(out_s);
+    out_t = tc_sat(out_t);
+}
+
+// LOD do pixel: a maior diferenca de s ou t (17 bits) entre o pixel e os
+// vizinhos que o hardware olha. Em 2 ciclos sao o pixel seguinte na span e o
+// da linha de baixo; em 1 ciclo o pipeline ja esta um pixel adiante e compara
+// o seguinte com o outro depois dele, com trocas no fim da span (o de tras, ou
+// o inicio da linha de baixo). Daqui saem o tile de cada ciclo (nivel do
+// mipmap, com detail e sharpen) e a fracao LOD_FRAC do combiner.
+void Rdp::pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px) const {
+    auto coord = [&](int32_t s32, int32_t t32, int32_t w32, int32_t& rs, int32_t& rt) {
+        if (t.persp) {
+            persp_raw(s32 >> 16, t32 >> 16, w32 >> 16, rs, rt);
+        } else {
+            rs = sext(uint32_t(s32 >> 16), 16) & 0x1FFFF;
+            rt = sext(uint32_t(t32 >> 16), 16) & 0x1FFFF;
+        }
+    };
+    auto at = [&](int k, int32_t add) { return int32_t(uint32_t(v[k]) + uint32_t(add)); };
+    const int32_t inc[3] = {t.lft ? t.ddx[4] : -t.ddx[4], t.lft ? t.ddx[5] : -t.ddx[5], t.lft ? t.ddx[6] : -t.ddx[6]};
+    auto delta = [](int32_t c, int32_t n) {
+        int32_t d = sext(uint32_t(n), 17) - sext(uint32_t(c), 17);
+        if (d & 0x20000) d = ~d & 0x1FFFF;
+        return d;
+    };
+    int32_t lod = 0;
+    bool lodclamp;
+    if (t.cycle == 1) {
+        int32_t cs, ct, xs, xt, ys, yt;
+        coord(at(4, 0), at(5, 0), at(6, 0), cs, ct);
+        coord(at(4, inc[0]), at(5, inc[1]), at(6, inc[2]), xs, xt);
+        coord(at(4, t.dsdy[0]), at(5, t.dsdy[1]), at(6, t.dsdy[2]), ys, yt);
+        lodclamp = ((cs | ct | xs | xt | ys | yt) & 0x60000) != 0;
+        if (!lodclamp) lod = std::max({delta(cs, xs), delta(ct, xt), delta(cs, ys), delta(ct, yt)});
+    } else {
+        const int length = r.x1 - r.x0;
+        const int j = t.lft ? x - r.x0 : r.x1 - x;
+        const int scdiff = std::max(0, t.lft ? r.x0 - r.unscrx : r.unscrx - r.x1);
+        const int lodlength = length + scdiff;
+        const bool longspan = lodlength > 7, midspan = lodlength == 7;
+        const bool endspan = j == length, preendspan = j == length - 1;
+        int32_t ns, nt, fs, ft;
+        if (r.nvalid && endspan && longspan) {
+            coord(r.nsp[0], r.nsp[1], r.nsp[2], ns, nt);
+            coord(r.nsp[0] + inc[0], r.nsp[1] + inc[1], r.nsp[2] + inc[2], fs, ft);
+        } else {
+            coord(at(4, inc[0]), at(5, inc[1]), at(6, inc[2]), ns, nt);
+            if (r.nvalid && ((preendspan && longspan) || (endspan && midspan)))
+                coord(at(4, -inc[0]), at(5, -inc[1]), at(6, -inc[2]), fs, ft);
+            else
+                coord(at(4, 2 * inc[0]), at(5, 2 * inc[1]), at(6, 2 * inc[2]), fs, ft);
+        }
+        lodclamp = ((ns | nt | fs | ft) & 0x60000) != 0;
+        if (!lodclamp) lod = std::max(delta(ns, fs), delta(nt, ft));
+    }
+    if (lod & 0x1C000) lod = (lod & 0x7FFF) | 0x4000;
+    else lod &= 0x7FFF;
+
+    // Nivel, ampliacao (menos de um texel por pixel), distante (passou do
+    // ultimo nivel) e a fracao entre um nivel e o seguinte.
+    uint32_t l_tile = 0;
+    bool magnify = false, distant;
+    int32_t lf;
+    const bool plain = !t.sharpen && !t.detail;
+    if ((lod & 0x4000) || lodclamp) {
+        distant = true;
+        lf = 0xFF;
+    } else if (lod < int32_t(s.min_level) || lod < 32) {
+        magnify = true;
+        distant = t.max_level == 0;
+        if (plain) lf = distant ? 0xFF : 0;
+        else lf = ((lod < int32_t(s.min_level) ? int32_t(s.min_level) : lod) << 3) | (t.sharpen ? 0x100 : 0);
+    } else {
+        l_tile = uint32_t(std::bit_width(uint32_t(lod >> 5) & 0xFF)) - 1;
+        distant = t.max_level == 0 || (lod & 0x6000) || l_tile >= t.max_level;
+        lf = (plain && distant) ? 0xFF : ((lod << 3) >> l_tile) & 0xFF;
+    }
+    px.lod_frac = lf;
+    if (!t.lod_en) return;
+    if (distant) l_tile = t.max_level;
+    const uint32_t prim = t.tile;
+    if (t.cycle == 1) {
+        if (!t.detail) {
+            px.tile1 = (prim + l_tile) & 7;
+            const uint32_t t1 = px.tile1;
+            px.tile1 = (distant || (!t.sharpen && magnify)) ? t1 : (t1 + 1) & 7;
+            px.tile0 = t1;
+        } else {
+            px.tile0 = (prim + l_tile + (magnify ? 0 : 1)) & 7;
+            px.tile1 = (!distant && !magnify) ? (prim + l_tile + 2) & 7 : (prim + l_tile + 1) & 7;
+        }
+    } else {
+        px.tile0 = (prim + l_tile + ((t.detail && !magnify) ? 1 : 0)) & 7;
+    }
 }
 
 int32_t Rdp::tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac) {
@@ -740,7 +849,8 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     std::memcpy(id, md.id, sizeof id);
     if constexpr (Tex) {
         const Color t0 = sample(tile, p.s, p.t);
-        const Color t1 = two ? sample((tile + 1) & 7, p.s, p.t) : t0;
+        const Color t1 = two ? sample(p.tile1, p.s, p.t) : t0;
+        if (p.lod_frac >= 0) sl[kLod] = p.lod_frac;
         sl[kTex0] = t0.r; sl[kTex0 + 1] = t0.g; sl[kTex0 + 2] = t0.b; sl[kTex0 + 3] = t0.a;
         sl[kTex1] = t1.r; sl[kTex1 + 1] = t1.g; sl[kTex1 + 2] = t1.b; sl[kTex1 + 3] = t1.a;
     } else {
@@ -1080,6 +1190,9 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
                     Pixel p{};
                     p.s = sc;
                     p.t = tc;
+                    p.tile0 = tile;
+                    p.tile1 = (tile + 1) & 7;
+                    p.lod_frac = -1;
                     p.z = (s.prim_z & 0x7FFF) << 3;
                     span_pixel(cx, x, y, p, 8, tile);
                 }
@@ -1112,6 +1225,9 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
             Pixel p{};
             p.s = sc;
             p.t = tc;
+            p.tile0 = tile;
+            p.tile1 = (tile + 1) & 7;
+            p.lod_frac = -1;
             p.z = (s.prim_z & 0x7FFF) << 3;
             span_pixel(x, y, p, 8, tile);
         }
@@ -1203,6 +1319,21 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     t.tile = tile;
     t.tex = tex;
     t.persp = persp;
+    {
+        const uint64_t om = s.other_modes;
+        t.lod_en = (om >> 48) & 1;
+        t.sharpen = (om >> 49) & 1;
+        t.detail = (om >> 50) & 1;
+        t.lft = lft;
+        t.max_level = bits(w0, 51, 3);
+        for (int k = 0; k < 3; ++k) t.dsdy[k] = int32_t(uint32_t(ddy[4 + k]) & ~0x7FFFu);
+        // LOD_FRAC no combiner: multiplicador de cor 13 ou de alpha 0, nos
+        // dois ciclos em 2 ciclos e so no segundo em 1 ciclo.
+        const uint64_t cb = s.combine;
+        auto lf_used = [&](int cyc) { return (cyc ? bits(cb, 32, 5) : bits(cb, 47, 5)) == 13 || (cyc ? bits(cb, 18, 3) : bits(cb, 41, 3)) == 0; };
+        const bool lf = cycle == 1 ? (lf_used(0) || lf_used(1)) : cycle == 0 && lf_used(1);
+        t.dolod = tex && cycle < 2 && (t.lod_en || lf);
+    }
 
     // Posicao de uma aresta n subscanlines abaixo do inicio: o hardware soma
     // a cada subscanline o passo sem os 2 bits baixos e com o bit 0 zerado,
@@ -1259,6 +1390,18 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         const uint32_t at = uint32_t(base[k]) + uint32_t(dde[k]) * uint32_t(dy);
         const int32_t sp = int32_t(((at & ~0x1FFu) + uint32_t(adiff[k]) - uint32_t(xfrac) * uint32_t(adx[k])) & ~0x3FFu);
         r.v0[k] = int64_t(sp) + int64_t(t.ddx[k]) * (r.x0 - unscrx);
+        if (k >= 4 && k <= 6) r.sp[k - 4] = sp;
+    }
+    r.unscrx = unscrx;
+    r.nvalid = false;
+    if (t.dolod && y + 1 <= ylast) {
+        r.nvalid = true;
+        const int32_t nxr = int32_t(uint32_t(xh_w) + uint32_t((y + 1) * 4 + (edge_off ? 3 : 0) - y0s) * uint32_t(dxh_w));
+        const int32_t nxfrac = (nxr >> 8) & 0xFF;
+        for (int k = 4; k <= 6; ++k) {
+            const uint32_t at = uint32_t(base[k]) + uint32_t(dde[k]) * uint32_t(dy + 1);
+            r.nsp[k - 4] = int32_t(((at & ~0x1FFu) + uint32_t(adiff[k]) - uint32_t(nxfrac) * uint32_t(adx[k])) & ~0x3FFu);
+        }
     }
     r.count = 0;
     r.noise_at = 0;
@@ -1438,6 +1581,10 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         px.shade = {shade_at(0), shade_at(1), shade_at(2), shade_at(3)};
         px.s = sc;
         px.t = tc;
+        px.tile0 = t.tile;
+        px.tile1 = (t.tile + 1) & 7;
+        px.lod_frac = -1;
+        if (t.dolod) pixel_lod(t, r, x, v, px);
         int32_t zr;
         const int32_t sz = int32_t((v[7] >> 10) & 0x3FFFFF);
         if (!corr) {
@@ -1454,7 +1601,7 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         default: px.z = uint32_t(zr) & 0x3FFFF; break;
         }
         px.dzpix = t.dzpix;
-        span_pixel(cx, x, y, px, cvg, t.tex ? t.tile : ~0u);
+        span_pixel(cx, x, y, px, cvg, t.tex ? px.tile0 : ~0u);
         ++calls;
     }
     return calls;
