@@ -35,6 +35,7 @@ public:
     CpuJit(const CpuJit&) = delete;
     CpuJit& operator=(const CpuJit&) = delete;
 
+    void new_frame() { csr_ok_ = false; }
     bool available() const { return code_ != nullptr; }
     // Roda a partir de s.pc, que o chamador ja traduziu para `paddr` (mapped:
     // o pc passou pela TLB); devolve os ciclos gastos, 0 quando esse ponto
@@ -75,6 +76,7 @@ private:
     };
     std::unordered_map<uint64_t, Mapped> mapped_;
     uint32_t page_gen_[kPages] = {};
+    bool csr_ok_ = false;  // jctx.host_csr lido neste quadro
 };
 
 } // namespace playtendo::pandora

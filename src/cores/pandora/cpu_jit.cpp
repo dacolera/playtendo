@@ -237,7 +237,13 @@ uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped) {
     cpu_.jctx_.instrs = 0;
     cpu_.jctx_.ram_limit = cpu_.fast_ram_size_ - 4;
 #if defined(__x86_64__)
-    cpu_.jctx_.host_csr = _mm_getcsr() & ~0x603Fu;
+    // Sem flags e sem arredondamento o MXCSR nao muda durante a emulacao (o
+    // interpretador e os blocos sempre voltam a esse valor): lido uma vez
+    // por quadro (ver Cpu::new_frame).
+    if (!csr_ok_) {
+        cpu_.jctx_.host_csr = _mm_getcsr() & ~0x603Fu;
+        csr_ok_ = true;
+    }
 #endif
     return enter_(&cpu_.s, &cpu_, cpu_.fast_ram_, budget, &cpu_.jctx_, body);
 }

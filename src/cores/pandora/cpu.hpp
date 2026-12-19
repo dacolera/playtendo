@@ -64,6 +64,7 @@ public:
     // Executa ate gastar pelo menos `budget` ciclos ou ate request_exit();
     // devolve os ciclos gastos. Usa o recompilador quando pode.
     uint32_t run(uint32_t budget);
+    void new_frame();  // comeco de quadro: estado do host relido na proxima entrada do JIT
     // O barramento pede para a CPU parar depois da instrucao atual.
     void request_exit() { jctx_.exit = 1; }
     // Ciclos ja gastos no bloco nativo em andamento (0 fora dele).

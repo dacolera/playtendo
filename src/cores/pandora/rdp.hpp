@@ -190,13 +190,15 @@ private:
     std::mutex qm_;
     std::condition_variable qcv_, done_cv_;
     uint64_t submitted_ = 0;           // palavras enviadas (so a thread principal)
-    std::atomic<uint64_t> done_{0};    // palavras executadas
     // Comandos numerados na ordem da fila (com volta em 32 bits): o ultimo que
     // escreve em cada bloco marcado e quantos a thread do RDP ja terminou.
     std::vector<uint32_t> wseq_;
-    uint32_t cmd_seq_ = 0, exec_seq_ = 0;
+    uint32_t cmd_seq_ = 0;
+    // Escritos pela thread do RDP a cada comando: linha propria.
+    alignas(64) std::atomic<uint64_t> done_{0};  // palavras executadas
     std::atomic<uint32_t> done_seq_{0};
-    std::atomic<bool> waiting_{false};
+    uint32_t exec_seq_ = 0;
+    alignas(64) std::atomic<bool> waiting_{false};
     bool stop_ = false;
     std::unique_ptr<WorkerPool> pool_;
     unsigned threads_ = 0;
