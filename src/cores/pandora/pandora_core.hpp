@@ -140,6 +140,7 @@ private:
     void ai_run(uint64_t cycles);
     void ai_flush();
     void joybus();
+    void cic_challenge();
     uint32_t vi_line_cycles() const;
     uint32_t vi_lines() const;
 
