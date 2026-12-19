@@ -347,7 +347,8 @@ uint32_t Cpu::step() {
     s.delay = s.branch;
     s.branch = 0;
 
-    if (bus_.rcp_irq()) s.cause |= 0x400;
+    const bool irq = irq_intr_ ? (*irq_intr_ & *irq_mask_) != 0 : bus_.rcp_irq();
+    if (irq) s.cause |= 0x400;
     else s.cause &= ~0x400u;
     if ((s.status & 7) == 1 && (s.cause & s.status & 0xFF00)) {
         exception(kInt);
@@ -355,8 +356,21 @@ uint32_t Cpu::step() {
         address_error(s.pc, Access::Fetch);
     } else {
         uint32_t paddr;
-        if (translate(s.pc, Access::Fetch, paddr)) {
-            const uint32_t op = uint32_t(bus_.phys_read(paddr, 4));
+        // Caminho curto: modo kernel de 32 bits buscando em kseg0/kseg1 na RDRAM.
+        const uint64_t pc = s.pc;
+        const bool direct = (s.status & 0x80) == 0 && ((s.status & 6) || (s.status & 0x18) == 0) &&
+                            pc - 0xFFFFFFFF80000000ull < 0x40000000ull;
+        if (direct) {
+            paddr = uint32_t(pc) & 0x1FFFFFFF;
+        }
+        if (direct ? true : translate(s.pc, Access::Fetch, paddr)) {
+            uint32_t op;
+            if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000) {
+                const uint8_t* m = fast_ram_ + paddr;
+                op = (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
+            } else {
+                op = uint32_t(bus_.phys_read(paddr, 4));
+            }
             if (trace_ && instr_ >= trace_from_ && instr_ < trace_from_ + trace_count_)
                 std::fprintf(trace_, "%08X %08X\n", uint32_t(s.pc), op);
             s.pc = s.npc;

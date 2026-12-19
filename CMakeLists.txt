@@ -91,6 +91,8 @@ add_library(playtendo_pandora STATIC
   src/cores/pandora/pandora_core.cpp
   src/cores/pandora/rdp.cpp
   src/cores/pandora/rsp.cpp
+  src/cores/pandora/rsp_jit.cpp
+  src/jit/exec_memory.cpp
 )
 target_include_directories(playtendo_pandora PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(playtendo_pandora PUBLIC playtendo_core_interface)

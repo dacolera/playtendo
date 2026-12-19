@@ -97,6 +97,8 @@ bool PandoraCore::load_rom(std::span<const uint8_t> data) {
 
 void PandoraCore::power_on() {
     rdram_.assign(rdram_size_, 0);
+    cpu_.set_fast_ram(rdram_.data(), uint32_t(rdram_.size()));
+    cpu_.set_irq_regs(&mi_.intr, &mi_.mask);
     std::memset(spmem_, 0, sizeof spmem_);
     std::memset(pif_ram_, 0, sizeof pif_ram_);
     std::memset(rdram_regs_, 0, sizeof rdram_regs_);
@@ -200,7 +202,10 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
     while (!sys_.frame_done && sys_.now < limit) {
         const uint32_t c = cpu_.step();
         sys_.now += c;
-        run_rsp(c);
+        // O RSP fica para tras e alcanca a CPU em lotes: quando a janela enche
+        // ou antes de a CPU tocar em algo que ele enxerga (ver phys_read/phys_write).
+        sys_.rsp_debt += c * 2;
+        if (sys_.rsp_debt >= kRspWindow * 2) rsp_catch_up();
         ai_tick(c);
         if (sys_.now >= sys_.next_line) {
             sys_.next_line += vi_line_cycles();
@@ -224,13 +229,23 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
 // ---------------------------------------------------------------- RSP
 
 // O RSP anda a 62,5 MHz: 2 ciclos para cada 3 da CPU, uma instrucao por ciclo.
-void PandoraCore::run_rsp(uint32_t cpu_cycles) {
-    sys_.rsp_debt += cpu_cycles * 2;
+void PandoraCore::rsp_catch_up() {
     if (sp_.status & 1) {
         sys_.rsp_debt %= 3;
         return;
     }
     while (sys_.rsp_debt >= 3) {
+        if (!(sp_.status & 0x20)) {
+            const uint32_t n = rsp_.run_jit(sys_.rsp_debt / 3);
+            if (n) {
+                sys_.rsp_debt -= n * 3;
+                if (sp_.status & 1) {
+                    sys_.rsp_debt %= 3;
+                    break;
+                }
+                continue;
+            }
+        }
         sys_.rsp_debt -= 3;
         rsp_.step();
         if (sp_.status & 0x20) sp_.status |= 1;  // passo a passo: para depois de uma instrucao
@@ -331,11 +346,34 @@ void PandoraCore::ai_start_next() {
     raise(kIntAi);
 }
 
+// O AI so muda de estado em eventos (amostra de saida em 48 kHz ou amostra do
+// DAC): os ciclos entre eventos se acumulam e sao entregues de uma vez no
+// passo em que o proximo evento cai, ou antes de a CPU tocar nos registros.
 void PandoraCore::ai_tick(uint32_t cycles) {
+    if (cycles < sys_.ai_wait) {
+        sys_.ai_wait -= cycles;
+        sys_.ai_pend += cycles;
+        return;
+    }
+    ai_run(uint64_t(sys_.ai_pend) + cycles);
+    sys_.ai_pend = 0;
+    const uint64_t per_out = uint64_t(kCpuHz);
+    uint64_t wait = (per_out - sys_.audio_accum + kAudioRate - 1) / kAudioRate;
+    if ((ai_.control & 1) && ai_.cur_left && (ai_.dacrate & 0x3FFF) && sys_.ai_done < wait) wait = sys_.ai_done;
+    sys_.ai_wait = uint32_t(wait);
+}
+
+void PandoraCore::ai_flush() {
+    if (sys_.ai_pend) ai_run(sys_.ai_pend);
+    sys_.ai_pend = 0;
+    sys_.ai_wait = 0;
+}
+
+void PandoraCore::ai_run(uint64_t cycles) {
     // Amostras de saida em 48 kHz: pega a amostra do AI no instante certo.
     const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
     const double dac_hz = vi_hz / double((ai_.dacrate & 0x3FFF) + 1);
-    sys_.audio_accum += uint64_t(cycles) * kAudioRate;
+    sys_.audio_accum += cycles * kAudioRate;
     const uint64_t per_out = uint64_t(kCpuHz);
     while (sys_.audio_accum >= per_out) {
         sys_.audio_accum -= per_out;
@@ -431,6 +469,7 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
     const uint32_t skip = (reg >> 20) & 0xFFF;
     uint32_t mem = sp_.mem_addr & 0x1FF8;
     uint32_t dram = sp_.dram_addr & 0xFFFFF8;
+    if (to_sp && (mem & 0x1000)) rsp_.invalidate_imem(0, 0x1000);  // codigo novo para o recompilador
     for (uint32_t r = 0; r < count; ++r) {
         for (uint32_t i = 0; i < len; ++i) {
             const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
@@ -626,6 +665,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     }
     if (a < 0x04000000) { rdram_regs_[(a >> 2) & 0xFF] = v; return; }
     if (a < 0x04040000) {
+        if (a & 0x1000) rsp_.invalidate_imem(a & 0xFFC, 4);
         uint8_t* p = &spmem_[a & 0x1FFC];
         put_be32(p, (be32(p) & ~mask) | (v & mask));
         return;
@@ -771,6 +811,8 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
 
 uint64_t PandoraCore::phys_read(uint32_t a, int size) {
     a &= 0x1FFFFFFF;
+    if (a - 0x04000000u < 0x400000u) rsp_catch_up();  // SP, DP e MI: o RSP precisa estar em dia
+    else if (a - 0x04500000u < 0x100000u) ai_flush();
     // Leituras de 8 e 16 bits no barramento do PI pegam a meia palavra
     // seguinte quando o endereco tem o bit 1 ligado (teste DMAAlignment-PI).
     if (size < 4 && a >= 0x05000000 && a < 0x1FC00000) a += a & 2;
@@ -783,6 +825,8 @@ uint64_t PandoraCore::phys_read(uint32_t a, int size) {
 
 void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
     a &= 0x1FFFFFFF;
+    if (a - 0x04000000u < 0x400000u) rsp_catch_up();
+    else if (a - 0x04500000u < 0x100000u) ai_flush();
     if (size == 8) {
         write_word(a, uint32_t(v >> 32), 0xFFFFFFFF);
         write_word(a + 4, uint32_t(v), 0xFFFFFFFF);
@@ -827,6 +871,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(&rdp_.s, sizeof(RdpState));
     get(rdram_.data(), rdram_.size());
     get(spmem_, sizeof spmem_);
+    rsp_.invalidate_imem(0, 0x1000);
     get(pif_ram_, sizeof pif_ram_);
     get(rdram_regs_, sizeof rdram_regs_);
     get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);

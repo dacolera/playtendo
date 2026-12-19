@@ -1,5 +1,7 @@
 #include "rsp.hpp"
 
+#include "rsp_jit.hpp"
+
 #include <cstring>
 
 namespace playtendo::pandora {
@@ -73,9 +75,24 @@ Rsp::Rsp(RspBus& bus) : bus_(bus), mem_(bus.sp_mem()) {
         const int64_t v = int64_t(lo) - 1 - 0x10000;
         rsq_rom_[i] = uint16_t(v < 0 ? 0 : v > 0xFFFF ? 0xFFFF : v);
     }
+    jit_ = std::make_unique<RspJit>(*this);
 }
 
-void Rsp::power_on() { s = RspState{}; }
+Rsp::~Rsp() = default;
+
+void Rsp::power_on() {
+    s = RspState{};
+    if (jit_) jit_->flush();
+}
+
+uint32_t Rsp::run_jit(uint32_t max_steps) {
+    if (!jit_on_ || trace_ || s.branch || !jit_ || !jit_->available()) return 0;
+    return jit_->run(max_steps);
+}
+
+void Rsp::invalidate_imem(uint32_t offset, uint32_t size) {
+    if (jit_) jit_->invalidate(offset, size);
+}
 
 uint8_t Rsp::vbyte(int r, int i) const {
     const uint16_t e = s.vr[r][(i >> 1) & 7];
