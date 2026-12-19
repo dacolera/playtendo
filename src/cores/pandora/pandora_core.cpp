@@ -245,9 +245,14 @@ uint32_t PandoraCore::cycles_to_event(uint64_t limit) const {
     cap(sys_.next_line);
     if (sys_.pi_done != ~0ull) cap(sys_.pi_done);
     if (sys_.si_done != ~0ull) cap(sys_.si_done);
-    const uint32_t window = kRspWindow * 2;
-    const uint64_t rsp = sys_.rsp_debt >= window ? 1 : (window - sys_.rsp_debt + 1) / 2;
-    if (rsp < b) b = rsp;
+    // Com o RSP parado a janela nao importa: alcancar so reduz a divida modulo
+    // 3, o mesmo resultado com lotes de qualquer tamanho, e ele so volta a
+    // andar por uma escrita da CPU, que antes o poe em dia (phys_write).
+    if (!(sp_.status & 1)) {
+        const uint32_t window = kRspWindow * 2;
+        const uint64_t rsp = sys_.rsp_debt >= window ? 1 : (window - sys_.rsp_debt + 1) / 2;
+        if (rsp < b) b = rsp;
+    }
     const uint64_t ai = sys_.ai_wait ? sys_.ai_wait : 1;
     if (ai < b) b = ai;
     return uint32_t(b > 0x10000000 ? 0x10000000 : b);

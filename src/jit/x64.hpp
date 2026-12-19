@@ -15,7 +15,7 @@ enum Cond : uint8_t { O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G };
 
 enum Alu : uint8_t { ADD = 0, OR = 1, AND = 4, SUB = 5, XOR = 6, CMP = 7 };
 
-enum Shift : uint8_t { SHL = 4, SHR = 5, SAR = 7 };
+enum Shift : uint8_t { ROL = 0, ROR = 1, SHL = 4, SHR = 5, SAR = 7 };
 
 struct Label {
     int32_t pos = -1;
@@ -106,6 +106,8 @@ public:
     void cmp8_mi_imm(Reg base, Reg index, uint8_t imm) { rex(false, 0, index, base); byte(0x80); mem_idx(7, base, index); byte(imm); }
     void cmp8_m_imm(Reg base, int32_t d, uint8_t imm) { rex(false, 0, 0, base); byte(0x80); mem(7, base, d); byte(imm); }
     void mov8_m_r(Reg base, int32_t d, Reg r) { rex(false, r, 0, base, r >= 4); byte(0x88); mem(r, base, d); }
+    void movzx16_r_m(Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(0x0F); byte(0xB7); mem(r, base, d); }
+    void mov16_m_r(Reg base, int32_t d, Reg r) { byte(0x66); rex(false, r, 0, base); byte(0x89); mem(r, base, d); }
     void movzx8_r_m(Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(0x0F); byte(0xB6); mem(r, base, d); }
     void cmp64_r_r(Reg a, Reg b) { alu64_r_r(CMP, a, b); }
     void test64_r_r(Reg a, Reg b) { rex(true, b, 0, a); byte(0x85); modrm_rr(b, a); }
@@ -140,6 +142,12 @@ public:
     void add_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xC4); byte(n); }
     void call_r(Reg r) { rex(false, 0, 0, r); byte(0xFF); modrm_rr(2, r); }
     void call(const void* fn) { mov_r64_imm(RAX, uint64_t(fn)); byte(0xFF); byte(0xD0); }
+    // Chamada rel32 para um endereco do mesmo buffer executavel.
+    void call_to(const void* target) {
+        byte(0xE8);
+        rel_to(target);
+    }
+    void alu_m_r(Alu op, Reg base, int32_t d, Reg r) { rex(false, r, 0, base); byte(uint8_t(op * 8 + 1)); mem(r, base, d); }
 
     // Endereco absoluto dentro do mesmo buffer executavel (rel32).
     void jmp_to(const void* target) {

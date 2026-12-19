@@ -98,6 +98,11 @@ void Rsp::invalidate_imem(uint32_t offset, uint32_t size) {
     if (jit_) jit_->invalidate(offset, size);
 }
 
+#if defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+// Host little-endian: o byte i (big-endian) do registro fica no byte i ^ 1.
+uint8_t Rsp::vbyte(int r, int i) const { return reinterpret_cast<const uint8_t*>(s.vr[r])[(i & 15) ^ 1]; }
+void Rsp::set_vbyte(int r, int i, uint8_t v) { reinterpret_cast<uint8_t*>(s.vr[r])[(i & 15) ^ 1] = v; }
+#else
 uint8_t Rsp::vbyte(int r, int i) const {
     const uint16_t e = s.vr[r][(i >> 1) & 7];
     return uint8_t((i & 1) ? e : e >> 8);
@@ -107,6 +112,7 @@ void Rsp::set_vbyte(int r, int i, uint8_t v) {
     uint16_t& e = s.vr[r][(i >> 1) & 7];
     e = (i & 1) ? uint16_t((e & 0xFF00) | v) : uint16_t((e & 0x00FF) | (v << 8));
 }
+#endif
 
 void Rsp::branch(bool taken, uint32_t target) {
     s.branch = 1;

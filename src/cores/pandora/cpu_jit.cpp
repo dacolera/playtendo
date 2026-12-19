@@ -13,7 +13,7 @@ using namespace jit::x64;
 
 namespace {
 
-constexpr size_t kCodeSize = 32u << 20;
+constexpr size_t kCodeSize = 64u << 20;
 constexpr uint32_t kMaxBlock = 128;
 
 constexpr int32_t gpr_off(int r) { return int32_t(offsetof(CpuState, gpr) + 8 * size_t(r)); }
@@ -155,6 +155,16 @@ void CpuJit::build_trampoline() {
     epilogue_ = code_ + epi;
     ret_ = code_ + ret;
     dispatch_ = code_ + disp;
+    // Saltos para os helpers: os blocos chamam por rel32 em vez de carregar
+    // o endereco de 64 bits a cada chamada.
+    while (e.size() & 15) e.byte(0xCC);
+    thunk_exec_ = code_ + e.size();
+    e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::exec)));
+    e.jmp_r(RAX);
+    while (e.size() & 15) e.byte(0xCC);
+    thunk_exec_delay_ = code_ + e.size();
+    e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::exec_delay)));
+    e.jmp_r(RAX);
     tramp_end_ = (e.size() + 63) & ~size_t(63);
     code_used_ = tramp_end_;
 }
@@ -258,7 +268,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     Emitter e(code_ + code_used_, code_cap_ - code_used_);
 
     // Registros (ver build_trampoline): r14d acumula os ciclos ja gastos nesta
-    // entrada fora da contagem fixa do bloco (blocos anteriores e extras).
+    // entrada fora da contagem fixa do bloco (blocos anteriores e extras) e
+    // ebp o que ainda resta do limite (limite - r14d).
     std::vector<Label> before(len), after(len), exc(len);
     // COP0 le Count e Random: so roda com a contabilidade em dia (entrada nova).
     if (cop0_block) {
@@ -298,11 +309,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov_r64_r64(RDI, R12);
         e.mov_r_imm(RSI, op);
         e.mov64_r_imm32(RDX, int32_t(uint32_t(pc)));
-        e.call(delay ? reinterpret_cast<const void*>(&CpuJitHelpers::exec_delay)
-                     : reinterpret_cast<const void*>(&CpuJitHelpers::exec));
+        e.call_to(delay ? thunk_exec_delay_ : thunk_exec_);
         e.test_r_r(RAX, RAX);
         e.jcc(S, exc[i]);
         e.alu_r_r(ADD, R14, RAX);
+        e.alu_r_r(SUB, RBP, RAX);
         e.cmp8_m_imm(R15, kExit, 0);
         e.jcc(NE, after[i]);
     };
@@ -629,15 +640,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
     };
 
-    auto finish = [&](uint32_t n) {  // volta ao C++ com n instrucoes deste bloco executadas
-        e.alu_m_imm(ADD, R15, kInstrs, n);
-        e.mov_r_r(RAX, R14);
-        e.alu_r_imm(ADD, RAX, n);
-        e.jmp_to(epilogue_);
-    };
     auto chain = [&](uint32_t n) {  // rax = proximo pc: segue para o bloco seguinte
         e.alu_m_imm(ADD, R15, kInstrs, n);
         e.alu_r_imm(ADD, R14, n);
+        e.alu_r_imm(SUB, RBP, n);
         e.jmp_to(dispatch_);
     };
 
@@ -647,11 +653,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     for (uint32_t i = 0; i < len; ++i, pc += 4) {
         const uint32_t op = word(paddr0 + 4 * i);
         const bool br = branch_end && i + 2 == len;
-        // Limite: o desvio so entra com espaco para ele e o delay slot.
-        e.mov_r_r(RAX, R14);
-        e.alu_r_imm(ADD, RAX, br ? i + 1 : i);
-        e.alu_r_r(CMP, RAX, RBP);
-        e.jcc(AE, before[i]);
+        // Limite: o desvio so entra com espaco para ele e o delay slot. ebp
+        // guarda o que resta do limite (limite - r14d), com sinal: extras do
+        // interpretador podem passar do limite.
+        e.alu_r_imm(CMP, RBP, br ? i + 1 : i);
+        e.jcc(LE, before[i]);
         if (cop0_block) {
             helper(op, i, pc, false);
             e.jmp(after[i]);  // o pc pode ter mudado (ERET)
@@ -734,13 +740,16 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
         chain(len);
     }
+    // Saidas: cada instrucao so poe o seu indice em eax e salta para a cauda
+    // comum do bloco, que monta pc/npc e volta ao C++.
+    Label common_before, common_finish;
+    bool any_before = false, any_finish = false;
     for (uint32_t i = 0; i < len; ++i) {
-        const uint64_t at = pc0 + 4 * uint64_t(i);
         if (!before[i].fixups.empty()) {
             e.bind(before[i]);
-            e.mov64_m_imm(RBX, kPc, int32_t(uint32_t(at)));
-            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(at + 4)));
-            finish(i);
+            e.mov_r_imm(RAX, i);
+            e.jmp(common_before);
+            any_before = true;
         }
         if (!exc[i].fixups.empty()) {
             e.bind(exc[i]);
@@ -750,8 +759,28 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
         if (!after[i].fixups.empty()) {
             e.bind(after[i]);
-            finish(i + 1);
+            e.mov_r_imm(RAX, i + 1);
+            e.jmp(common_finish);
+            any_finish = true;
         }
+    }
+    if (any_before) {
+        // pc = pc0 + 4 * eax (o bloco inteiro cabe em 32 bits com sinal).
+        e.bind(common_before);
+        e.mov_r_r(RCX, RAX);
+        e.shift_imm(SHL, RCX, 2);
+        e.alu_r_imm(ADD, RCX, uint32_t(pc0));
+        e.movsxd(RDX, RCX);
+        e.mov64_m_r(RBX, kPc, RDX);
+        e.alu_r_imm(ADD, RCX, 4);
+        e.movsxd(RDX, RCX);
+        e.mov64_m_r(RBX, kNpc, RDX);
+    }
+    if (any_before || any_finish) {
+        e.bind(common_finish);
+        e.alu_m_r(ADD, R15, kInstrs, RAX);
+        e.alu_r_r(ADD, RAX, R14);
+        e.jmp_to(epilogue_);
     }
     if (e.overflow()) return nullptr;
     const uint8_t* body = code_ + code_used_;
