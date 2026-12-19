@@ -1,13 +1,14 @@
 #pragma once
 // Pandora: console N64 atras do contrato ICore. CPU (VR4300), RSP, barramento,
 // RDRAM e as interfaces do RCP (MI, VI, AI, PI, RI, SI, SP e os registros do
-// DP), mais o PIF com joybus. O RDP vem na proxima etapa.
+// DP), RDP de referencia em software e o PIF com joybus.
 #include <cstdio>
 #include <type_traits>
 #include <vector>
 
 #include "core_interface/icore.hpp"
 #include "cpu.hpp"
+#include "rdp.hpp"
 #include "rsp.hpp"
 
 namespace playtendo::pandora {
@@ -77,6 +78,7 @@ public:
     // Ferramentas e testes.
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
     void set_rsp_trace(std::FILE* out) { rsp_.set_trace(out); }
+    void set_rdp_trace(std::FILE* out) { rdp_.set_trace(out); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }
@@ -123,6 +125,7 @@ private:
 
     Cpu cpu_;
     Rsp rsp_;
+    Rdp rdp_;
     std::vector<uint8_t> rom_;
     std::vector<uint8_t> rdram_;
     std::vector<uint8_t> pif_rom_;
