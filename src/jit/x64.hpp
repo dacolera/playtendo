@@ -17,9 +17,19 @@ enum Alu : uint8_t { ADD = 0, OR = 1, AND = 4, SUB = 5, XOR = 6, CMP = 7 };
 
 enum Shift : uint8_t { ROL = 0, ROR = 1, SHL = 4, SHR = 5, SAR = 7 };
 
+// Rotulo: as primeiras referencias ficam no proprio objeto (sem alocar), o
+// resto num vetor.
 struct Label {
     int32_t pos = -1;
-    std::vector<int32_t> fixups;  // posicoes de rel32 a corrigir
+    uint32_t n = 0;  // referencias pendentes
+    int32_t inl[4];
+    std::vector<int32_t> more;
+    bool pending() const { return n != 0; }
+    void add(int32_t at) {
+        if (n < 4) inl[n] = at;
+        else more.push_back(at);
+        ++n;
+    }
 };
 
 class Emitter {
@@ -35,8 +45,14 @@ public:
         else overflow_ = true;
         ++pos_;
     }
-    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) byte(uint8_t(v >> (8 * i))); }
-    void u64(uint64_t v) { for (int i = 0; i < 8; ++i) byte(uint8_t(v >> (8 * i))); }
+    // Little-endian, como o x86 le.
+    void u32(uint32_t v) { raw(&v, 4); }
+    void u64(uint64_t v) { raw(&v, 8); }
+    void raw(const void* p, size_t k) {
+        if (pos_ + k <= cap_) std::memcpy(buf_ + pos_, p, k);
+        else overflow_ = true;
+        pos_ += k;
+    }
 
     // ---- prefixos e ModRM
     void rex(bool w, int reg, int index, int base, bool force = false) {
@@ -205,8 +221,10 @@ public:
 
     void bind(Label& l) {
         l.pos = int32_t(pos_);
-        for (int32_t f : l.fixups) patch(f, l.pos);
-        l.fixups.clear();
+        for (uint32_t k = 0; k < l.n && k < 4; ++k) patch(l.inl[k], l.pos);
+        for (int32_t f : l.more) patch(f, l.pos);
+        l.more.clear();
+        l.n = 0;
     }
     void jmp(Label& l) { byte(0xE9); ref(l); }
     void jcc(Cond c, Label& l) { byte(0x0F); byte(uint8_t(0x80 + c)); ref(l); }
@@ -220,7 +238,7 @@ private:
         const int32_t at = int32_t(pos_);
         u32(0);
         if (l.pos >= 0) patch(at, l.pos);
-        else l.fixups.push_back(at);
+        else l.add(at);
     }
     void patch(int32_t at, int32_t target) {
         if (size_t(at) + 4 > cap_) return;
