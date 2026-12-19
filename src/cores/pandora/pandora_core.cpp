@@ -593,6 +593,7 @@ void PandoraCore::si_dma(bool to_pif) {
         for (int i = 0; i < 64; ++i) pif_ram_[i] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
         joybus();
     } else {
+        if (pif_ram_[63] & 0x02) cic_challenge();
         for (int i = 0; i < 64; ++i)
             if (dram + i < rdram_.size()) rdram_[dram + i] = pif_ram_[i];
         cpu_.invalidate_ram(dram, 64);
@@ -634,6 +635,64 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
 }
 
 // ---------------------------------------------------------------- PIF
+
+// Comando 0x02 do PIF: os 15 bytes em 0x30..0x3E vao ao CIC como 30 nibbles
+// (o alto de cada byte primeiro) e a resposta volta no mesmo lugar. So o
+// 6105 (e o 7105) responde de verdade; os outros devolvem o desafio com os
+// bits invertidos. O PIF desliga o bit do comando ao terminar.
+//
+// O algoritmo do 6105 vem do UltraCIC_C (https://github.com/jago85/UltraCIC_C),
+// reimplementacao do CIC por Jan Goldacker, sob a licenca MIT:
+//
+//   Copyright (c) 2019 Jan Goldacker
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a
+//   copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit
+//   persons to whom the Software is furnished to do so, subject to the
+//   following conditions:
+//
+//   The above copyright notice and this permission notice shall be included
+//   in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+//   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+//   NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+//   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+//   USE OR OTHER DEALINGS IN THE SOFTWARE.
+void PandoraCore::cic_challenge() {
+    uint8_t n[30];
+    for (int i = 0; i < 15; ++i) {
+        n[2 * i] = pif_ram_[0x30 + i] >> 4;
+        n[2 * i + 1] = pif_ram_[0x30 + i] & 0xF;
+    }
+    if (cic_ == Cic::C6105) {
+        // Cada nibble sai de uma conta de 4 bits encadeada pelo acumulador e
+        // pelo vai-um da anterior.
+        unsigned acc = 5, carry = 1;
+        for (uint8_t& x : n) {
+            if (!(x & 1)) acc += 8;
+            if (!(acc & 2)) acc += 4;
+            acc = (acc + x) & 0xF;
+            x = uint8_t(acc);
+            if (!carry) acc += 7;
+            acc = (acc + x) & 0xF;
+            acc += x + carry;
+            carry = acc >= 0x10;
+            acc &= 0xF;
+            acc = ~acc & 0xF;
+            x = uint8_t(acc);
+        }
+    } else {
+        for (uint8_t& x : n) x = ~x & 0xF;
+    }
+    for (int i = 0; i < 15; ++i) pif_ram_[0x30 + i] = uint8_t((n[2 * i] << 4) | n[2 * i + 1]);
+    pif_ram_[63] &= ~0x02;
+}
 
 
 void PandoraCore::joybus() {
