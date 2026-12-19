@@ -3,6 +3,7 @@
 //   --png ARQ    grava a imagem do VI no fim
 //   --fb WxH ARQ grava o framebuffer cru (a partir de VI_ORIGIN, 16 ou 32 bits)
 //   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
+//   --rdp-trace imprime cada comando do RDP (stderr)
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
 //   --hash       imprime o CRC32 da imagem do VI no fim
@@ -37,10 +38,11 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--regs]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--regs]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
+    bool rdp_trace = false;
     std::string png, fb_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     bool regs = false, hash = false;
@@ -61,6 +63,7 @@ int main(int argc, char** argv) {
             trace_count = c == std::string::npos ? 1000 : std::strtoull(d.c_str() + c + 1, nullptr, 10);
         } else if (a == "--regs") regs = true;
         else if (a == "--hash") hash = true;
+        else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--rdram" && i + 1 < argc) rdram_mb = uint32_t(std::strtoul(argv[++i], nullptr, 10));
     }
     std::ifstream f(argv[1], std::ios::binary);
@@ -72,6 +75,7 @@ int main(int argc, char** argv) {
     PandoraCore core;
     core.set_rdram_size(rdram_mb << 20);
     if (trace_count) core.set_trace(stderr, trace_from, trace_count);
+    if (rdp_trace) core.set_rdp_trace(stderr);
     if (!core.load_rom(rom)) {
         std::fprintf(stderr, "ROM invalida\n");
         return 3;

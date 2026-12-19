@@ -107,6 +107,8 @@ void PandoraCore::power_on() {
     si_ = SiRegs{};
     sp_ = SpRegs{};
     dp_ = DpRegs{};
+    rdp_.bind(rdram_.data(), uint32_t(rdram_.size()), spmem_);
+    rdp_.power_on();
     ri_ = RiRegs{};
     sys_ = SysState{};
     sys_.next_line = vi_line_cycles();
@@ -659,9 +661,19 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     }
     if (a < 0x04200000) {
         switch (a & 0x1F) {
-        case 0x00: dp_.start = dp_.current = v & 0xFFFFF8; break;
-        case 0x04: dp_.end = v & 0xFFFFF8; dp_.current = dp_.end; break;  // RDP na proxima etapa
-        case 0x0C: break;
+        case 0x00: rdp_.write_start(dp_, v); break;
+        case 0x04: if (rdp_.write_end(dp_, v)) raise(kIntDp); break;
+        case 0x0C: {
+            uint32_t& st = dp_.status;
+            if (v & 0x001) st &= ~0x001u;  // XBUS
+            if (v & 0x002) st |= 0x001u;
+            if (v & 0x004) st &= ~0x002u;  // freeze
+            if (v & 0x008) st |= 0x002u;
+            if (v & 0x010) st &= ~0x004u;  // flush
+            if (v & 0x020) st |= 0x004u;
+            if (v & 0x200) dp_.clock = 0;
+            break;
+        }
         }
         return;
     }
@@ -785,7 +797,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + sizeof spmem_ + sizeof pif_ram_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -795,6 +807,7 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     auto put = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
     put(&cpu_.s, sizeof(CpuState));
     put(&rsp_.s, sizeof(RspState));
+    put(&rdp_.s, sizeof(RdpState));
     put(rdram_.data(), rdram_.size());
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
@@ -811,6 +824,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     auto get = [&](void* dst, size_t n) { std::memcpy(dst, p, n); p += n; };
     get(&cpu_.s, sizeof(CpuState));
     get(&rsp_.s, sizeof(RspState));
+    get(&rdp_.s, sizeof(RdpState));
     get(rdram_.data(), rdram_.size());
     get(spmem_, sizeof spmem_);
     get(pif_ram_, sizeof pif_ram_);

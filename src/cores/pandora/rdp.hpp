@@ -1,0 +1,95 @@
+#pragma once
+// RDP (Reality Display Processor) do Pandora: rasterizador de referencia em
+// software. Le a lista de comandos (RDRAM ou DMEM via XBUS) e desenha na RDRAM
+// pixel a pixel: caminhante de arestas com 4 subscanlines, coeficientes de
+// shade/textura/Z, TMEM de 4 KB, combiner, blender, Z-buffer e dither.
+#include <cstdint>
+#include <cstdio>
+#include <type_traits>
+
+namespace playtendo::pandora {
+
+struct RdpTile {
+    uint32_t format = 0, size = 0, line = 0, tmem = 0, palette = 0;
+    uint32_t ct = 0, mt = 0, mask_t = 0, shift_t = 0;
+    uint32_t cs = 0, ms = 0, mask_s = 0, shift_s = 0;
+    uint32_t sl = 0, tl = 0, sh = 0, th = 0;
+    uint32_t pad_ = 0;
+};
+
+struct RdpState {
+    uint64_t other_modes = 0, combine = 0;
+    uint64_t cmd[44] = {};          // comando em montagem (pode cruzar DP_END)
+    uint32_t cmd_len = 0, start_pending = 0;
+    uint32_t fill_color = 0, fog_color = 0, blend_color = 0, prim_color = 0, env_color = 0;
+    uint32_t prim_lod_frac = 0, prim_z = 0, prim_dz = 0;
+    uint32_t key_r = 0, key_g = 0, key_b = 0;
+    uint32_t k[6] = {};
+    uint32_t ci_format = 0, ci_size = 0, ci_width = 0, ci_addr = 0;
+    uint32_t ti_format = 0, ti_size = 0, ti_width = 0, ti_addr = 0;
+    uint32_t zi_addr = 0;
+    uint32_t sc_xh = 0, sc_yh = 0, sc_xl = 0, sc_yl = 0, sc_field = 0, sc_odd = 0;
+    uint32_t noise = 1;
+    uint32_t pad_ = 0;
+    int32_t comb[4] = {};  // saida do combiner do pixel anterior (entrada COMBINED no modo 1 ciclo)
+    RdpTile tile[8];
+    uint8_t tmem[4096] = {};
+};
+static_assert(std::has_unique_object_representations_v<RdpState>);
+
+struct DpRegs;
+
+class Rdp {
+public:
+    void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem) { rdram_ = rdram; rdram_size_ = rdram_size; dmem_ = dmem; }
+    void power_on() { s = RdpState{}; }
+    // Escrita de DP_START/DP_END; devolve true se um SYNC_FULL pediu interrupcao.
+    void write_start(DpRegs& r, uint32_t v);
+    bool write_end(DpRegs& r, uint32_t v);
+    void set_trace(std::FILE* f) { trace_ = f; }
+
+    RdpState s;
+
+private:
+    struct Color { int32_t r, g, b, a; };
+    struct Pixel {
+        Color shade;
+        int32_t s, t, w;   // coordenadas de textura em s10.5 (ja divididas por w)
+        uint32_t z;        // 18 bits
+        int32_t dzpix;
+    };
+
+    bool execute(const uint64_t* w, uint32_t op);
+    void triangle(const uint64_t* w, bool shade, bool tex, bool zbuf);
+    void rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_t* w, bool flip);
+    void span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+    void fill_pixel(int x, int y);
+    void copy_pixel(int x, int y, int32_t s, int32_t t, uint32_t tile);
+
+    void load_tile(const uint64_t w);
+    void load_block(const uint64_t w);
+    void load_tlut(const uint64_t w);
+
+    Color texel(uint32_t tile, int32_t s, int32_t t, bool* alpha_bit = nullptr);
+    Color sample(uint32_t tile, int32_t s105, int32_t t105);
+    uint32_t raw_texel(const RdpTile& tl, int32_t s, int32_t t);
+    int32_t tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac);
+    int32_t wrap(const RdpTile& tl, int32_t c, bool is_t);
+
+    uint32_t rand9();
+
+    uint8_t rd8(uint32_t a) const { a &= 0xFFFFFF; return a < rdram_size_ ? rdram_[a] : 0; }
+    uint16_t rd16(uint32_t a) const { return uint16_t((rd8(a) << 8) | rd8(a + 1)); }
+    uint32_t rd32(uint32_t a) const { return (uint32_t(rd16(a)) << 16) | rd16(a + 2); }
+    uint64_t rd64(uint32_t a) const { return (uint64_t(rd32(a)) << 32) | rd32(a + 4); }
+    void wr8(uint32_t a, uint8_t v) { a &= 0xFFFFFF; if (a < rdram_size_) rdram_[a] = v; }
+    void wr16(uint32_t a, uint16_t v) { wr8(a, uint8_t(v >> 8)); wr8(a + 1, uint8_t(v)); }
+    void wr32(uint32_t a, uint32_t v) { wr16(a, uint16_t(v >> 16)); wr16(a + 2, uint16_t(v)); }
+
+    uint8_t* rdram_ = nullptr;
+    uint32_t rdram_size_ = 0;
+    const uint8_t* dmem_ = nullptr;
+    std::FILE* trace_ = nullptr;
+};
+
+} // namespace playtendo::pandora

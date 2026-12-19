@@ -1,0 +1,784 @@
+#include "rdp.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+
+#include "pandora_core.hpp"
+
+namespace playtendo::pandora {
+namespace {
+
+inline int32_t sext(uint32_t v, int bits) { return int32_t(v << (32 - bits)) >> (32 - bits); }
+inline uint32_t bits(uint64_t w, int lo, int n) { return uint32_t(w >> lo) & ((1u << n) - 1); }
+
+// Saturacao de 9 bits do RCP: 0x100-0x17F estourou para cima, 0x180-0x1FF
+// e negativo.
+inline int32_t clamp9(int32_t v) {
+    v &= 0x1FF;
+    if (v & 0x100) return (v & 0x80) ? 0 : 255;
+    return v;
+}
+
+// Matrizes de dither da documentacao do RDP (quadrado magico e Bayer 4x4).
+constexpr uint8_t kMagic[16] = {0, 6, 1, 7, 4, 2, 5, 3, 1, 7, 0, 6, 5, 3, 4, 2};
+constexpr uint8_t kBayer[16] = {0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2};
+
+// Compressao do Z de 18 bits para 14 (expoente de 3 bits + mantissa de 11).
+struct ZFormat { uint32_t base, shift; };
+constexpr ZFormat kZ[8] = {{0x00000, 6}, {0x20000, 5}, {0x30000, 4}, {0x38000, 3},
+                           {0x3C000, 2}, {0x3E000, 1}, {0x3F000, 0}, {0x3F800, 0}};
+
+uint32_t z_compress(uint32_t z) {
+    int e = 0;
+    while (e < 7 && z >= kZ[e + 1].base) ++e;
+    return (uint32_t(e) << 11) | (((z - kZ[e].base) >> kZ[e].shift) & 0x7FF);
+}
+
+uint32_t z_decompress(uint32_t c) {
+    const uint32_t e = (c >> 11) & 7;
+    return kZ[e].base + ((c & 0x7FF) << kZ[e].shift);
+}
+
+// Posicoes horizontais das duas amostras de cobertura em cada subscanline
+// (oitavos de pixel).
+constexpr int kCvgX[4][2] = {{0, 4}, {2, 6}, {0, 4}, {2, 6}};
+
+uint32_t cmd_words(uint32_t op) {
+    if (op >= 0x08 && op <= 0x0F) return 4 + ((op & 4) ? 8 : 0) + ((op & 2) ? 8 : 0) + ((op & 1) ? 2 : 0);
+    if (op == 0x24 || op == 0x25) return 2;
+    return 1;
+}
+
+} // namespace
+
+uint32_t Rdp::rand9() {
+    s.noise = s.noise * 1103515245u + 12345u;
+    return (s.noise >> 16) & 0x1FF;
+}
+
+// ---------------------------------------------------------------- lista de comandos
+
+void Rdp::write_start(DpRegs& r, uint32_t v) {
+    r.start = v & 0xFFFFF8;
+    s.start_pending = 1;
+    r.status |= 0x400;
+}
+
+bool Rdp::write_end(DpRegs& r, uint32_t v) {
+    r.end = v & 0xFFFFF8;
+    if (s.start_pending) {
+        r.current = r.start;
+        s.start_pending = 0;
+        s.cmd_len = 0;
+        r.status &= ~0x400u;
+    }
+    if (r.status & 2) return false;  // congelado
+    bool irq = false;
+    const bool xbus = r.status & 1;
+    while (r.current < r.end) {
+        const uint32_t a = r.current;
+        uint64_t w;
+        if (xbus) {
+            w = 0;
+            for (int i = 0; i < 8; ++i) w = (w << 8) | dmem_[(a + uint32_t(i)) & 0xFFF];
+        } else {
+            w = rd64(a);
+        }
+        r.current += 8;
+        s.cmd[s.cmd_len++] = w;
+        const uint32_t op = uint32_t(s.cmd[0] >> 56) & 0x3F;
+        if (s.cmd_len >= cmd_words(op)) {
+            irq |= execute(s.cmd, op);
+            s.cmd_len = 0;
+        }
+    }
+    r.status |= 0x80;            // buffer de comandos pronto
+    r.status &= ~0x170u;         // pipe, cmd e tmem livres
+    return irq;
+}
+
+bool Rdp::execute(const uint64_t* w, uint32_t op) {
+    const uint64_t w0 = w[0];
+    if (trace_) std::fprintf(trace_, "RDP %02X %016llX\n", op, static_cast<unsigned long long>(w0));
+    switch (op) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+        triangle(w, op & 4, op & 2, op & 1);
+        break;
+    case 0x24: case 0x25:
+        rectangle(int(bits(w0, 12, 12)), int(bits(w0, 0, 12)), int(bits(w0, 44, 12)), int(bits(w0, 32, 12)), true, w, op == 0x25);
+        break;
+    case 0x29: return true;  // SYNC_FULL
+    // Chave: guardada como (largura << 16) | (centro << 8) | escala.
+    case 0x2A: s.key_g = (bits(w0, 48, 12) << 16) | bits(w0, 16, 16); s.key_b = (bits(w0, 36, 12) << 16) | bits(w0, 0, 16); break;
+    case 0x2B: s.key_r = bits(w0, 0, 28); break;
+    case 0x2C:
+        s.k[0] = bits(w0, 45, 9); s.k[1] = bits(w0, 36, 9); s.k[2] = bits(w0, 27, 9);
+        s.k[3] = bits(w0, 18, 9); s.k[4] = bits(w0, 9, 9); s.k[5] = bits(w0, 0, 9);
+        break;
+    case 0x2D:
+        s.sc_xh = bits(w0, 44, 12); s.sc_yh = bits(w0, 32, 12);
+        s.sc_field = bits(w0, 25, 1); s.sc_odd = bits(w0, 24, 1);
+        s.sc_xl = bits(w0, 12, 12); s.sc_yl = bits(w0, 0, 12);
+        break;
+    case 0x2E: s.prim_z = bits(w0, 16, 16); s.prim_dz = bits(w0, 0, 16); break;
+    case 0x2F: s.other_modes = w0 & 0x00FFFFFFFFFFFFFFull; break;
+    case 0x30: load_tlut(w0); break;
+    case 0x32: {
+        RdpTile& t = s.tile[bits(w0, 24, 3)];
+        t.sl = bits(w0, 44, 12); t.tl = bits(w0, 32, 12); t.sh = bits(w0, 12, 12); t.th = bits(w0, 0, 12);
+        break;
+    }
+    case 0x33: load_block(w0); break;
+    case 0x34: load_tile(w0); break;
+    case 0x35: {
+        RdpTile& t = s.tile[bits(w0, 24, 3)];
+        t.format = bits(w0, 53, 3); t.size = bits(w0, 51, 2); t.line = bits(w0, 41, 9); t.tmem = bits(w0, 32, 9);
+        t.palette = bits(w0, 20, 4); t.ct = bits(w0, 19, 1); t.mt = bits(w0, 18, 1);
+        t.mask_t = bits(w0, 14, 4); t.shift_t = bits(w0, 10, 4); t.cs = bits(w0, 9, 1); t.ms = bits(w0, 8, 1);
+        t.mask_s = bits(w0, 4, 4); t.shift_s = bits(w0, 0, 4);
+        break;
+    }
+    case 0x36:
+        rectangle(int(bits(w0, 12, 12)), int(bits(w0, 0, 12)), int(bits(w0, 44, 12)), int(bits(w0, 32, 12)), false, w, false);
+        break;
+    case 0x37: s.fill_color = uint32_t(w0); break;
+    case 0x38: s.fog_color = uint32_t(w0); break;
+    case 0x39: s.blend_color = uint32_t(w0); break;
+    case 0x3A: s.prim_color = uint32_t(w0); s.prim_lod_frac = bits(w0, 32, 8); break;
+    case 0x3B: s.env_color = uint32_t(w0); break;
+    case 0x3C: s.combine = w0 & 0x00FFFFFFFFFFFFFFull; break;
+    case 0x3D: s.ti_format = bits(w0, 53, 3); s.ti_size = bits(w0, 51, 2); s.ti_width = bits(w0, 32, 10) + 1; s.ti_addr = bits(w0, 0, 26); break;
+    case 0x3E: s.zi_addr = bits(w0, 0, 26); break;
+    case 0x3F: s.ci_format = bits(w0, 53, 3); s.ci_size = bits(w0, 51, 2); s.ci_width = bits(w0, 32, 10) + 1; s.ci_addr = bits(w0, 0, 26); break;
+    default: break;  // syncs e NOPs
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- TMEM
+
+void Rdp::load_tile(const uint64_t w) {
+    RdpTile& t = s.tile[bits(w, 24, 3)];
+    t.sl = bits(w, 44, 12); t.tl = bits(w, 32, 12); t.sh = bits(w, 12, 12); t.th = bits(w, 0, 12);
+    const int s0 = int(t.sl >> 2), t0 = int(t.tl >> 2), s1 = int(t.sh >> 2), t1 = int(t.th >> 2);
+    const uint32_t base = t.tmem * 8, stride = t.line * 8;
+    for (int y = t0; y <= t1; ++y) {
+        const uint32_t row = base + uint32_t(y - t0) * stride;
+        const uint32_t swap = ((y - t0) & 1) ? 4 : 0;
+        for (int x = s0; x <= s1; ++x) {
+            const uint32_t i = uint32_t(x - s0);
+            switch (s.ti_size) {
+            case 0: case 1: {  // 4 e 8 bits sao copiados como bytes
+                if (s.ti_size == 0 && (i & 1)) break;
+                const uint32_t src = s.ti_addr + (uint32_t(y) * s.ti_width + uint32_t(x)) / (s.ti_size == 0 ? 2 : 1);
+                const uint32_t dst = (row + (s.ti_size == 0 ? i / 2 : i)) ^ swap;
+                s.tmem[dst & 0xFFF] = rd8(src);
+                break;
+            }
+            case 2: {
+                const uint32_t src = s.ti_addr + (uint32_t(y) * s.ti_width + uint32_t(x)) * 2;
+                const uint32_t dst = (row + i * 2) ^ swap;
+                s.tmem[dst & 0xFFF] = rd8(src);
+                s.tmem[(dst + 1) & 0xFFF] = rd8(src + 1);
+                break;
+            }
+            default: {  // 32 bits: RG na metade baixa, BA na alta
+                const uint32_t src = s.ti_addr + (uint32_t(y) * s.ti_width + uint32_t(x)) * 4;
+                const uint32_t dst = ((row + i * 2) ^ swap) & 0x7FF;
+                s.tmem[dst] = rd8(src);
+                s.tmem[dst + 1] = rd8(src + 1);
+                s.tmem[dst | 0x800] = rd8(src + 2);
+                s.tmem[(dst + 1) | 0x800] = rd8(src + 3);
+                break;
+            }
+            }
+        }
+    }
+}
+
+void Rdp::load_block(const uint64_t w) {
+    RdpTile& t = s.tile[bits(w, 24, 3)];
+    const uint32_t sl = bits(w, 44, 12), tl = bits(w, 32, 12), sh = bits(w, 12, 12), dxt = bits(w, 0, 12);
+    t.sl = sl; t.tl = tl; t.sh = sh; t.th = dxt;
+    const uint32_t bpp_shift = s.ti_size;  // 0=4b .. 3=32b, em potencias de meio byte
+    const uint32_t texels = sh - sl + 1;
+    const uint32_t bytes = (texels << bpp_shift) / 2;
+    const uint32_t words = (bytes + 7) / 8;
+    uint32_t src = s.ti_addr + ((tl * s.ti_width + sl) << bpp_shift) / 2;
+    const uint32_t base = t.tmem * 8;
+    uint32_t tcount = 0;
+    for (uint32_t i = 0; i < words; ++i, src += 8) {
+        const uint32_t swap = ((tcount >> 11) & 1) ? 4 : 0;
+        tcount += dxt;
+        if (s.ti_size == 3) {
+            const uint32_t dst = base + i * 4;
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t d = ((dst + k * 2) ^ swap) & 0x7FF;
+                s.tmem[d] = rd8(src + k * 4);
+                s.tmem[d + 1] = rd8(src + k * 4 + 1);
+                s.tmem[d | 0x800] = rd8(src + k * 4 + 2);
+                s.tmem[(d + 1) | 0x800] = rd8(src + k * 4 + 3);
+            }
+        } else {
+            for (uint32_t k = 0; k < 8; ++k) s.tmem[((base + i * 8 + k) ^ swap) & 0xFFF] = rd8(src + k);
+        }
+    }
+}
+
+void Rdp::load_tlut(const uint64_t w) {
+    RdpTile& t = s.tile[bits(w, 24, 3)];
+    t.sl = bits(w, 44, 12); t.tl = bits(w, 32, 12); t.sh = bits(w, 12, 12); t.th = bits(w, 0, 12);
+    const uint32_t s0 = t.sl >> 2, s1 = t.sh >> 2, row = t.tl >> 2;
+    // Cada entrada de 16 bits e gravada quatro vezes, uma por banco.
+    for (uint32_t i = s0; i <= s1; ++i) {
+        const uint16_t v = rd16(s.ti_addr + (row * s.ti_width + i) * 2);
+        const uint32_t dst = t.tmem * 8 + (i - s0) * 8;
+        for (uint32_t k = 0; k < 4; ++k) {
+            s.tmem[(dst + k * 2) & 0xFFF] = uint8_t(v >> 8);
+            s.tmem[(dst + k * 2 + 1) & 0xFFF] = uint8_t(v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- texturas
+
+int32_t Rdp::wrap(const RdpTile& tl, int32_t c, bool is_t) {
+    const uint32_t mask = is_t ? tl.mask_t : tl.mask_s;
+    const uint32_t mirror = is_t ? tl.mt : tl.ms;
+    if (!mask) return c;
+    const int32_t m = (1 << std::min<uint32_t>(mask, 10)) - 1;
+    if (mirror && (c & (m + 1))) c = ~c;
+    return c & m;
+}
+
+// Coordenada s10.5 -> texel inteiro: shift, subtracao do canto do tile,
+// clamp. Devolve a fracao de 5 bits em frac.
+int32_t Rdp::tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac) {
+    const uint32_t shift = is_t ? tl.shift_t : tl.shift_s;
+    if (shift >= 1 && shift <= 10) c >>= shift;
+    else if (shift >= 11) c = int32_t(uint32_t(c) << (16 - shift));
+    c = sext(uint32_t(c), 16);
+    const int32_t lo = int32_t(is_t ? tl.tl : tl.sl), hi = int32_t(is_t ? tl.th : tl.sh);
+    c -= lo << 3;
+    const uint32_t mask = is_t ? tl.mask_t : tl.mask_s;
+    const bool clamp = (is_t ? tl.ct : tl.cs) || !mask;
+    if (clamp) {
+        const int32_t cmax = (hi - lo) << 3;
+        if (c < 0) c = 0;
+        else if (c > cmax) c = cmax;
+    }
+    *frac = c & 31;
+    return c >> 5;
+}
+
+uint32_t Rdp::raw_texel(const RdpTile& tl, int32_t x, int32_t y) {
+    const bool tlut = (s.other_modes >> 47) & 1;
+    const uint32_t base = tl.tmem * 8 + uint32_t(y) * tl.line * 8;
+    const uint32_t swap = (y & 1) ? 4 : 0;
+    const uint32_t amask = tlut ? 0x7FF : 0xFFF;
+    switch (tl.size) {
+    case 0: {
+        const uint8_t b = s.tmem[((base + uint32_t(x) / 2) ^ swap) & amask];
+        return (x & 1) ? (b & 0xF) : (b >> 4);
+    }
+    case 1: return s.tmem[((base + uint32_t(x)) ^ swap) & amask];
+    case 2: {
+        const uint32_t a = ((base + uint32_t(x) * 2) ^ swap) & amask;
+        return (uint32_t(s.tmem[a]) << 8) | s.tmem[(a + 1) & 0xFFF];
+    }
+    default: {
+        const uint32_t a = ((base + uint32_t(x) * 2) ^ swap) & 0x7FF;
+        return (uint32_t(s.tmem[a]) << 24) | (uint32_t(s.tmem[a + 1]) << 16) | (uint32_t(s.tmem[a | 0x800]) << 8) | s.tmem[(a + 1) | 0x800];
+    }
+    }
+}
+
+Rdp::Color Rdp::texel(uint32_t tile, int32_t x, int32_t y, bool* alpha_bit) {
+    const RdpTile& tl = s.tile[tile & 7];
+    x = wrap(tl, x, false);
+    y = wrap(tl, y, true);
+    uint32_t v = raw_texel(tl, x, y);
+    const bool tlut = (s.other_modes >> 47) & 1;
+    Color c{};
+    if (tlut && tl.size <= 1) {
+        const uint32_t idx = tl.size == 0 ? ((tl.palette << 4) | v) : v;
+        const uint32_t a = 0x800 + idx * 8;
+        const uint32_t e = (uint32_t(s.tmem[a & 0xFFF]) << 8) | s.tmem[(a + 1) & 0xFFF];
+        if (alpha_bit) *alpha_bit = e & 1;
+        if ((s.other_modes >> 46) & 1) {  // IA16
+            c.r = c.g = c.b = int32_t(e >> 8);
+            c.a = int32_t(e & 0xFF);
+        } else {
+            const uint32_t r = (e >> 11) & 31, g = (e >> 6) & 31, b = (e >> 1) & 31;
+            c = {int32_t((r << 3) | (r >> 2)), int32_t((g << 3) | (g >> 2)), int32_t((b << 3) | (b >> 2)), (e & 1) ? 255 : 0};
+        }
+        return c;
+    }
+    switch (tl.size) {
+    case 0:
+        if (tl.format == 3) {  // IA4
+            const uint32_t i = v >> 1;
+            c.r = c.g = c.b = int32_t((i << 5) | (i << 2) | (i >> 1));
+            c.a = (v & 1) ? 255 : 0;
+        } else {
+            c.r = c.g = c.b = c.a = int32_t(v * 0x11);
+        }
+        break;
+    case 1:
+        if (tl.format == 3) {  // IA8
+            c.r = c.g = c.b = int32_t((v >> 4) * 0x11);
+            c.a = int32_t((v & 0xF) * 0x11);
+        } else {
+            c.r = c.g = c.b = c.a = int32_t(v);
+        }
+        break;
+    case 2:
+        if (tl.format == 0) {
+            const uint32_t r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
+            c = {int32_t((r << 3) | (r >> 2)), int32_t((g << 3) | (g >> 2)), int32_t((b << 3) | (b >> 2)), (v & 1) ? 255 : 0};
+        } else if (tl.format == 1) {  // YUV: entrega os componentes para o conversor
+            c = {int32_t(v >> 8), int32_t(v >> 8), int32_t(v >> 8), int32_t(v & 0xFF)};
+        } else {
+            c.r = c.g = c.b = int32_t(v >> 8);
+            c.a = int32_t(v & 0xFF);
+        }
+        if (alpha_bit) *alpha_bit = v & 1;
+        break;
+    default:
+        c = {int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)};
+        break;
+    }
+    return c;
+}
+
+Rdp::Color Rdp::sample(uint32_t tile, int32_t s105, int32_t t105) {
+    const RdpTile& tl = s.tile[tile & 7];
+    int32_t fs, ft;
+    const int32_t x = tex_coord(tl, s105, false, &fs);
+    const int32_t y = tex_coord(tl, t105, true, &ft);
+    if (!((s.other_modes >> 45) & 1)) return texel(tile, x, y);  // amostra pontual
+    // Filtro de tres pontos do RDP.
+    const Color t0 = texel(tile, x, y), t1 = texel(tile, x + 1, y), t2 = texel(tile, x, y + 1), t3 = texel(tile, x + 1, y + 1);
+    Color c;
+    auto lerp3 = [&](int32_t a, int32_t b, int32_t d, int32_t e) {
+        if (fs + ft < 32) return a + ((fs * (b - a) + ft * (d - a) + 16) >> 5);
+        return e + (((32 - fs) * (d - e) + (32 - ft) * (b - e) + 16) >> 5);
+    };
+    c.r = lerp3(t0.r, t1.r, t2.r, t3.r);
+    c.g = lerp3(t0.g, t1.g, t2.g, t3.g);
+    c.b = lerp3(t0.b, t1.b, t2.b, t3.b);
+    c.a = lerp3(t0.a, t1.a, t2.a, t3.a);
+    return c;
+}
+
+// ---------------------------------------------------------------- pixels
+
+void Rdp::fill_pixel(int x, int y) {
+    const uint32_t a = s.ci_addr + uint32_t(y) * s.ci_width * (s.ci_size == 3 ? 4 : s.ci_size == 2 ? 2 : 1);
+    switch (s.ci_size) {
+    case 3: wr32(a + uint32_t(x) * 4, s.fill_color); break;
+    case 2: wr16(a + uint32_t(x) * 2, uint16_t((x & 1) ? s.fill_color : s.fill_color >> 16)); break;
+    default: wr8(a + uint32_t(x), uint8_t(s.fill_color >> (24 - 8 * (x & 3)))); break;
+    }
+}
+
+void Rdp::copy_pixel(int x, int y, int32_t s105, int32_t t105, uint32_t tile) {
+    const RdpTile& tl = s.tile[tile & 7];
+    int32_t fs, ft;
+    const int32_t tx = wrap(tl, tex_coord(tl, s105, false, &fs), false);
+    const int32_t ty = wrap(tl, tex_coord(tl, t105, true, &ft), true);
+    uint32_t v = raw_texel(tl, tx, ty);
+    const bool tlut = (s.other_modes >> 47) & 1;
+    if (tlut && tl.size <= 1) {
+        const uint32_t idx = tl.size == 0 ? ((tl.palette << 4) | v) : v;
+        const uint32_t a = 0x800 + idx * 8;
+        v = (uint32_t(s.tmem[a & 0xFFF]) << 8) | s.tmem[(a + 1) & 0xFFF];
+    } else if (tl.size == 0) {
+        v = v * 0x11;
+    }
+    const bool alpha_cmp = s.other_modes & 1;
+    if (s.ci_size == 2) {
+        if (tl.size <= 1 && !tlut) v = (v << 8) | v;
+        if (alpha_cmp && !(v & 1)) return;
+        wr16(s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 2, uint16_t(v));
+    } else if (s.ci_size == 1) {
+        // Em 8 bits a copia grava o byte alto do valor de 16 bits da TLUT.
+        wr8(s.ci_addr + uint32_t(y) * s.ci_width + uint32_t(x), uint8_t(tlut && tl.size <= 1 ? v >> 8 : v));
+    } else if (s.ci_size == 3) {
+        wr32(s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 4, v);
+    }
+}
+
+void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+    const uint64_t om = s.other_modes;
+    const bool two = ((om >> 52) & 3) == 1;
+    const bool aa = (om >> 3) & 1;
+    if (!aa) cvg = 8;
+
+    auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
+    const Color prim = unpack(s.prim_color), env = unpack(s.env_color);
+    const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
+
+    Color tex0{}, tex1{};
+    if (tile != ~0u) {
+        tex0 = sample(tile, p.s, p.t);
+        tex1 = two ? sample((tile + 1) & 7, p.s, p.t) : tex0;
+    }
+    const Color shade = p.shade;
+    const int32_t noise = int32_t(rand9() & 0xFF);
+    const int32_t lod_frac = ((om >> 48) & 1) ? 0 : 255;  // sem LOD a fracao fica no maximo
+    const int32_t prim_lod = int32_t(s.prim_lod_frac);
+
+    // Combiner: (A - B) * C + D em cada canal.
+    const uint64_t cb = s.combine;
+    Color combined{s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
+    auto run_cycle = [&](int cyc) {
+        const uint32_t sa = cyc ? bits(cb, 37, 4) : bits(cb, 52, 4);
+        const uint32_t sb = cyc ? bits(cb, 24, 4) : bits(cb, 28, 4);
+        const uint32_t mu = cyc ? bits(cb, 32, 5) : bits(cb, 47, 5);
+        const uint32_t ad = cyc ? bits(cb, 6, 3) : bits(cb, 15, 3);
+        const uint32_t saa = cyc ? bits(cb, 21, 3) : bits(cb, 44, 3);
+        const uint32_t sba = cyc ? bits(cb, 3, 3) : bits(cb, 12, 3);
+        const uint32_t mua = cyc ? bits(cb, 18, 3) : bits(cb, 41, 3);
+        const uint32_t ada = cyc ? bits(cb, 0, 3) : bits(cb, 9, 3);
+        // No segundo ciclo do modo 2 ciclos as entradas de textura chegam trocadas.
+        const Color& t0 = (two && cyc) ? tex1 : tex0;
+        const Color& t1 = (two && cyc) ? tex0 : tex1;
+        auto pick = [&](uint32_t i, int ch) -> int32_t {
+            const Color* src[6] = {&combined, &t0, &t1, &prim, &shade, &env};
+            const Color& c = *src[i];
+            return ch == 0 ? c.r : ch == 1 ? c.g : c.b;
+        };
+        Color out;
+        for (int ch = 0; ch < 3; ++ch) {
+            int32_t a = sa < 6 ? pick(sa, ch) : sa == 6 ? 256 : sa == 7 ? noise : 0;
+            int32_t b = sb < 6 ? pick(sb, ch) : sb == 6 ? int32_t((ch == 0 ? s.key_r : ch == 1 ? s.key_g : s.key_b) >> 8 & 0xFF) : sb == 7 ? sext(s.k[4], 9) : 0;
+            int32_t c;
+            if (mu < 6) c = pick(mu, ch);
+            else switch (mu) {
+                case 6: c = int32_t((ch == 0 ? s.key_r : ch == 1 ? s.key_g : s.key_b) & 0xFF); break;
+                case 7: c = combined.a; break;
+                case 8: c = t0.a; break;
+                case 9: c = t1.a; break;
+                case 10: c = prim.a; break;
+                case 11: c = shade.a; break;
+                case 12: c = env.a; break;
+                case 13: c = lod_frac; break;
+                case 14: c = prim_lod; break;
+                case 15: c = sext(s.k[5], 9); break;
+                default: c = 0; break;
+            }
+            int32_t d = ad < 6 ? pick(ad, ch) : ad == 6 ? 256 : 0;
+            const int32_t v = ((a - b) * c + (d << 8) + 0x80) >> 8;
+            (ch == 0 ? out.r : ch == 1 ? out.g : out.b) = sext(uint32_t(v), 9);  // 9 bits com sinal, sem saturar
+        }
+        auto pick_a = [&](uint32_t i) -> int32_t {
+            switch (i) {
+            case 0: return combined.a;
+            case 1: return t0.a;
+            case 2: return t1.a;
+            case 3: return prim.a;
+            case 4: return shade.a;
+            case 5: return env.a;
+            case 6: return 256;
+            default: return 0;
+            }
+        };
+        const int32_t a = pick_a(saa), b = pick_a(sba), d = pick_a(ada);
+        int32_t c;
+        switch (mua) {
+        case 0: c = lod_frac; break;
+        case 6: c = prim_lod; break;
+        case 7: c = 0; break;
+        default: c = pick_a(mua); break;
+        }
+        out.a = sext(uint32_t(((a - b) * c + (d << 8) + 0x80) >> 8), 9);
+        combined = out;
+    };
+    if (two) run_cycle(0);
+    run_cycle(1);
+    // So a saida final satura; entre os ciclos o valor segue com 9 bits.
+    combined = Color{clamp9(combined.r), clamp9(combined.g), clamp9(combined.b), clamp9(combined.a)};
+    s.comb[0] = combined.r; s.comb[1] = combined.g; s.comb[2] = combined.b; s.comb[3] = combined.a;
+
+    // Alpha usado no blender e no teste de alpha.
+    // cvg_times_alpha multiplica a cobertura pelo alpha; alpha_cvg_select troca o alpha pela cobertura.
+    int32_t alpha = combined.a;
+    const bool cvg_x_alpha = (om >> 12) & 1;
+    uint32_t pcvg = cvg;  // 0..8
+    if (cvg_x_alpha) pcvg = (uint32_t(alpha) * cvg) >> 8;
+    if (aa && pcvg == 0) return;  // com AA, cobertura zero descarta o pixel
+    if ((om >> 13) & 1) alpha = cvg_x_alpha ? std::min<int32_t>((alpha * int32_t(cvg)) >> 3, 255) : std::min<int32_t>(int32_t(cvg) << 5, 255);
+    if (om & 1) {
+        const int32_t thr = ((om >> 1) & 1) ? int32_t(rand9() & 0xFF) : blend.a;
+        if (alpha < thr) return;
+    }
+
+    // Leitura do framebuffer.
+    const uint32_t bpp = s.ci_size == 3 ? 4 : 2;
+    const uint32_t ca = s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * bpp;
+    Color mem{0, 0, 0, 0};
+    uint32_t mem_cvg = 7;
+    if (bpp == 4) {
+        const uint32_t v = rd32(ca);
+        mem = unpack(v);
+        mem_cvg = (v >> 5) & 7;
+    } else {
+        const uint32_t v = rd16(ca);
+        const uint32_t r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
+        mem = {int32_t(r << 3), int32_t(g << 3), int32_t(b << 3), (v & 1) ? 0xE0 : 0};  // leitura sem replicar os bits baixos
+        mem_cvg = (v & 1) ? 7 : 0;
+    }
+    if (!((om >> 6) & 1)) mem_cvg = 7;
+
+    // Z-buffer.
+    const bool zcmp = (om >> 4) & 1, zupd = (om >> 5) & 1;
+    uint32_t z = p.z;
+    if ((om >> 2) & 1) z = (s.prim_z & 0x7FFF) << 3;
+    const uint32_t za = s.zi_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 2;
+    if (zcmp) {
+        const uint32_t oz = z_decompress(rd16(za) >> 2);
+        const uint32_t zmode = (om >> 10) & 3;
+        bool pass;
+        if (zmode == 3) {
+            const int32_t dz = std::max<int32_t>(p.dzpix, 1 << 3);
+            pass = std::abs(int32_t(z) - int32_t(oz)) <= dz;
+        } else {
+            pass = z < oz || (z == oz);
+        }
+        if (!pass) return;
+    }
+
+    // Blender: (P * A + M * B) / (A + B), fatores de 5 bits.
+    auto blend_cycle = [&](int cyc, const Color& pix, int32_t pa, bool apply) -> Color {
+        const uint32_t m1a = cyc ? bits(om, 28, 2) : bits(om, 30, 2);
+        const uint32_t m1b = cyc ? bits(om, 24, 2) : bits(om, 26, 2);
+        const uint32_t m2a = cyc ? bits(om, 20, 2) : bits(om, 22, 2);
+        const uint32_t m2b = cyc ? bits(om, 16, 2) : bits(om, 18, 2);
+        const Color* sel[4] = {&pix, &mem, &blend, &fog};
+        const Color& P = *sel[m1a];
+        const Color& M = *sel[m2a];
+        if (!apply) return P;
+        int32_t A = m1b == 0 ? pa : m1b == 1 ? fog.a : m1b == 2 ? shade.a : 0;
+        int32_t B = m2b == 0 ? (255 - A) : m2b == 1 ? int32_t(mem_cvg << 5) : m2b == 2 ? 255 : 0;
+        const int32_t a5 = A >> 3, b5 = B >> 3;
+        auto mix = [&](int32_t pc, int32_t mc) {
+            int32_t v;
+            if ((om >> 14) & 1) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
+            else v = (pc * a5 + mc * (b5 + 1) + (a5 + b5)) / (a5 + b5 + 1);
+            return std::clamp(v, 0, 255);
+        };
+        return Color{mix(P.r, M.r), mix(P.g, M.g), mix(P.b, M.b), pix.a};
+    };
+    const bool force = (om >> 14) & 1;
+    const bool blend_on = force || (aa && pcvg < 8);
+    const bool overflow = pcvg + mem_cvg >= 8;
+    Color out;
+    if (two) {
+        const Color first = blend_cycle(0, combined, alpha, true);
+        out = blend_cycle(1, first, alpha, blend_on);
+    } else {
+        out = blend_cycle(0, combined, alpha, blend_on);
+    }
+    // color_on_cvg: sem estouro da cobertura so a cobertura muda; a cor sai da entrada M do blender.
+    if (((om >> 7) & 1) && !overflow) {
+        const uint32_t m2a = two ? bits(om, 20, 2) : bits(om, 22, 2);
+        const Color* sel[4] = {&combined, &mem, &blend, &fog};
+        out = *sel[m2a];
+    }
+
+    // Cobertura gravada.
+    uint32_t new_cvg;
+    switch ((om >> 8) & 3) {
+    case 0: new_cvg = blend_on ? std::min<uint32_t>(pcvg + mem_cvg, 7) : (pcvg - 1) & 7; break;
+    case 1: new_cvg = (pcvg + mem_cvg) & 7; break;
+    case 2: new_cvg = 7; break;
+    default: new_cvg = mem_cvg; break;
+    }
+
+    if (bpp == 4) {
+        wr32(ca, (uint32_t(out.r) << 24) | (uint32_t(out.g) << 16) | (uint32_t(out.b) << 8) | (new_cvg << 5));
+    } else {
+        int32_t r = out.r, g = out.g, b = out.b;
+        const uint32_t dsel = (om >> 38) & 3;
+        if (dsel != 3) {
+            int32_t dv;
+            if (dsel == 0) dv = kMagic[(y & 3) * 4 + (x & 3)];
+            else if (dsel == 1) dv = kBayer[(y & 3) * 4 + (x & 3)];
+            else dv = int32_t(rand9() & 7);
+            auto dith = [&](int32_t c) { return (c < 248 && (c & 7) > dv) ? c + 8 : c; };
+            r = dith(r); g = dith(g); b = dith(b);
+        }
+        wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
+    }
+    if (zupd) wr16(za, uint16_t(z_compress(z) << 2));
+}
+
+// ---------------------------------------------------------------- primitivas
+
+void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_t* w, bool flip) {
+    const uint32_t cycle = (s.other_modes >> 52) & 3;
+    const bool fillcopy = cycle >= 2;
+    int x0 = xh >> 2, y0 = yh >> 2, x1, y1;
+    if (fillcopy) {
+        x1 = xl >> 2;
+        y1 = yl >> 2;
+    } else {
+        x1 = ((xl + 3) >> 2) - 1;
+        y1 = ((yl + 3) >> 2) - 1;
+    }
+    const int sx0 = int(s.sc_xh >> 2), sy0 = int(s.sc_yh >> 2);
+    const int sx1 = int((s.sc_xl + 3) >> 2) - 1, sy1 = int((s.sc_yl + 3) >> 2) - 1;
+    const int cx0 = std::max(x0, sx0), cy0 = std::max(y0, sy0);
+    const int cx1 = std::min({x1, sx1, int(s.ci_width) - 1}), cy1 = std::min(y1, sy1);
+    const uint32_t tile = textured ? bits(w[0], 24, 3) : ~0u;
+    int32_t S = 0, T = 0, dsdx = 0, dtdy = 0;
+    if (textured) {
+        S = int16_t(w[1] >> 48);
+        T = int16_t(w[1] >> 32);
+        dsdx = int16_t(w[1] >> 16);
+        dtdy = int16_t(w[1]);
+    }
+    for (int y = cy0; y <= cy1; ++y) {
+        for (int x = cx0; x <= cx1; ++x) {
+            if (cycle == 3) { fill_pixel(x, y); continue; }
+            int32_t sc = 0, tc = 0;
+            if (textured) {
+                const int dx = x - x0, dy = y - y0;
+                const int shx = cycle == 2 ? 7 : 5;
+                if (flip) {
+                    sc = S + ((dsdx * dy) >> 5);
+                    tc = T + ((dtdy * dx) >> shx);
+                } else {
+                    sc = S + ((dsdx * dx) >> shx);
+                    tc = T + ((dtdy * dy) >> 5);
+                }
+            }
+            if (cycle == 2) {
+                if (textured) copy_pixel(x, y, sc, tc, tile);
+                continue;
+            }
+            Pixel p{};
+            p.s = sc;
+            p.t = tc;
+            p.z = (s.prim_z & 0x7FFF) << 3;
+            span_pixel(x, y, p, 8, tile);
+        }
+    }
+}
+
+void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
+    const uint64_t w0 = w[0];
+    const bool lft = (w0 >> 55) & 1;
+    const uint32_t tile = bits(w0, 48, 3);
+    const int32_t yl = sext(bits(w0, 32, 14), 14), ym = sext(bits(w0, 16, 14), 14), yh = sext(bits(w0, 0, 14), 14);
+    const int32_t xl = int32_t(w[1] >> 32), dxl = int32_t(w[1]);
+    const int32_t xh = int32_t(w[2] >> 32), dxh = int32_t(w[2]);
+    const int32_t xm = int32_t(w[3] >> 32), dxm = int32_t(w[3]);
+
+    // Atributos: R, G, B, A, S, T, W, Z (s15.16).
+    int32_t base[8] = {}, ddx[8] = {}, dde[8] = {};
+    const uint64_t* p = w + 4;
+    auto join = [](uint64_t hi, uint64_t lo, int f) {
+        return int32_t((uint32_t(hi >> (48 - 16 * f)) << 16) | (uint32_t(lo >> (48 - 16 * f)) & 0xFFFF));
+    };
+    if (shade) {
+        for (int i = 0; i < 4; ++i) {
+            base[i] = join(p[0], p[2], i);
+            ddx[i] = join(p[1], p[3], i);
+            dde[i] = join(p[4], p[6], i);
+        }
+        p += 8;
+    }
+    if (tex) {
+        for (int i = 0; i < 3; ++i) {
+            base[4 + i] = join(p[0], p[2], i);
+            ddx[4 + i] = join(p[1], p[3], i);
+            dde[4 + i] = join(p[4], p[6], i);
+        }
+        p += 8;
+    }
+    if (zbuf) {
+        base[7] = int32_t(p[0] >> 32);
+        ddx[7] = int32_t(p[0]);
+        dde[7] = int32_t(p[1] >> 32);
+    }
+    const int32_t dzdy = zbuf ? int32_t(p[1]) : 0;
+    const int32_t dzpix = int32_t((std::abs(int64_t(ddx[7])) + std::abs(int64_t(dzdy))) >> 13);
+
+    const uint32_t cycle = (s.other_modes >> 52) & 3;
+    const bool persp = (s.other_modes >> 51) & 1;
+    const int32_t y0s = yh & ~3;
+    const int yfirst = std::max<int>(yh >> 2, int(s.sc_yh >> 2));
+    const int ylast = std::min<int>((yl - 1) >> 2, int((s.sc_yl + 3) >> 2) - 1);
+    const int32_t scx0 = int32_t(s.sc_xh) << 14, scx1 = int32_t(s.sc_xl) << 14;  // 10.2 -> 16.16
+
+    for (int y = yfirst; y <= ylast; ++y) {
+        int32_t left[4], right[4];
+        bool valid[4];
+        int64_t minx = INT64_MAX, maxx = INT64_MIN;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t sy = y * 4 + i;
+            valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
+            const int64_t xhs = int64_t(xh) + ((int64_t(dxh) * (sy - y0s)) >> 2);
+            const int64_t xms = sy < ym ? int64_t(xm) + ((int64_t(dxm) * (sy - y0s)) >> 2) : int64_t(xl) + ((int64_t(dxl) * (sy - ym)) >> 2);
+            int64_t lx = lft ? xhs : xms, rx = lft ? xms : xhs;
+            lx = std::max<int64_t>(lx, scx0);
+            rx = std::min<int64_t>(rx, scx1);
+            if (lx >= rx) valid[i] = false;
+            left[i] = int32_t(std::clamp<int64_t>(lx, INT32_MIN, INT32_MAX));
+            right[i] = int32_t(std::clamp<int64_t>(rx, INT32_MIN, INT32_MAX));
+            if (valid[i]) {
+                minx = std::min<int64_t>(minx, lx >> 16);
+                maxx = std::max<int64_t>(maxx, (rx - 1) >> 16);
+            }
+        }
+        if (minx > maxx) continue;
+        const int x0 = int(std::max<int64_t>(minx, 0));
+        const int x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
+        const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
+        const int64_t dy = y - (yh >> 2);
+        int64_t row[8];
+        for (int k = 0; k < 8; ++k) row[k] = int64_t(base[k]) + int64_t(dde[k]) * dy;
+        for (int x = x0; x <= x1; ++x) {
+            uint32_t cvg = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (!valid[i]) continue;
+                for (int j = 0; j < 2; ++j) {
+                    const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
+                    if (sx >= left[i] && sx < right[i]) ++cvg;
+                }
+            }
+            if (!cvg) continue;
+            if (cycle == 3) { fill_pixel(x, y); continue; }
+            const int64_t dxp = (int64_t(x) << 16) - xh_row;
+            int64_t v[8];
+            for (int k = 0; k < 8; ++k) v[k] = row[k] + ((int64_t(ddx[k]) * dxp) >> 16);
+            int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
+            if (tex && persp) {
+                const int64_t ww = v[6] >> 16;
+                if (ww > 0) {
+                    sc = int32_t(std::clamp<int64_t>(((v[4] >> 16) << 15) / ww, -32768, 32767));
+                    tc = int32_t(std::clamp<int64_t>(((v[5] >> 16) << 15) / ww, -32768, 32767));
+                }
+            }
+            if (cycle == 2) {
+                if (tex) copy_pixel(x, y, sc, tc, tile);
+                continue;
+            }
+            Pixel px{};
+            for (int k = 0; k < 4; ++k) {
+                const int32_t c = int32_t(v[k] >> 16);
+                (k == 0 ? px.shade.r : k == 1 ? px.shade.g : k == 2 ? px.shade.b : px.shade.a) = clamp9(c);
+            }
+            px.s = sc;
+            px.t = tc;
+            const int64_t z = v[7] >> 13;
+            px.z = uint32_t(std::clamp<int64_t>(z, 0, 0x3FFFF));
+            px.dzpix = dzpix;
+            span_pixel(x, y, px, cvg, tex ? tile : ~0u);
+        }
+    }
+}
+
+} // namespace playtendo::pandora
