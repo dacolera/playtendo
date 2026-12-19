@@ -444,8 +444,8 @@ void Cpu::advance(uint32_t instrs, uint32_t cycles) {
             r = 31;
         } else {
             // Random desce de 31 ate Wired e volta a 31: ciclo de 32 - Wired valores.
-            const uint32_t period = 32 - w;
-            r = 31 - (((31 - r) + n) % period);
+            const uint32_t period = 32 - w, x = (31 - r) + n;
+            r = 31 - (x < period ? x : (period & (period - 1)) == 0 ? x & (period - 1) : x % period);
         }
     }
     s.random = r;
