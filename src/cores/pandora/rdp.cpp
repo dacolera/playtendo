@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <bit>
 #include <utility>
 #include "rdp.hpp"
 
@@ -41,6 +42,12 @@ uint32_t z_compress(uint32_t z) {
 uint32_t z_decompress(uint32_t c) {
     const uint32_t e = (c >> 11) & 7;
     return kZ[e].base + ((c & 0x7FF) << kZ[e].shift);
+}
+
+// dz de 16 bits -> 4 bits: cada bit do resultado diz em que metade, quarto,
+// oitavo e dezesseis avos estao os bits ligados (log2 quando dz e potencia de 2).
+uint32_t dz_encode(uint32_t dz) {
+    return ((dz & 0xFF00) ? 8u : 0u) | ((dz & 0xF0F0) ? 4u : 0u) | ((dz & 0xCCCC) ? 2u : 0u) | ((dz & 0xAAAA) ? 1u : 0u);
 }
 
 // Divisao exata do blender por d (1 a 63) para numeradores ate 2^16:
@@ -504,7 +511,12 @@ void Rdp::fill_pixel(int x, int y) {
     const uint32_t a = s.ci_addr + uint32_t(y) * s.ci_width * (s.ci_size == 3 ? 4 : s.ci_size == 2 ? 2 : 1);
     switch (s.ci_size) {
     case 3: wr32(a + uint32_t(x) * 4, s.fill_color); break;
-    case 2: wr16(a + uint32_t(x) * 2, uint16_t((x & 1) ? s.fill_color : s.fill_color >> 16)); break;
+    case 2: {
+        const uint16_t v = uint16_t((x & 1) ? s.fill_color : s.fill_color >> 16);
+        wr16(a + uint32_t(x) * 2, v);
+        hid_wr(a + uint32_t(x) * 2, (v & 1) ? 3 : 0);
+        break;
+    }
     default: wr8(a + uint32_t(x), uint8_t(s.fill_color >> (24 - 8 * (x & 3)))); break;
     }
 }
@@ -527,7 +539,9 @@ void Rdp::copy_pixel(int x, int y, int32_t s105, int32_t t105, uint32_t tile) {
     if (s.ci_size == 2) {
         if (tl.size <= 1 && !tlut) v = (v << 8) | v;
         if (alpha_cmp && !(v & 1)) return;
-        wr16(s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 2, uint16_t(v));
+        const uint32_t ca = s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * 2;
+        wr16(ca, uint16_t(v));
+        hid_wr(ca, (v & 1) ? 3 : 0);
     } else if (s.ci_size == 1) {
         // Em 8 bits a copia grava o byte alto do valor de 16 bits da TLUT.
         wr8(s.ci_addr + uint32_t(y) * s.ci_width + uint32_t(x), uint8_t(tlut && tl.size <= 1 ? v >> 8 : v));
@@ -614,6 +628,7 @@ void Rdp::prepare_plan() {
     m.ci_width = s.ci_width;
     m.zi_addr = s.zi_addr;
     m.prim_z = (s.prim_z & 0x7FFF) << 3;
+    m.prim_dz = s.prim_dz & 0xFFFF;
     for (int cyc = 0; cyc < 2; ++cyc) {
         m.m1a[cyc] = uint8_t(cyc ? bits(om, 28, 2) : bits(om, 30, 2));
         m.m1b[cyc] = uint8_t(cyc ? bits(om, 24, 2) : bits(om, 26, 2));
@@ -694,7 +709,6 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     const bool cvg_x_alpha = md.cvg_x_alpha;
     uint32_t pcvg = cvg;  // 0..8
     if (cvg_x_alpha) pcvg = (uint32_t(alpha) * cvg) >> 8;
-    if (aa && pcvg == 0) return;  // com AA, cobertura zero descarta o pixel
     if (md.alpha_cvg_sel) alpha = cvg_x_alpha ? std::min<int32_t>((alpha * int32_t(cvg)) >> 3, 255) : std::min<int32_t>(int32_t(cvg) << 5, 255);
     if (md.alpha_cmp) {
         const int32_t thr = md.alpha_rand ? int32_t(rand9() & 0xFF) : blend.a;
@@ -714,27 +728,67 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         const uint32_t v = rd16(ca);
         const uint32_t r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
         mem = {int32_t(r << 3), int32_t(g << 3), int32_t(b << 3), (v & 1) ? 0xE0 : 0};  // leitura sem replicar os bits baixos
-        mem_cvg = (v & 1) ? 7 : 0;
+        mem_cvg = ((v & 1) << 2) | hid_rd(ca);
     }
     if (!md.image_read) mem_cvg = 7;
 
-    // Z-buffer.
+    // Z-buffer. Cada pixel guarda z comprimido (14 bits) e dz em 4 bits:
+    // os 2 altos nos bits baixos da palavra, os 2 baixos nos bits ocultos.
     const bool zcmp = md.zcmp, zupd = md.zupd;
     uint32_t z = p.z;
     if (md.z_prim) z = md.prim_z;
     const uint32_t za = md.zi_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * 2;
+    const int32_t dz = md.z_prim ? int32_t(md.prim_dz) : std::max<int32_t>(p.dzpix, 1);
+    const uint32_t dzc = dz_encode(uint32_t(dz));
+    // Superficie vizinha (dentro de dz) com cobertura que ainda cabe: o
+    // pixel soma cobertura e mistura em vez de substituir.
+    bool overflow = pcvg + mem_cvg >= 8;
+    bool farther = true;
+    uint32_t shift_a = 0, shift_b = std::min<uint32_t>(15 - dzc, 4);
     if (zcmp) {
-        const uint32_t oz = z_decompress(rd16(za) >> 2);
-        const uint32_t zmode = md.zmode;
+        const uint32_t zw = rd16(za);
+        const uint32_t zc = zw >> 2;
+        const uint32_t mdzc = ((zw & 3) << 2) | hid_rd(za);
+        const int32_t oz = int32_t(z_decompress(zc));
+        int32_t mdz = 1 << mdzc;
+        shift_a = uint32_t(std::clamp<int32_t>(int32_t(dzc) - int32_t(mdzc), 0, 4));
+        shift_b = uint32_t(std::clamp<int32_t>(int32_t(mdzc) - int32_t(dzc), 0, 4));
+        // Pouca precisao no z guardado: dz da memoria cresce.
+        const uint32_t prec = (zc >> 11) & 0xF;
+        bool coplanar = false;
+        if (prec < 3) {
+            if (mdz != 0x8000) mdz = std::max(mdz << 1, 16 >> prec);
+            else { coplanar = true; mdz = 0xFFFF; }
+        }
+        const uint32_t both = uint32_t(dz | mdz);
+        const int32_t cdz16 = both ? int32_t(1u << (31 - std::countl_zero(both))) : 0;
+        const int32_t cdz = cdz16 << 3;
+        const int32_t zi = int32_t(z);
+        farther = coplanar || zi + cdz >= oz;
+        const bool max_z = oz == 0x3FFFF;
+        const bool front = zi < oz;
+        const bool nearer = coplanar || zi - cdz <= oz;
         bool pass;
-        if (zmode == 3) {
-            const int32_t dz = std::max<int32_t>(p.dzpix, 1 << 3);
-            pass = std::abs(int32_t(z) - int32_t(oz)) <= dz;
-        } else {
-            pass = z < oz || (z == oz);
+        switch (md.zmode) {
+        case 0: pass = max_z || (overflow ? front : nearer); break;
+        case 1:
+            if (!front || !farther || !overflow) {
+                pass = max_z || (overflow ? front : nearer);
+            } else {
+                // Interpenetracao: a cobertura cai com a distancia ate o z guardado.
+                const uint32_t sh = dz_encode(uint32_t(cdz16) & 0xFFFF);
+                const uint32_t k = uint32_t((oz >> sh) - (zi >> sh)) & 0xF;
+                pcvg = std::min<uint32_t>((k * pcvg) >> 3, 8);
+                overflow = pcvg + mem_cvg >= 8;
+                pass = true;
+            }
+            break;
+        case 2: pass = front || max_z; break;
+        default: pass = farther && nearer && !max_z; break;
         }
         if (!pass) return;
     }
+    if (aa && pcvg == 0) return;
 
     // Blender: (P * A + M * B) / (A + B), fatores de 5 bits.
     auto blend_cycle = [&](int cyc, const Color& pix, int32_t pa, bool apply) -> Color {
@@ -745,7 +799,11 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         if (!apply) return P;
         int32_t A = m1b == 0 ? pa : m1b == 1 ? fog.a : m1b == 2 ? shade.a : 0;
         int32_t B = m2b == 0 ? (255 - A) : m2b == 1 ? int32_t(mem_cvg << 5) : m2b == 2 ? 255 : 0;
-        const int32_t a5 = A >> 3, b5 = B >> 3;
+        int32_t a5 = A >> 3, b5 = B >> 3;
+        if (m2b == 1) {  // alfa da memoria: os fatores andam pela diferenca de dz
+            a5 = (a5 >> shift_a) & 0x3C;
+            b5 = (b5 >> shift_b) | 3;
+        }
         auto mix = [&](int32_t pc, int32_t mc) {
             int32_t v;
             if (md.force) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
@@ -755,8 +813,7 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         return Color{mix(P.r, M.r), mix(P.g, M.g), mix(P.b, M.b), pix.a};
     };
     const bool force = md.force;
-    const bool blend_on = force || (aa && pcvg < 8);
-    const bool overflow = pcvg + mem_cvg >= 8;
+    const bool blend_on = force || (!overflow && aa && farther);
     Color out;
     if constexpr (two) {
         const Color first = blend_cycle(0, combined, alpha, true);
@@ -794,8 +851,12 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
             r = dith(r); g = dith(g); b = dith(b);
         }
         wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
+        hid_wr(ca, new_cvg);
     }
-    if (zupd) wr16(za, uint16_t(z_compress(z) << 2));
+    if (zupd) {
+        wr16(za, uint16_t((z_compress(z) << 2) | (dzc >> 2)));
+        hid_wr(za, dzc);
+    }
 }
 
 void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
@@ -984,7 +1045,13 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         dde[7] = int32_t(p[1] >> 32);
     }
     const int32_t dzdy = zbuf ? int32_t(p[1]) : 0;
-    const int32_t dzpix = int32_t((std::abs(int64_t(ddx[7])) + std::abs(int64_t(dzdy))) >> 13);
+    // dz do pixel em unidades de z de 16 bits: |dzdx| + |dzdy| (negativos em
+    // complemento de um), arredondado para a potencia de 2 acima.
+    const int32_t dzx = ddx[7] >> 16, dzy = dzdy >> 16;
+    int32_t dzpix = (dzx < 0 ? (~dzx & 0x7FFF) : dzx) + (dzy < 0 ? (~dzy & 0x7FFF) : dzy);
+    if (dzpix >= 0x8000) dzpix = 0x8000;
+    else if (dzpix == 0) dzpix = 1;
+    else dzpix = 1 << (32 - std::countl_zero(uint32_t(dzpix)));
 
     const uint32_t cycle = (s.other_modes >> 52) & 3;
     const bool persp = (s.other_modes >> 51) & 1;
@@ -998,6 +1065,9 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     for (int k = 0; k < 8; ++k) t.ddx[k] = ddx[k];
     t.dzpix = dzpix;
     t.cycle = cycle;
+    // Sem AA (nos modos de 1 e 2 ciclos) so conta a primeira amostra: dois
+    // triangulos com uma aresta em comum nunca desenham o mesmo pixel.
+    s0_only_ = cycle < 2 && !((s.other_modes >> 3) & 1);
     t.tile = tile;
     t.tex = tex;
     t.persp = persp;
@@ -1160,6 +1230,10 @@ uint32_t Rdp::tri_row_count(const TriRow& r) const {
             if (r.full) ++n;
             continue;
         }
+        if (s0_only_) {
+            if (sample0(r, x)) ++n;
+            continue;
+        }
         bool any = false;
         for (int i = 0; i < 4 && !any; ++i) {
             if (!r.valid[i]) continue;
@@ -1182,6 +1256,8 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         uint32_t cvg = 0;
         if (x >= r.in_lo && x <= r.in_hi) {
             cvg = r.full;
+        } else if (s0_only_) {
+            cvg = sample0(r, x) ? 8 : 0;
         } else {
             for (int i = 0; i < 4; ++i) {
                 if (!r.valid[i]) continue;

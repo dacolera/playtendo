@@ -12,6 +12,7 @@
 #include <thread>
 #include <memory>
 #include <type_traits>
+#include <cstring>
 #include <vector>
 
 #include "cores/pandora/worker_pool.hpp"
@@ -53,7 +54,25 @@ struct DpRegs;
 
 class Rdp {
 public:
-    void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem) { rdram_ = rdram; rdram_size_ = rdram_size; dmem_ = dmem; }
+    void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem) {
+        rdram_ = rdram;
+        rdram_size_ = rdram_size;
+        dmem_ = dmem;
+        hidden_.assign(rdram_size / 2, 3);
+    }
+    // Bits ocultos da RDRAM (o 9o bit de cada byte): 2 por pixel de 16 bits,
+    // os bits baixos da cobertura. So o RDP le e grava; a CPU nao os enxerga.
+    // Comecam em 3 (cobertura cheia com o bit do pixel ligado).
+    const uint8_t* hidden() const { return hidden_.data(); }
+    // Bits ocultos no save state, 4 pixels por byte.
+    size_t hidden_packed_size() const { return (hidden_.size() + 3) / 4; }
+    void save_hidden(uint8_t* dst) const {
+        std::memset(dst, 0, hidden_packed_size());
+        for (size_t i = 0; i < hidden_.size(); ++i) dst[i >> 2] |= uint8_t((hidden_[i] & 3) << ((i & 3) * 2));
+    }
+    void load_hidden(const uint8_t* src) {
+        for (size_t i = 0; i < hidden_.size(); ++i) hidden_[i] = (src[i >> 2] >> ((i & 3) * 2)) & 3;
+    }
     void power_on() { sync(); s = RdpState{}; refresh_pre(); }
     // Escrita de DP_START/DP_END; devolve true se um SYNC_FULL pediu interrupcao.
     void write_start(DpRegs& r, uint32_t v);
@@ -114,7 +133,7 @@ private:
     struct PixMode {
         uint8_t ia[2][4], ib[2][4], ic[2][4], id[2][4];  // copia dos indices do plano
         Color blend, fog;
-        uint32_t ci_addr, ci_width, zi_addr, prim_z;
+        uint32_t ci_addr, ci_width, zi_addr, prim_z, prim_dz;
         uint8_t m1a[2], m1b[2], m2a[2], m2b[2];  // entradas do blender por ciclo
         bool aa, cvg_x_alpha, alpha_cvg_sel, alpha_cmp, alpha_rand, z_prim, zcmp, zupd, image_read, color_on_cvg, force;
         uint8_t zmode, cvg_dest, dither;
@@ -260,6 +279,15 @@ private:
         wr16(a + 2, uint16_t(v));
     }
 
+    std::vector<uint8_t> hidden_;
+    bool s0_only_ = false;
+    // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
+    template <class Row> static bool sample0(const Row& r, int x) {
+        const int64_t sx = int64_t(x) << 16;
+        return r.valid[0] && sx >= r.left[0] && sx < r.right[0];
+    }
+    uint8_t hid_rd(uint32_t a) const { a = (a & 0xFFFFFF) >> 1; return a < hidden_.size() ? hidden_[a] : 3; }
+    void hid_wr(uint32_t a, uint32_t v) { a = (a & 0xFFFFFF) >> 1; if (a < hidden_.size()) hidden_[a] = uint8_t(v & 3); }
     uint8_t* rdram_ = nullptr;
     uint32_t rdram_size_ = 0;
     const uint8_t* dmem_ = nullptr;
