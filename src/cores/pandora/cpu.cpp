@@ -2,6 +2,7 @@
 
 #include <cfenv>
 #include <cmath>
+#include <limits>
 #include <cstring>
 
 #if defined(__x86_64__)
@@ -33,9 +34,22 @@ constexpr uint64_t kNanD = 0x7FF7FFFFFFFFFFFFull;
 inline bool nan_s(uint32_t b) { return (b & 0x7F800000) == 0x7F800000 && (b & 0x007FFFFF); }
 inline bool den_s(uint32_t b) { return (b & 0x7F800000) == 0 && (b & 0x007FFFFF); }
 inline bool inf_s(uint32_t b) { return (b & 0x7FFFFFFF) == 0x7F800000; }
+// Operando da FPU: 0 normal, 1 NaN com o bit alto da mantissa ligado (a FPU
+// trata como sinalizador: operacao invalida com o NaN padrao), 2 denormal
+// ou NaN com o bit alto desligado (a FPU nao implementa: excecao E).
+inline int in_class_s(uint32_t b) {
+    if (den_s(b)) return 2;
+    if (nan_s(b)) return (b & 0x00400000) ? 1 : 2;
+    return 0;
+}
 inline bool nan_d(uint64_t b) { return (b & 0x7FF0000000000000ull) == 0x7FF0000000000000ull && (b & 0x000FFFFFFFFFFFFFull); }
 inline bool den_d(uint64_t b) { return (b & 0x7FF0000000000000ull) == 0 && (b & 0x000FFFFFFFFFFFFFull); }
 inline bool inf_d(uint64_t b) { return (b & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; }
+inline int in_class_d(uint64_t b) {
+    if (den_d(b)) return 2;
+    if (nan_d(b)) return (b & 0x0008000000000000ull) ? 1 : 2;
+    return 0;
+}
 
 inline float as_f(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
 inline double as_d(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
@@ -82,6 +96,21 @@ uint32_t host_fp(uint32_t fcr31, F&& f) {
     return c;
 }
 #endif
+
+// Conta da FPU com a deteccao de underflow do VR4300, feita antes do
+// arredondamento: resultado arredondado igual ao menor normal e inexato pode
+// vir de um valor exato abaixo dele. A conta truncada (para o zero) decide:
+// abaixo do menor normal la, o exato ja era pequeno demais.
+template <class T, class F>
+uint32_t fp_op(uint32_t fcr31, T& out, F&& f) {
+    uint32_t cause = host_fp(fcr31, [&] { out = f(); });
+    if ((cause & kFpI) && std::fabs(out) == std::numeric_limits<T>::min()) {
+        T rz{};
+        host_fp((fcr31 & ~3u) | 1u, [&] { rz = f(); });
+        if (std::fabs(rz) < std::numeric_limits<T>::min()) cause |= kFpU;
+    }
+    return cause;
+}
 
 } // namespace
 
@@ -968,6 +997,23 @@ bool Cpu::fpu_check(uint32_t cause) {
     return false;
 }
 
+// Resultado denormal: com FS ligado e as excecoes de underflow e de inexato
+// desligadas a FPU troca pelo zero ou pelo menor normal (este quando o modo
+// arredonda para longe do zero naquele sinal); senao e a excecao E.
+bool Cpu::flush_ok() const {
+    return (s.fcr31 & 0x01000000) && !(((s.fcr31 >> 7) & 0x1F) & (kFpU | kFpI));
+}
+uint32_t Cpu::flush_s(uint32_t r) const {
+    const bool neg = r >> 31;
+    const uint32_t rm = s.fcr31 & 3;
+    return (r & 0x80000000u) | (((rm == 2 && !neg) || (rm == 3 && neg)) ? 0x00800000u : 0);
+}
+uint64_t Cpu::flush_d(uint64_t r) const {
+    const bool neg = r >> 63;
+    const uint32_t rm = s.fcr31 & 3;
+    return (r & 0x8000000000000000ull) | (((rm == 2 && !neg) || (rm == 3 && neg)) ? 0x0010000000000000ull : 0);
+}
+
 void Cpu::cop1(uint32_t op) {
     if (!cop1_usable()) return;
     const int ft = rt_of(op), fs = rd_of(op);
@@ -1004,21 +1050,6 @@ void Cpu::cop1(uint32_t op) {
     }
 }
 
-namespace {
-
-// Arredondamento para inteiro pelos 4 modos fixos ou pelo modo do FCR31.
-template <class T>
-T round_mode(T x, int mode) {
-    switch (mode) {
-    case 0: return std::nearbyint(x);  // modo atual ja e "mais proximo"
-    case 1: return std::trunc(x);
-    case 2: return std::ceil(x);
-    default: return std::floor(x);
-    }
-}
-
-} // namespace
-
 void Cpu::fpu_op_s(uint32_t op) {
     const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
     const uint32_t a = fpr_s(fs), b = fpr_s(ft);
@@ -1039,12 +1070,23 @@ void Cpu::fpu_op_s(uint32_t op) {
         return;
     }
     auto bad_in = [](uint32_t x) { return nan_s(x) || den_s(x); };
+    // Operandos das contas: E se algum nao e implementado; NaN sinalizador da
+    // invalida com o NaN padrao no destino (se a excecao estiver desligada).
+    auto inputs_ok = [&](uint32_t x, uint32_t y, bool two) {
+        const int c = std::max(in_class_s(x), two ? in_class_s(y) : 0);
+        if (c == 2) { fpu_check(kFpE); return false; }
+        if (c == 1) {
+            if (!fpu_check(kFpV)) set_fpr_s(fd, kNanS);
+            return false;
+        }
+        return true;
+    };
     auto finish = [&](float rf, uint32_t cause) {
         uint32_t r = bits_f(rf);
         if (nan_s(r)) r = kNanS;
-        if (den_s(r) || ((cause & kFpU) && (r & 0x7FFFFFFF) == 0)) {
-            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
-            r &= 0x80000000u;
+        if (den_s(r) || (cause & kFpU)) {
+            if (!flush_ok()) { fpu_check(kFpE); return; }
+            r = flush_s(r);
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
@@ -1054,37 +1096,37 @@ void Cpu::fpu_op_s(uint32_t op) {
     uint32_t cause = 0;
     switch (fn) {
     case 0x00:  // ADD.S
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x + y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x + y); });
         extra_ += 2;
         finish(rf, cause);
         return;
     case 0x01:  // SUB.S
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x - y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x - y); });
         extra_ += 2;
         finish(rf, cause);
         return;
     case 0x02:  // MUL.S
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x * y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x * y); });
         extra_ += 4;
         finish(rf, cause);
         return;
     case 0x03:  // DIV.S
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a), y = as_f(b); rf = x / y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x / y); });
         extra_ += 28;
         finish(rf, cause);
         return;
     case 0x04:  // SQRT.S
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); rf = std::sqrt(float(x)); });
         extra_ += 28;
         finish(rf, cause);
         return;
     case 0x05:  // ABS.S
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
         set_fpr_s(fd, a & 0x7FFFFFFF);
         return;
@@ -1092,7 +1134,7 @@ void Cpu::fpu_op_s(uint32_t op) {
         set_fpr_s(fd, a);
         return;
     case 0x07:  // NEG.S
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
         set_fpr_s(fd, a ^ 0x80000000u);
         return;
@@ -1103,18 +1145,23 @@ void Cpu::fpu_op_s(uint32_t op) {
         if (bad_in(a) || inf_s(a)) { fpu_check(kFpE); return; }
         const int mode = fn >= 0x24 ? int(s.fcr31 & 3) : int(fn & 3);
         float r = 0;
-        cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); r = round_mode(float(x), mode); });
+        cause = host_fp((s.fcr31 & ~3u) | uint32_t(mode), [&] { volatile float x = as_f(a); r = std::nearbyint(float(x)); });
         cause &= kFpI;
         if (r != as_f(a)) cause |= kFpI;
+        // Faixa do conversor: [-2^31, 2^31) para W, (-2^53, 2^53) para L.
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
-        if (double(r) >= lim || double(r) < -lim) { fpu_check(kFpE); return; }
+        if (double(r) >= lim || double(r) < -lim || (is_long && double(r) == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
         if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
         else set_fpr_s(fd, uint32_t(int32_t(r)));
         return;
     }
     case 0x21: {  // CVT.D.S
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (in_class_s(a) == 2) { fpu_check(kFpE); return; }
+        if (in_class_s(a) == 1) {
+            if (!fpu_check(kFpV)) set_fpr_d(fd, kNanD);
+            return;
+        }
         if (fpu_check(0)) return;
         set_fpr_d(fd, bits_d(double(as_f(a))));
         return;
@@ -1145,12 +1192,21 @@ void Cpu::fpu_op_d(uint32_t op) {
         return;
     }
     auto bad_in = [](uint64_t x) { return nan_d(x) || den_d(x); };
+    auto inputs_ok = [&](uint64_t x, uint64_t y, bool two) {
+        const int c = std::max(in_class_d(x), two ? in_class_d(y) : 0);
+        if (c == 2) { fpu_check(kFpE); return false; }
+        if (c == 1) {
+            if (!fpu_check(kFpV)) set_fpr_d(fd, kNanD);
+            return false;
+        }
+        return true;
+    };
     auto finish = [&](double rd, uint32_t cause) {
         uint64_t r = bits_d(rd);
         if (nan_d(r)) r = kNanD;
-        if (den_d(r) || ((cause & kFpU) && (r & 0x7FFFFFFFFFFFFFFFull) == 0)) {
-            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
-            r &= 0x8000000000000000ull;
+        if (den_d(r) || (cause & kFpU)) {
+            if (!flush_ok()) { fpu_check(kFpE); return; }
+            r = flush_d(r);
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
@@ -1160,37 +1216,37 @@ void Cpu::fpu_op_d(uint32_t op) {
     uint32_t cause = 0;
     switch (fn) {
     case 0x00:
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x + y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x + y); });
         extra_ += 2;
         finish(rd, cause);
         return;
     case 0x01:
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x - y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x - y); });
         extra_ += 2;
         finish(rd, cause);
         return;
     case 0x02:
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x * y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x * y); });
         extra_ += 7;
         finish(rd, cause);
         return;
     case 0x03:
-        if (bad_in(a) || bad_in(b)) { fpu_check(kFpE); return; }
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a), y = as_d(b); rd = x / y; });
+        if (!inputs_ok(a, b, true)) return;
+        cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x / y); });
         extra_ += 57;
         finish(rd, cause);
         return;
     case 0x04:
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rd = std::sqrt(double(x)); });
         extra_ += 57;
         finish(rd, cause);
         return;
     case 0x05:
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
         set_fpr_d(fd, a & 0x7FFFFFFFFFFFFFFFull);
         return;
@@ -1198,7 +1254,7 @@ void Cpu::fpu_op_d(uint32_t op) {
         set_fpr_d(fd, a);
         return;
     case 0x07:
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
         set_fpr_d(fd, a ^ 0x8000000000000000ull);
         return;
@@ -1209,24 +1265,28 @@ void Cpu::fpu_op_d(uint32_t op) {
         if (bad_in(a) || inf_d(a)) { fpu_check(kFpE); return; }
         const int mode = fn >= 0x24 ? int(s.fcr31 & 3) : int(fn & 3);
         double r = 0;
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); r = round_mode(double(x), mode); });
+        cause = host_fp((s.fcr31 & ~3u) | uint32_t(mode), [&] { volatile double x = as_d(a); r = std::nearbyint(double(x)); });
         cause &= kFpI;
         if (r != as_d(a)) cause |= kFpI;
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
-        if (r >= lim || r < -lim) { fpu_check(kFpE); return; }
+        if (r >= lim || r < -lim || (is_long && r == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
         if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
         else set_fpr_s(fd, uint32_t(int32_t(r)));
         return;
     }
     case 0x20: {  // CVT.S.D
-        if (bad_in(a)) { fpu_check(kFpE); return; }
+        if (in_class_d(a) == 2) { fpu_check(kFpE); return; }
+        if (in_class_d(a) == 1) {
+            if (!fpu_check(kFpV)) set_fpr_s(fd, kNanS);
+            return;
+        }
         float rf = 0;
-        cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rf = float(x); });
+        cause = fp_op(s.fcr31, rf, [&] { volatile double x = as_d(a); return float(x); });
         uint32_t r = bits_f(rf);
-        if (den_s(r) || ((cause & kFpU) && (r & 0x7FFFFFFF) == 0)) {
-            if (!(s.fcr31 & 0x01000000)) { fpu_check(kFpE); return; }
-            r &= 0x80000000u;
+        if (den_s(r) || (cause & kFpU)) {
+            if (!flush_ok()) { fpu_check(kFpE); return; }
+            r = flush_s(r);
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
