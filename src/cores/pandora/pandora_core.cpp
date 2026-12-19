@@ -4,6 +4,10 @@
 #include <cstring>
 #include <thread>
 
+#if defined(__SSE4_1__)
+#include <immintrin.h>
+#endif
+
 namespace playtendo::pandora {
 namespace {
 
@@ -370,6 +374,30 @@ void PandoraCore::render_field() {
         const uint64_t last = uint64_t(origin) + (uint64_t(fy) * fb_w + ((x_off + uint64_t(w - 1) * xs) >> 10)) * bpp;
         if (last + bpp <= rdram_.size()) {
             const uint8_t* row = rdram_.data() + origin + fy * fb_w * bpp;
+#if defined(__SSE4_1__)
+            if (bpp == 2 && xs == 0x200 && x_off == 0 && (w & 15) == 0) {
+                // Caso comum (320 -> 640): cada pixel de origem sai duas vezes.
+                const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+                const __m128i m31 = _mm_set1_epi16(31);
+                for (uint32_t x = 0; x < w; x += 16) {
+                    const __m128i p = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x)), swap);
+                    const __m128i r = _mm_and_si128(_mm_srli_epi16(p, 11), m31);
+                    const __m128i g = _mm_and_si128(_mm_srli_epi16(p, 6), m31);
+                    const __m128i b = _mm_and_si128(_mm_srli_epi16(p, 1), m31);
+                    auto expand = [](__m128i c) { return _mm_or_si128(_mm_slli_epi16(c, 3), _mm_srli_epi16(c, 2)); };
+                    const __m128i r8 = expand(r), g8 = expand(g), b8 = expand(b);
+                    // u16 (G << 8) | B e R: intercalados viram B, G, R, 0 por pixel.
+                    const __m128i gb = _mm_or_si128(_mm_slli_epi16(g8, 8), b8);
+                    const __m128i lo = _mm_unpacklo_epi16(gb, r8), hi = _mm_unpackhi_epi16(gb, r8);
+                    uint32_t* o = out + x;
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm_shuffle_epi32(lo, 0x50));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 4), _mm_shuffle_epi32(lo, 0xFA));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 8), _mm_shuffle_epi32(hi, 0x50));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 12), _mm_shuffle_epi32(hi, 0xFA));
+                }
+                return;
+            }
+#endif
             if (bpp == 4) {
                 for (uint32_t x = 0; x < w; ++x) out[x] = be32(row + ((x_off + x * xs) >> 10) * 4) >> 8;
             } else {
