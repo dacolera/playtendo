@@ -150,7 +150,8 @@ private:
     void ai_tick(uint32_t cycles);
     void ai_run(uint64_t cycles);
     void ai_flush();
-    void joybus();
+    void joybus();       // escrita no PIF: comandos de boot e interpretacao do quadro joybus
+    void joybus_run();   // leitura por DMA: executa o quadro interpretado
     void cic_challenge();
     uint32_t vi_line_cycles() const;
     uint32_t vi_lines() const;
@@ -169,6 +170,7 @@ private:
     std::vector<uint8_t> pif_rom_;
     uint8_t spmem_[0x2000] = {};
     uint8_t pif_ram_[64] = {};
+    bool joy_frame_ = false;  // ha quadro joybus interpretado para executar nas leituras
     // EEPROM do cartucho no canal 4 do joybus. O cabecalho das ROMs comerciais
     // nao diz o tamanho; a de 16 Kbit tambem atende quem le so os 64 blocos
     // da de 4 Kbit. Celulas apagadas leem 1.

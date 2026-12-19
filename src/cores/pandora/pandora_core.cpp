@@ -115,6 +115,7 @@ void PandoraCore::power_on() {
     cpu_.set_irq_regs(&mi_.intr, &mi_.mask);
     std::memset(spmem_, 0, sizeof spmem_);
     std::memset(pif_ram_, 0, sizeof pif_ram_);
+    joy_frame_ = false;
     std::memset(rdram_regs_, 0, sizeof rdram_regs_);
     mi_ = MiRegs{};
     vi_ = ViRegs{};
@@ -751,6 +752,7 @@ void PandoraCore::si_dma(bool to_pif) {
         joybus();
     } else {
         if (pif_ram_[63] & 0x02) cic_challenge();
+        joybus_run();
         for (int i = 0; i < 64; ++i)
             if (dram + i < rdram_.size()) rdram_[dram + i] = pif_ram_[i];
         cpu_.invalidate_ram(dram, 64);
@@ -916,8 +918,19 @@ void PandoraCore::joybus() {
     // espera o bit 0x80 para seguir. O PIF repassa a soma ao CIC; com o CIC
     // detectado pelo proprio IPL3, a conferencia sempre bate.
     if (r[63] & 0x20) r[63] = uint8_t((r[63] & ~0x20) | 0x80);
+    // Bit 0: o PIF so interpreta o quadro e apaga o bit; a troca com os
+    // dispositivos acontece a cada leitura do PIF por DMA (joybus_run). Um
+    // jogo pode gravar o quadro uma vez e ler varias vezes, recebendo dados
+    // novos do controle em cada leitura (a libultra faz isso quando repete o
+    // mesmo comando).
     if (!(r[63] & 0x01)) return;
     r[63] &= ~0x01;
+    joy_frame_ = true;
+}
+
+void PandoraCore::joybus_run() {
+    if (!joy_frame_) return;
+    uint8_t* r = pif_ram_;
     int ch = 0;
     for (int i = 0; i < 63 && ch < 6;) {
         const uint8_t tx = r[i];
@@ -1399,7 +1412,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof eeprom_ + sizeof mempak_ + sizeof pak_on_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof joy_frame_ + sizeof eeprom_ + sizeof mempak_ + sizeof pak_on_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -1416,6 +1429,7 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     p += rdp_.hidden_packed_size();
     put(spmem_, sizeof spmem_);
     put(pif_ram_, sizeof pif_ram_);
+    put(&joy_frame_, sizeof joy_frame_);
     put(eeprom_, sizeof eeprom_);
     put(mempak_, sizeof mempak_);
     put(pak_on_, sizeof pak_on_);
@@ -1442,6 +1456,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(spmem_, sizeof spmem_);
     rsp_.invalidate_imem(0, 0x1000);
     get(pif_ram_, sizeof pif_ram_);
+    get(&joy_frame_, sizeof joy_frame_);
     get(eeprom_, sizeof eeprom_);
     get(mempak_, sizeof mempak_);
     get(pak_on_, sizeof pak_on_);
