@@ -32,7 +32,7 @@ struct AiRegs {
 struct PiRegs {
     uint32_t dram_addr = 0, cart_addr = 0, rd_len = 0x7F, wr_len = 0x7F, status = 0;
     uint32_t dom[2][4] = {};  // LAT, PWD, PGS, RLS
-    uint32_t pad_ = 0;
+    uint32_t latch = 0;       // ultima escrita da CPU no cartucho (vale enquanto o IO esta ocupado)
 };
 struct SiRegs { uint32_t dram_addr = 0, status = 0, pending = 0, to_pif = 0; };
 struct SpRegs {
@@ -47,6 +47,7 @@ struct SysState {
     uint64_t now = 0;             // ciclos da CPU
     uint64_t next_line = 0;       // proxima linha do VI
     uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
+    uint64_t pi_io_until = 0;     // fim do IO ocupado da escrita da CPU no cartucho
     uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
     uint32_t frame_done = 0, rsp_debt = 0;  // rsp_debt: ciclos da CPU x2 ainda nao gastos pelo RSP
     uint32_t ai_pend = 0, ai_wait = 0;      // ciclos ainda nao entregues ao AI e ate o proximo evento dele
