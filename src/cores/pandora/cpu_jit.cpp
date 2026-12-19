@@ -1005,19 +1005,19 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     Label common_before, common_finish;
     bool any_before = false, any_finish = false;
     for (uint32_t i = 0; i < len; ++i) {
-        if (!before[i].fixups.empty()) {
+        if (before[i].pending()) {
             e.bind(before[i]);
             e.mov_r_imm(RAX, i);
             e.jmp(common_before);
             any_before = true;
         }
-        if (!exc[i].fixups.empty()) {
+        if (exc[i].pending()) {
             e.bind(exc[i]);
             e.alu_r_imm(AND, RAX, 0x7FFFFFFF);
             e.alu_r_r(ADD, R14, RAX);
             e.jmp(after[i]);
         }
-        if (!after[i].fixups.empty()) {
+        if (after[i].pending()) {
             e.bind(after[i]);
             e.mov_r_imm(RAX, i + 1);
             e.jmp(common_finish);
