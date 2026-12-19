@@ -567,9 +567,10 @@ void Rdp::prepare_plan() {
     }
 }
 
-void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+template <bool Two, bool Bpp32, bool Tex>
+void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
     const uint64_t om = s.other_modes;
-    const bool two = ((om >> 52) & 3) == 1;
+    constexpr bool two = Two;
     const bool aa = (om >> 3) & 1;
     if (!aa) cvg = 8;
 
@@ -577,7 +578,7 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
     const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
     int32_t* sl = plan_.slot;
 
-    if (tile != ~0u) {
+    if constexpr (Tex) {
         const Color t0 = sample(tile, p.s, p.t);
         const Color t1 = two ? sample((tile + 1) & 7, p.s, p.t) : t0;
         sl[kTex0] = t0.r; sl[kTex0 + 1] = t0.g; sl[kTex0 + 2] = t0.b; sl[kTex0 + 3] = t0.a;
@@ -601,7 +602,7 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
         }
         for (int ch = 0; ch < 4; ++ch) sl[kComb + ch] = r[ch];
     };
-    if (two) run_cycle(0);
+    if constexpr (two) run_cycle(0);
     run_cycle(1);
     // So a saida final satura.
     const Color combined{clamp9(sl[kComb]), clamp9(sl[kComb + 1]), clamp9(sl[kComb + 2]), clamp9(sl[kComb + 3])};
@@ -621,11 +622,11 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
     }
 
     // Leitura do framebuffer.
-    const uint32_t bpp = s.ci_size == 3 ? 4 : 2;
+    constexpr uint32_t bpp = Bpp32 ? 4 : 2;
     const uint32_t ca = s.ci_addr + (uint32_t(y) * s.ci_width + uint32_t(x)) * bpp;
     Color mem{0, 0, 0, 0};
     uint32_t mem_cvg = 7;
-    if (bpp == 4) {
+    if constexpr (bpp == 4) {
         const uint32_t v = rd32(ca);
         mem = unpack(v);
         mem_cvg = (v >> 5) & 7;
@@ -680,7 +681,7 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
     const bool blend_on = force || (aa && pcvg < 8);
     const bool overflow = pcvg + mem_cvg >= 8;
     Color out;
-    if (two) {
+    if constexpr (two) {
         const Color first = blend_cycle(0, combined, alpha, true);
         out = blend_cycle(1, first, alpha, blend_on);
     } else {
@@ -702,7 +703,7 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
     default: new_cvg = mem_cvg; break;
     }
 
-    if (bpp == 4) {
+    if constexpr (bpp == 4) {
         wr32(ca, (uint32_t(out.r) << 24) | (uint32_t(out.g) << 16) | (uint32_t(out.b) << 8) | (new_cvg << 5));
     } else {
         int32_t r = out.r, g = out.g, b = out.b;
@@ -718,6 +719,22 @@ void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) 
         wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
     }
     if (zupd) wr16(za, uint16_t(z_compress(z) << 2));
+}
+
+void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+    const bool two = ((s.other_modes >> 52) & 3) == 1;
+    const bool b32 = s.ci_size == 3;
+    const bool tex = tile != ~0u;
+    switch ((two ? 4 : 0) | (b32 ? 2 : 0) | (tex ? 1 : 0)) {
+    case 0: span_pixel_t<false, false, false>(x, y, p, cvg, tile); break;
+    case 1: span_pixel_t<false, false, true>(x, y, p, cvg, tile); break;
+    case 2: span_pixel_t<false, true, false>(x, y, p, cvg, tile); break;
+    case 3: span_pixel_t<false, true, true>(x, y, p, cvg, tile); break;
+    case 4: span_pixel_t<true, false, false>(x, y, p, cvg, tile); break;
+    case 5: span_pixel_t<true, false, true>(x, y, p, cvg, tile); break;
+    case 6: span_pixel_t<true, true, false>(x, y, p, cvg, tile); break;
+    default: span_pixel_t<true, true, true>(x, y, p, cvg, tile); break;
+    }
 }
 
 // ---------------------------------------------------------------- primitivas
@@ -846,28 +863,62 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         const int x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
         const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
         const int64_t dy = y - (yh >> 2);
-        int64_t row[8];
-        for (int k = 0; k < 8; ++k) row[k] = int64_t(base[k]) + int64_t(dde[k]) * dy;
-        for (int x = x0; x <= x1; ++x) {
+        // Faixa de x em que todas as amostras das sublinhas validas caem dentro:
+        // la a cobertura e o total, sem conferir amostra por amostra.
+        int64_t in_lo = INT64_MIN, in_hi = INT64_MAX;
+        uint32_t full = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (!valid[i]) continue;
+            full += 2;
+            for (int j = 0; j < 2; ++j) {
+                const int64_t off = kCvgX[i][j] << 13;
+                // (x << 16) + off >= left  e  (x << 16) + off < right
+                const int64_t lo = -((off - int64_t(left[i])) >> 16);   // ceil((left - off) / 65536)
+                const int64_t hi = (int64_t(right[i]) - 1 - off) >> 16;  // floor((right - 1 - off) / 65536)
+                in_lo = std::max(in_lo, lo);
+                in_hi = std::min(in_hi, hi);
+            }
+        }
+        // Atributos em x0; cada passo em x soma ddx exatamente, porque dxp anda
+        // de 65536 em 65536 e a parte fracionaria do produto nao muda.
+        int64_t v[8];
+        {
+            const int64_t dxp = (int64_t(x0) << 16) - xh_row;
+            for (int k = 0; k < 8; ++k) v[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
+        }
+        for (int x = x0; x <= x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += ddx[k]; }()) {
             uint32_t cvg = 0;
-            for (int i = 0; i < 4; ++i) {
-                if (!valid[i]) continue;
-                for (int j = 0; j < 2; ++j) {
-                    const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
-                    if (sx >= left[i] && sx < right[i]) ++cvg;
+            if (x >= in_lo && x <= in_hi) {
+                cvg = full;
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    if (!valid[i]) continue;
+                    for (int j = 0; j < 2; ++j) {
+                        const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
+                        if (sx >= left[i] && sx < right[i]) ++cvg;
+                    }
                 }
             }
             if (!cvg) continue;
             if (cycle == 3) { fill_pixel(x, y); continue; }
-            const int64_t dxp = (int64_t(x) << 16) - xh_row;
-            int64_t v[8];
-            for (int k = 0; k < 8; ++k) v[k] = row[k] + ((int64_t(ddx[k]) * dxp) >> 16);
             int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
             if (tex && persp) {
                 const int64_t ww = v[6] >> 16;
                 if (ww > 0) {
-                    sc = int32_t(std::clamp<int64_t>(((v[4] >> 16) << 15) / ww, -32768, 32767));
-                    tc = int32_t(std::clamp<int64_t>(((v[5] >> 16) << 15) / ww, -32768, 32767));
+                    const int64_t ns = (v[4] >> 16) * 32768, nt = (v[5] >> 16) * 32768;
+                    int64_t qs, qt;
+                    if (std::abs(ns) < (int64_t(1) << 52) && std::abs(nt) < (int64_t(1) << 52)) {
+                        // Abaixo de 2^52 o quociente em double truncado e o da divisao inteira:
+                        // o erro relativo nao alcanca a distancia 1/ww ate o inteiro seguinte.
+                        const double dw = double(ww);
+                        qs = int64_t(double(ns) / dw);
+                        qt = int64_t(double(nt) / dw);
+                    } else {
+                        qs = ns / ww;
+                        qt = nt / ww;
+                    }
+                    sc = int32_t(std::clamp<int64_t>(qs, -32768, 32767));
+                    tc = int32_t(std::clamp<int64_t>(qt, -32768, 32767));
                 }
             }
             if (cycle == 2) {

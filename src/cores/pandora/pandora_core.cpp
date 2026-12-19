@@ -348,6 +348,22 @@ void PandoraCore::render_field() {
     for (uint32_t y = 0; y < h; ++y) {
         const uint32_t fy = (y_off + y * ys) >> 10;
         uint32_t* out = &frame_[size_t(interlaced ? y * 2 + vi_.field : y) * w];
+        // Linha inteira dentro da RDRAM: sem conferir pixel a pixel.
+        const uint64_t last = uint64_t(origin) + (uint64_t(fy) * fb_w + ((x_off + uint64_t(w - 1) * xs) >> 10)) * bpp;
+        if (last + bpp <= rdram_.size()) {
+            const uint8_t* row = rdram_.data() + origin + fy * fb_w * bpp;
+            if (bpp == 4) {
+                for (uint32_t x = 0; x < w; ++x) out[x] = be32(row + ((x_off + x * xs) >> 10) * 4) >> 8;
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint8_t* q = row + ((x_off + x * xs) >> 10) * 2;
+                    const uint32_t p = (uint32_t(q[0]) << 8) | q[1];
+                    const uint32_t r = (p >> 11) & 31, g = (p >> 6) & 31, b = (p >> 1) & 31;
+                    out[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+                }
+            }
+            continue;
+        }
         for (uint32_t x = 0; x < w; ++x) {
             const uint32_t fx = (x_off + x * xs) >> 10;
             const uint32_t a = origin + (fy * fb_w + fx) * bpp;

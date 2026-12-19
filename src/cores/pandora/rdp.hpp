@@ -76,6 +76,8 @@ private:
     void triangle(const uint64_t* w, bool shade, bool tex, bool zbuf);
     void rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_t* w, bool flip);
     void span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+    template <bool Two, bool Bpp32, bool Tex>
+    void span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
     void fill_pixel(int x, int y);
     void copy_pixel(int x, int y, int32_t s, int32_t t, uint32_t tile);
 
