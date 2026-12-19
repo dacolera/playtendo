@@ -24,6 +24,15 @@ inline int32_t clamp9(int32_t v) {
     return v;
 }
 
+// Extensao de 9 bits em que de 0x100 a 0x17F o valor continua positivo e so
+// de 0x180 a 0x1FF e negativo: vale para o K4 (o CombinerLongTailConstants do
+// PeterLemon so bate assim) e para o ruido. Comportamento visto no
+// angrylion-rdp-plus.
+inline int32_t ext9a(uint32_t v) {
+    v &= 0x1FF;
+    return v >= 0x180 ? int32_t(v) - 0x200 : int32_t(v);
+}
+
 // Matrizes de dither da documentacao do RDP (quadrado magico e Bayer 4x4).
 constexpr uint8_t kMagic[16] = {0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0};
 constexpr uint8_t kBayer[16] = {0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2};
@@ -581,7 +590,7 @@ void Rdp::prepare_plan() {
     for (int i = 0; i < 4; ++i) {
         sl[kOne + i] = 256;
         sl[kZero + i] = 0;
-        sl[kK4 + i] = sext(s.k[4], 9);
+        sl[kK4 + i] = ext9a(s.k[4]);
         sl[kK5 + i] = sext(s.k[5], 9);
     }
     const uint32_t keys[3] = {s.key_r, s.key_g, s.key_b};
@@ -704,7 +713,7 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     // mesmos 3 bits servem de ruido para o dither do alpha.
     const uint32_t nz = rand9() & 7;
     const int32_t noise = int32_t((nz << 6) | 0x20);
-    sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = noise >= 0x180 ? noise - 0x200 : noise;
+    sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = ext9a(uint32_t(noise));
     // Dither: o padrao da cor (0 quadrado magico, 1 Bayer, 2 ruido, 3 nenhum)
     // e o do alpha (0 o mesmo padrao, 1 o padrao invertido, 2 ruido, 3 nenhum);
     // com a cor em ruido ou nenhum, o padrao do alpha e o quadrado magico ou
@@ -719,23 +728,30 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     case 2: adith = int32_t(nz); break;
     default: adith = 0; break;
     }
-    for (int i = 0; i < 4; ++i) sl[kComb + i] = cx.comb[i];
+    // COMBINED do pixel anterior (1 ciclo): o valor de 9 bits sem saturar.
+    for (int i = 0; i < 4; ++i) sl[kComb + i] = sext(uint32_t(cx.comb[i]), 9);
 
     // Combiner: (A - B) * C + D em cada canal, resultado com 9 bits de sinal
     // sem saturar entre os ciclos.
+    int32_t raw[4] = {};
     auto run_cycle = [&](int cyc) {
         int32_t r[4];
         for (int ch = 0; ch < 4; ++ch) {
             const int32_t v = ((sl[ia[cyc][ch]] - sl[ib[cyc][ch]]) * sl[ic[cyc][ch]] + (sl[id[cyc][ch]] << 8) + 0x80) >> 8;
-            r[ch] = sext(uint32_t(v), 9);
+            r[ch] = v & 0x1FF;
         }
-        for (int ch = 0; ch < 4; ++ch) sl[kComb + ch] = r[ch];
+        // O COMBINED entra no ciclo seguinte com a extensao de sinal comum de
+        // 9 bits em todas as entradas: o angrylion trata 0x100-0x17F como
+        // positivo em A, B e D, mas a captura de console do CombinerOverflow
+        // (PeterLemon) mostra o contrario.
+        for (int ch = 0; ch < 4; ++ch) sl[kComb + ch] = sext(uint32_t(r[ch]), 9);
+        for (int ch = 0; ch < 4; ++ch) raw[ch] = r[ch];
     };
     if constexpr (two) run_cycle(0);
     run_cycle(1);
     // So a saida final satura.
-    const Color combined{clamp9(sl[kComb]), clamp9(sl[kComb + 1]), clamp9(sl[kComb + 2]), clamp9(sl[kComb + 3])};
-    cx.comb[0] = combined.r; cx.comb[1] = combined.g; cx.comb[2] = combined.b; cx.comb[3] = combined.a;
+    const Color combined{clamp9(raw[0]), clamp9(raw[1]), clamp9(raw[2]), clamp9(raw[3])};
+    for (int ch = 0; ch < 4; ++ch) cx.comb[ch] = raw[ch];
 
     // Alpha usado no blender e no teste de alpha.
     // cvg_times_alpha multiplica a cobertura pelo alpha; alpha_cvg_select troca o alpha pela cobertura.

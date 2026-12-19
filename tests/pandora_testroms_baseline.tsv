@@ -140,7 +140,7 @@ n64/N64/RDP/32BPP/Triangle/FillZBufferTriangle320x240/Cycle1FillZBufferTriangle3
 n64/N64/RDP/32BPP/Triangle/Plot/FillTriangle/LeftMajorTriangle320x240/LeftMajorTriangle32BPP320X240.N64	875F1579
 n64/N64/RDP/32BPP/Triangle/Plot/FillTriangle/RightMajorTriangle320x240/RightMajorTriangle32BPP320X240.N64	875F1579
 n64/N64/RDP/8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64	0E777B2F
-n64/N64/RDP/CombinerLongTailConstants/CombinerLongTailConstants.N64	860D254E
+n64/N64/RDP/CombinerLongTailConstants/CombinerLongTailConstants.N64	27398290
 n64/N64/RDP/CombinerOverflow/CombinerOverflow.N64	6CE6D102
 n64/N64/RDP/LoadTLUT/LoadTLUT_b16_b4.N64	5DDD760B
 n64/N64/RDP/RDPTex0And1/RDPTex0And1.N64	16F96ABC
