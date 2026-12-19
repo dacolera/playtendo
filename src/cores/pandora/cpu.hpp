@@ -130,6 +130,9 @@ private:
 
     void exception(uint32_t code, uint32_t ce = 0, bool tlb_refill = false, bool xtlb = false);
     void cop2(uint32_t op);
+    bool flush_ok() const;
+    uint32_t flush_s(uint32_t r) const;
+    uint64_t flush_d(uint64_t r) const;
     void tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb);
     void address_error(uint64_t vaddr, Access acc);
     // Traduz; em erro toma a excecao e devolve false.
