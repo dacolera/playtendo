@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
-<header class="top"><div class="wrap"><a class="brand" href="index.html">playtendo</a><nav><a href="index.html" aria-current="page">Início</a><a href="compat/vega.html">Vega (NES)</a><a href="compat/atlas.html">Atlas (SNES)</a><a href="https://github.com/dacolera/playtendo">GitHub</a></nav></div></header>
+<header class="top"><div class="wrap"><a class="brand" href="index.html">playtendo</a><nav><a href="index.html" aria-current="page">Início</a><a href="compat/vega.html">Vega (NES)</a><a href="compat/atlas.html">Atlas (SNES)</a><a href="compat/pandora.html">Pandora (N64)</a><a href="https://github.com/dacolera/playtendo">GitHub</a></nav></div></header>
 <main class="wrap">
 <h1>playtendo</h1>
 <p class="lede">Emulador unificado de NES, SNES e Nintendo 64 para PS5 (homebrew), com cores escritos do zero em C++20. A meta é precisão: emulação de baixo nível sempre que possível, medida contra os melhores emuladores existentes.</p>
@@ -16,17 +16,17 @@
 <div class="cards">
 <div class="card"><h3>Vega</h3><div class="sub">NES, Famicom, Famicom Disk System, Vs. System</div><a class="more" href="compat/vega.html">Compatibilidade</a></div>
 <div class="card"><h3>Atlas</h3><div class="sub">SNES e Super Famicom, com coprocessadores e MSU-1</div><a class="more" href="compat/atlas.html">Compatibilidade</a></div>
-<div class="card"><h3>Pandora</h3><div class="sub">Nintendo 64, em construção. CPU VR4300, RSP e RDP (gráficos em software) prontos; próximas etapas: microcódigo dos jogos rodando de ponta a ponta, caches e temporização. Nos testes de hardware do PeterLemon, 130 de 371 telas são idênticas à captura do console e outras dezenas só diferem pela escala da captura.</div></div>
+<div class="card"><h3>Pandora</h3><div class="sub">Nintendo 64, emulação de baixo nível: CPU VR4300 com recompilador, RSP com o microcódigo dos jogos e RDP em software</div><a class="more" href="compat/pandora.html">Compatibilidade</a></div>
 </div>
 </main>
 <footer><div class="wrap">playtendo, BSD 3-Clause. Nenhuma ROM, BIOS ou imagem de jogo é distribuída: as páginas listam só o nome do arquivo testado e o resultado automático.</div></footer>
 <script>
 "use strict";
-Promise.all(["vega", "atlas"].map((c) => fetch(`compat/data/${c}.json`).then((r) => r.json()))).then((all) => {
+Promise.all(["vega", "atlas", "pandora"].map((c) => fetch(`compat/data/${c}.json`).then((r) => r.json()))).then((all) => {
   const box = document.getElementById("home");
   for (const d of all) {
     const ok = d.summary.ok || 0, total = d.games.length;
-    const name = d.core === "vega" ? "Vega (NES)" : "Atlas (SNES)";
+    const name = { vega: "Vega (NES)", atlas: "Atlas (SNES)", pandora: "Pandora (N64)" }[d.core];
     const card = document.createElement("div");
     card.className = "card";
     card.innerHTML = `<h3>${name}</h3><div class="big">${(100 * ok / total).toFixed(1).replace(".", ",")}%</div>` +
