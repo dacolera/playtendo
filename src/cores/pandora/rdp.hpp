@@ -287,6 +287,7 @@ private:
     std::vector<uint8_t> hidden_;
     bool s0_only_ = false;
     // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
+    static void persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);
     template <class Row> static bool sample0(const Row& r, int x) {
         const int64_t sx = int64_t(x) << 16;
         return r.valid[0] && sx >= r.left[0] && sx < r.right[0];
