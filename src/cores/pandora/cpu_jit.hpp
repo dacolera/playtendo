@@ -56,6 +56,8 @@ private:
     EnterFn enter_ = nullptr;
     const uint8_t* epilogue_ = nullptr;  // eax = ciclos; restaura e volta
     const uint8_t* ret_ = nullptr;       // volta com os ciclos ja acumulados (r14d)
+    const uint8_t* thunk_exec_ = nullptr;        // salto para CpuJitHelpers::exec (alcancavel por rel32)
+    const uint8_t* thunk_exec_delay_ = nullptr;
     const uint8_t* dispatch_ = nullptr;  // rax = proximo pc: salta para o bloco dele ou volta
     uint8_t code_page_[kPages] = {};
     // Blocos por [kseg0/kseg1][pagina] -> 1024 entradas (uma por instrucao).

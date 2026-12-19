@@ -19,6 +19,7 @@ constexpr uint32_t kMaxBlock = 128;
 constexpr int32_t gpr_off(int r) { return int32_t(offsetof(RspState, gpr) + 4 * size_t(r)); }
 constexpr int32_t kPc = int32_t(offsetof(RspState, pc));
 constexpr int32_t kNpc = int32_t(offsetof(RspState, npc));
+constexpr int32_t vr_off(int r, int byte) { return int32_t(offsetof(RspState, vr) + 16 * size_t(r) + size_t(byte)); }
 
 bool is_branch(uint32_t op) {
     switch (op >> 26) {
@@ -306,8 +307,56 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         case 0x28: case 0x29: case 0x2B:
             emit_mem(op);
             return;
-        case 0x32: call_with(&RspJitHelpers::lwc2, op); return;
-        case 0x3A: call_with(&RspJitHelpers::swc2, op); return;
+        case 0x32: case 0x3A: {
+            // LSV/LLV/LDV e SSV/SLV/SDV com elemento par: os bytes caem em
+            // elementos inteiros do registro (u16 little-endian no host).
+            const uint32_t type = (op >> 11) & 31, el = (op >> 7) & 15;
+            const uint32_t size = 1u << type;
+            if (type < 1 || type > 3 || (el & 1) || el + size > 16) {
+                call_with((op >> 26) == 0x32 ? &RspJitHelpers::lwc2 : &RspJitHelpers::swc2, op);
+                return;
+            }
+            const int vt = (op >> 16) & 31;
+            const int32_t off = int32_t(op << 25) >> 25;
+            dmem_addr(rs, uint32_t(off * int32_t(size)));
+            Label slow, done;
+            e.alu_r_imm(CMP, RAX, 0x1000 - size);
+            e.jcc(A, slow);
+            if ((op >> 26) == 0x32) {
+                if (size == 2) {
+                    e.movzx16_r_mi(RCX, R13, RAX);
+                    e.rol16(RCX, 8);
+                    e.mov16_m_r(RBX, vr_off(vt, int(el)), RCX);
+                } else {
+                    for (uint32_t k = 0; k < size; k += 4) {
+                        if (k) e.alu_r_imm(ADD, RAX, 4);
+                        e.mov_r_mi(RCX, R13, RAX);
+                        e.bswap(RCX);
+                        e.shift_imm(ROL, RCX, 16);
+                        e.mov_m_r(RBX, vr_off(vt, int(el + k)), RCX);
+                    }
+                }
+            } else {
+                if (size == 2) {
+                    e.movzx16_r_m(RCX, RBX, vr_off(vt, int(el)));
+                    e.rol16(RCX, 8);
+                    e.mov_mi_r16(R13, RAX, RCX);
+                } else {
+                    for (uint32_t k = 0; k < size; k += 4) {
+                        if (k) e.alu_r_imm(ADD, RAX, 4);
+                        e.mov_r_m(RCX, RBX, vr_off(vt, int(el + k)));
+                        e.shift_imm(ROL, RCX, 16);
+                        e.bswap(RCX);
+                        e.mov_mi_r(R13, RAX, RCX);
+                    }
+                }
+            }
+            e.jmp(done);
+            e.bind(slow);
+            call_with((op >> 26) == 0x32 ? &RspJitHelpers::lwc2 : &RspJitHelpers::swc2, op);
+            e.bind(done);
+            return;
+        }
         default:
             call_exec(op);  // COP0 e o que sobrar
             return;
