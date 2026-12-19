@@ -17,7 +17,14 @@
 //   --sweep      aperta Start e A em ciclos e classifica a imagem do VI no fim:
 //                ok, black (uma cor so e parada por 10 s) ou frozen (parada
 //                por 30 s); imprime uma linha SWEEP
+//   --input ARQ  roteiro do controle 1, uma linha por trecho:
+//                QUADRO_INICIAL QUADRO_FINAL [botoes] [X=n] [Y=n]
+//                botoes: A B Z START L R UP DOWN LEFT RIGHT CU CD CL CR;
+//                X e Y do analogico de -80 a 80 (Y positivo para cima)
 #include <algorithm>
+#include <sstream>
+#include <string>
+#include <vector>
 #include <cstdio>
 #include <ctime>
 #include <cstdlib>
@@ -61,6 +68,7 @@ int main(int argc, char** argv) {
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
     bool regs = false, hash = false, timing = false, sweep = false, pak = false;
+    const char* input_path = nullptr;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -83,6 +91,7 @@ int main(int argc, char** argv) {
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--sweep") sweep = true;
         else if (a == "--pak") pak = true;
+        else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
         else if (a == "--emux") emux = true;
@@ -119,6 +128,32 @@ int main(int argc, char** argv) {
         return 3;
     }
     playtendo::InputFrame in{};
+    struct Span { uint64_t from, to; uint32_t buttons; int x, y; };
+    std::vector<Span> script;
+    if (input_path) {
+        std::ifstream sf(input_path);
+        if (!sf) { std::fprintf(stderr, "nao abriu %s\n", input_path); return 1; }
+        const std::pair<const char*, uint32_t> names[] = {
+            {"A", playtendo::BTN_A}, {"B", playtendo::BTN_B}, {"Z", playtendo::BTN_Z}, {"START", playtendo::BTN_START},
+            {"L", playtendo::BTN_L}, {"R", playtendo::BTN_R}, {"UP", playtendo::BTN_UP}, {"DOWN", playtendo::BTN_DOWN},
+            {"LEFT", playtendo::BTN_LEFT}, {"RIGHT", playtendo::BTN_RIGHT}, {"CU", playtendo::BTN_C_UP},
+            {"CD", playtendo::BTN_C_DOWN}, {"CL", playtendo::BTN_C_LEFT}, {"CR", playtendo::BTN_C_RIGHT}};
+        for (std::string line; std::getline(sf, line);) {
+            std::istringstream ls(line);
+            Span sp{};
+            if (!(ls >> sp.from >> sp.to)) continue;
+            for (std::string tok; ls >> tok;) {
+                if (tok.rfind("X=", 0) == 0) sp.x = std::atoi(tok.c_str() + 2);
+                else if (tok.rfind("Y=", 0) == 0) sp.y = std::atoi(tok.c_str() + 2);
+                else {
+                    bool found = false;
+                    for (const auto& [n, b] : names) if (tok == n) { sp.buttons |= b; found = true; }
+                    if (!found) { std::fprintf(stderr, "botao desconhecido: %s\n", tok.c_str()); return 1; }
+                }
+            }
+            script.push_back(sp);
+        }
+    }
     uint64_t still = 0;
     uint32_t last_crc = 0;
     // Tempo de CPU desta thread (a da emulacao) e de relogio nos quadros: as
@@ -133,6 +168,16 @@ int main(int argc, char** argv) {
     for (uint64_t i = 0; i < frames; ++i) {
         // Varredura: Start e A alternados a cada 5 s, apertados por 6 quadros,
         // para passar das telas de titulo.
+        if (input_path) {
+            in.port[0] = {};
+            for (const Span& sp : script) {
+                if (i < sp.from || i > sp.to) continue;
+                in.port[0].buttons |= sp.buttons;
+                // O core divide por 400 e inverte Y (convencao do SDL: positivo para baixo).
+                if (sp.x) in.port[0].analog_x = int16_t(std::clamp(sp.x * 400, -32767, 32767));
+                if (sp.y) in.port[0].analog_y = int16_t(std::clamp(-sp.y * 400, -32767, 32767));
+            }
+        }
         if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
         core.run_frame(in, true);
         if (sweep) {
