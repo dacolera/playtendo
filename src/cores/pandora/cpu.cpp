@@ -540,7 +540,7 @@ void Cpu::advance(uint32_t instrs, uint32_t cycles) {
 uint32_t Cpu::run(uint32_t budget) {
     uint32_t used = 0;
     jctx_.exit = 0;
-    const bool jit = jit_ && jit_on_ && !trace_ && fast_ram_;
+    const bool jit = jit_ && jit_on_ && !trace_ && fast_ram_ && !slow_mem_;
     while (used < budget && !jctx_.exit) {
         if (jit && !s.branch && kernel_mode() && !(s.pc & 3)) {
             const uint64_t pc = s.pc;
