@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <utility>
 #include "rdp.hpp"
 
@@ -787,21 +788,53 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
         dsdx = int16_t(w[1] >> 16);
         dtdy = int16_t(w[1]);
     }
+    // Preenchimento e copia nao guardam estado entre pixels: linhas grandes
+    // vao para as threads sempre que a imagem de cor nao da a volta nos 24 bits.
+    if (pool_ && fillcopy && (cycle == 3 || textured) && cx0 <= cx1 && cy1 - cy0 + 1 >= 4) {
+        const uint64_t bpp = s.ci_size == 3 ? 4 : s.ci_size == 2 ? 2 : 1;
+        const uint64_t area = uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1);
+        const bool fits = uint64_t(s.ci_addr & 0xFFFFFF) + uint64_t(cy1 + 1) * s.ci_width * bpp <= 0x1000000;
+        if (fits && area >= (cycle == 3 ? 4096u : 1024u)) {
+            std::atomic<int> next{cy0};
+            pool_->run([&](unsigned) {
+                for (int y; (y = next.fetch_add(1, std::memory_order_relaxed)) <= cy1;) {
+                    for (int x = cx0; x <= cx1; ++x) {
+                        if (cycle == 3) {
+                            fill_pixel(x, y);
+                            continue;
+                        }
+                        const int dx = x - x0, dy = y - y0;
+                        int32_t sc, tc;
+                        if (flip) {
+                            sc = S + ((dsdx * dy) >> 5);
+                            tc = T + ((dtdy * dx) >> 7);
+                        } else {
+                            sc = S + ((dsdx * dx) >> 7);
+                            tc = T + ((dtdy * dy) >> 5);
+                        }
+                        copy_pixel(x, y, sc, tc, tile);
+                    }
+                }
+            });
+            return;
+        }
+    }
     // Retangulo em 1 ou 2 ciclos: um span_pixel por pixel, entao as linhas
     // podem ir para as threads nas mesmas condicoes dos triangulos.
     if (pool_ && cycle < 2 && cx0 <= cx1 && cy1 - cy0 + 1 >= 4 &&
         uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1) >= 256 && parallel_ok(cy0, cy1)) {
         const uint32_t width = uint32_t(cx1 - cx0 + 1), rows = uint32_t(cy1 - cy0 + 1);
         const uint32_t noise0 = s.noise;
-        const unsigned n = pool_->size();
+        std::atomic<uint32_t> next{0};
         int32_t last_comb[4] = {};
-        pool_->run([&](unsigned id) {
+        pool_->run([&](unsigned) {
             int32_t sl[kSlots];
             std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
             uint32_t noise = 0;
             int32_t comb[4] = {s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
             PixCtx cx{sl, &noise, comb};
-            for (uint32_t i = id; i < rows; i += n) {
+            // Linhas distribuidas sob demanda: cada uma nao depende da ordem.
+            for (uint32_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < rows;) {
                 const int y = cy0 + int(i);
                 noise = lcg_jump(noise0, i * width);
                 for (int x = cx0; x <= cx1; ++x) {
@@ -912,56 +945,110 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     t.tex = tex;
     t.persp = persp;
 
-    // Primeira fase: bordas de cada linha e atributos no primeiro x.
+    // Bordas de uma linha e atributos no primeiro x; false se nao ha pixel.
+    auto setup_row = [&](int y, TriRow& r) -> bool {
+        r.y = y;
+    int64_t minx = INT64_MAX, maxx = INT64_MIN;
+    for (int i = 0; i < 4; ++i) {
+        const int32_t sy = y * 4 + i;
+        r.valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
+        const int64_t xhs = int64_t(xh) + ((int64_t(dxh) * (sy - y0s)) >> 2);
+        const int64_t xms = sy < ym ? int64_t(xm) + ((int64_t(dxm) * (sy - y0s)) >> 2) : int64_t(xl) + ((int64_t(dxl) * (sy - ym)) >> 2);
+        int64_t lx = lft ? xhs : xms, rx = lft ? xms : xhs;
+        lx = std::max<int64_t>(lx, scx0);
+        rx = std::min<int64_t>(rx, scx1);
+        if (lx >= rx) r.valid[i] = false;
+        r.left[i] = int32_t(std::clamp<int64_t>(lx, INT32_MIN, INT32_MAX));
+        r.right[i] = int32_t(std::clamp<int64_t>(rx, INT32_MIN, INT32_MAX));
+        if (r.valid[i]) {
+            minx = std::min<int64_t>(minx, lx >> 16);
+            maxx = std::max<int64_t>(maxx, (rx - 1) >> 16);
+        }
+    }
+    if (minx > maxx) return false;
+    r.x0 = int(std::max<int64_t>(minx, 0));
+    r.x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
+    if (r.x0 > r.x1) return false;  // nenhum x dentro da imagem: nada a desenhar
+    const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
+    const int64_t dy = y - (yh >> 2);
+    // Faixa de x em que todas as amostras das sublinhas validas caem dentro:
+    // la a cobertura e o total, sem conferir amostra por amostra.
+    r.in_lo = INT64_MIN;
+    r.in_hi = INT64_MAX;
+    r.full = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!r.valid[i]) continue;
+        r.full += 2;
+        for (int j = 0; j < 2; ++j) {
+            const int64_t off = kCvgX[i][j] << 13;
+            // (x << 16) + off >= left  e  (x << 16) + off < right
+            r.in_lo = std::max(r.in_lo, -((off - int64_t(r.left[i])) >> 16));    // ceil((left - off) / 65536)
+            r.in_hi = std::min(r.in_hi, (int64_t(r.right[i]) - 1 - off) >> 16);  // floor((right - 1 - off) / 65536)
+        }
+    }
+    // Atributos em x0; cada passo em x soma ddx exatamente, porque dxp anda
+    // de 65536 em 65536 e a parte fracionaria do produto nao muda.
+    const int64_t dxp = (int64_t(r.x0) << 16) - xh_row;
+    for (int k = 0; k < 8; ++k) r.v0[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
+    r.count = 0;
+    r.noise_at = 0;
+        return true;
+    };
+
+    // Sem ruido no combiner os valores do gerador nao importam, so quantos
+    // passos foram dados: cada thread prepara e desenha as suas linhas numa
+    // passada so.
+    if (pool_ && cycle < 2 && ylast - yfirst + 1 >= 4 && !plan_uses_noise()) {
+        TriRow mid;
+        const int rows = ylast - yfirst + 1;
+        const bool big = setup_row(yfirst + rows / 2, mid) && uint64_t(rows) * uint64_t(mid.x1 - mid.x0 + 1) >= 256;
+        if (big && parallel_ok(yfirst, ylast)) {
+            struct Part {
+                uint32_t total = 0;
+                int last_y = INT32_MIN;
+                int32_t comb[4] = {};
+            };
+            Part parts[8];
+            const unsigned n = pool_->size();
+            const uint32_t noise0 = s.noise;
+            std::atomic<int> next{yfirst};
+            pool_->run([&](unsigned id) {
+                int32_t sl[kSlots];
+                std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
+                uint32_t noise = noise0;
+                int32_t comb[4] = {s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
+                PixCtx cx{sl, &noise, comb};
+                Part& pt = parts[id];
+                // Cada thread pega linhas em ordem crescente: a ultima com pixels
+                // de cada uma e a maior que ela desenhou.
+                for (int y; (y = next.fetch_add(1, std::memory_order_relaxed)) <= ylast;) {
+                    TriRow r;
+                    if (!setup_row(y, r)) continue;
+                    const uint32_t c = tri_row(t, r, cx);
+                    if (!c) continue;
+                    pt.total += c;
+                    pt.last_y = y;
+                    std::copy(comb, comb + 4, pt.comb);
+                }
+            });
+            uint32_t total = 0;
+            const Part* last = nullptr;
+            for (unsigned i = 0; i < n; ++i) {
+                total += parts[i].total;
+                if (parts[i].total && (!last || parts[i].last_y > last->last_y)) last = &parts[i];
+            }
+            s.noise = lcg_jump(noise0, total);
+            if (last) std::copy(last->comb, last->comb + 4, s.comb);
+            return;
+        }
+    }
+
+    // Primeira fase: todas as linhas preparadas.
     rows_.clear();
     uint64_t area = 0;
     for (int y = yfirst; y <= ylast; ++y) {
         TriRow r;
-        r.y = y;
-        int64_t minx = INT64_MAX, maxx = INT64_MIN;
-        for (int i = 0; i < 4; ++i) {
-            const int32_t sy = y * 4 + i;
-            r.valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
-            const int64_t xhs = int64_t(xh) + ((int64_t(dxh) * (sy - y0s)) >> 2);
-            const int64_t xms = sy < ym ? int64_t(xm) + ((int64_t(dxm) * (sy - y0s)) >> 2) : int64_t(xl) + ((int64_t(dxl) * (sy - ym)) >> 2);
-            int64_t lx = lft ? xhs : xms, rx = lft ? xms : xhs;
-            lx = std::max<int64_t>(lx, scx0);
-            rx = std::min<int64_t>(rx, scx1);
-            if (lx >= rx) r.valid[i] = false;
-            r.left[i] = int32_t(std::clamp<int64_t>(lx, INT32_MIN, INT32_MAX));
-            r.right[i] = int32_t(std::clamp<int64_t>(rx, INT32_MIN, INT32_MAX));
-            if (r.valid[i]) {
-                minx = std::min<int64_t>(minx, lx >> 16);
-                maxx = std::max<int64_t>(maxx, (rx - 1) >> 16);
-            }
-        }
-        if (minx > maxx) continue;
-        r.x0 = int(std::max<int64_t>(minx, 0));
-        r.x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
-        if (r.x0 > r.x1) continue;  // nenhum x dentro da imagem: nada a desenhar
-        const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
-        const int64_t dy = y - (yh >> 2);
-        // Faixa de x em que todas as amostras das sublinhas validas caem dentro:
-        // la a cobertura e o total, sem conferir amostra por amostra.
-        r.in_lo = INT64_MIN;
-        r.in_hi = INT64_MAX;
-        r.full = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (!r.valid[i]) continue;
-            r.full += 2;
-            for (int j = 0; j < 2; ++j) {
-                const int64_t off = kCvgX[i][j] << 13;
-                // (x << 16) + off >= left  e  (x << 16) + off < right
-                r.in_lo = std::max(r.in_lo, -((off - int64_t(r.left[i])) >> 16));    // ceil((left - off) / 65536)
-                r.in_hi = std::min(r.in_hi, (int64_t(r.right[i]) - 1 - off) >> 16);  // floor((right - 1 - off) / 65536)
-            }
-        }
-        // Atributos em x0; cada passo em x soma ddx exatamente, porque dxp anda
-        // de 65536 em 65536 e a parte fracionaria do produto nao muda.
-        const int64_t dxp = (int64_t(r.x0) << 16) - xh_row;
-        for (int k = 0; k < 8; ++k) r.v0[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
-        r.count = 0;
-        r.noise_at = 0;
+        if (!setup_row(y, r)) continue;
         area += uint64_t(r.x1 - r.x0 + 1);
         rows_.push_back(r);
     }
@@ -980,14 +1067,14 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             total += r.count;
         }
         const uint32_t noise0 = s.noise;
-        const unsigned n = pool_->size();
-        pool_->run([&](unsigned id) {
+        std::atomic<size_t> next{0};
+        pool_->run([&](unsigned) {
             int32_t sl[kSlots];
             std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
             uint32_t noise = 0;
             int32_t comb[4] = {s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
             PixCtx cx{sl, &noise, comb};
-            for (size_t i = id; i < rows_.size(); i += n) {
+            for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < rows_.size();) {
                 TriRow& r = rows_[i];
                 if (!r.count) continue;
                 noise = lcg_jump(noise0, r.noise_at);
@@ -1029,8 +1116,9 @@ uint32_t Rdp::tri_row_count(const TriRow& r) const {
     return n;
 }
 
-void Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
+uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
     const int y = r.y;
+    uint32_t calls = 0;
     int64_t v[8];
     for (int k = 0; k < 8; ++k) v[k] = r.v0[k];
     for (int x = r.x0; x <= r.x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += t.ddx[k]; }()) {
@@ -1080,12 +1168,23 @@ void Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         px.z = uint32_t(std::clamp<int64_t>(z, 0, 0x3FFFF));
         px.dzpix = t.dzpix;
         span_pixel(cx, x, y, px, cvg, t.tex ? t.tile : ~0u);
+        ++calls;
     }
+    return calls;
 }
 
 // O caminho paralelo so vale quando nenhum pixel depende do anterior: um
 // passo do ruido por pixel, combiner sem a entrada COMBINED no primeiro ciclo
 // e imagens de cor e Z sem sobreposicao nas linhas y0 a y1.
+bool Rdp::plan_uses_noise() const {
+    const bool two = ((s.other_modes >> 52) & 3) == 1;
+    for (int cyc = two ? 0 : 1; cyc < 2; ++cyc)
+        for (int ch = 0; ch < 4; ++ch)
+            for (uint8_t v : {plan_.a[cyc][ch], plan_.b[cyc][ch], plan_.c[cyc][ch], plan_.d[cyc][ch]})
+                if (v >= kNoise && v < kNoise + 4) return true;
+    return false;
+}
+
 bool Rdp::parallel_ok(int y0, int y1) const {
     const uint64_t om = s.other_modes;
     if ((om & 1) && ((om >> 1) & 1)) return false;                     // alpha compare com limite aleatorio
@@ -1110,7 +1209,19 @@ bool Rdp::parallel_ok(int y0, int y1) const {
     return true;
 }
 
+void Rdp::for_rows(int rows, const std::function<void(int)>& fn) {
+    if (!pool_ || rows < 8) {
+        for (int y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    std::atomic<int> next{0};
+    pool_->run([&](unsigned) {
+        for (int y; (y = next.fetch_add(1, std::memory_order_relaxed)) < rows;) fn(y);
+    });
+}
+
 void Rdp::set_threads(unsigned helpers) {
+    helpers = std::min(helpers, 7u);  // os resultados parciais por thread cabem em 8 entradas
     threads_ = helpers;
     pool_.reset();
     if (helpers) pool_ = std::make_unique<WorkerPool>(helpers);

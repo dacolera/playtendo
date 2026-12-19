@@ -5,6 +5,7 @@
 // shade/textura/Z, TMEM de 4 KB, combiner, blender, Z-buffer e dither.
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -54,6 +55,9 @@ public:
     // Threads auxiliares para os pixels de triangulos grandes (0: so serial).
     // O resultado e o mesmo com qualquer numero de threads.
     void set_threads(unsigned helpers);
+    // Roda fn(y) para y de 0 a rows - 1 nas threads do RDP (linhas
+    // independentes entre si; a ordem nao pode importar).
+    void for_rows(int rows, const std::function<void(int)>& fn);
 
     RdpState s;
 
@@ -115,9 +119,10 @@ private:
         uint32_t cycle, tile;
         bool tex, persp;
     };
-    void tri_row(const TriSetup& t, TriRow& r, PixCtx& cx);
+    uint32_t tri_row(const TriSetup& t, TriRow& r, PixCtx& cx);  // devolve as chamadas de span_pixel
     uint32_t tri_row_count(const TriRow& r) const;
     bool parallel_ok(int y0, int y1) const;
+    bool plan_uses_noise() const;
     std::vector<TriRow> rows_;
     std::unique_ptr<WorkerPool> pool_;
     unsigned threads_ = 0;

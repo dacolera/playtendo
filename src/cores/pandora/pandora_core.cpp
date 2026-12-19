@@ -351,7 +351,9 @@ void PandoraCore::render_field() {
     const uint32_t xs = vi_.x_scale & 0xFFF, ys = vi_.y_scale & 0xFFF;
     const uint32_t x_off = (vi_.x_scale >> 16) & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
     const uint32_t bpp = type == 3 ? 4 : 2;
-    for (uint32_t y = 0; y < h; ++y) {
+    // Cada linha so le a RDRAM e grava a sua linha do quadro.
+    rdp_.for_rows(int(h), [&](int yi) {
+        const uint32_t y = uint32_t(yi);
         const uint32_t fy = (y_off + y * ys) >> 10;
         uint32_t* out = &frame_[size_t(interlaced ? y * 2 + vi_.field : y) * w];
         // Linha inteira dentro da RDRAM: sem conferir pixel a pixel.
@@ -368,7 +370,7 @@ void PandoraCore::render_field() {
                     out[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
                 }
             }
-            continue;
+            return;
         }
         for (uint32_t x = 0; x < w; ++x) {
             const uint32_t fx = (x_off + x * xs) >> 10;
@@ -386,7 +388,7 @@ void PandoraCore::render_field() {
             }
             out[x] = c;
         }
-    }
+    });
 }
 
 const uint32_t* PandoraCore::get_framebuffer(uint32_t& width, uint32_t& height) const {
