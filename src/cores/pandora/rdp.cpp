@@ -25,8 +25,8 @@ inline int32_t clamp9(int32_t v) {
 }
 
 // Matrizes de dither da documentacao do RDP (quadrado magico e Bayer 4x4).
-constexpr uint8_t kMagic[16] = {0, 6, 1, 7, 4, 2, 5, 3, 1, 7, 0, 6, 5, 3, 4, 2};
-constexpr uint8_t kBayer[16] = {0, 4, 1, 5, 6, 2, 7, 3, 1, 5, 0, 4, 7, 3, 6, 2};
+constexpr uint8_t kMagic[16] = {0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0};
+constexpr uint8_t kBayer[16] = {0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2};
 
 // Compressao do Z de 18 bits para 14 (expoente de 3 bits + mantissa de 11).
 struct ZFormat { uint32_t base, shift; };
@@ -50,16 +50,31 @@ uint32_t dz_encode(uint32_t dz) {
     return ((dz & 0xFF00) ? 8u : 0u) | ((dz & 0xF0F0) ? 4u : 0u) | ((dz & 0xCCCC) ? 2u : 0u) | ((dz & 0xAAAA) ? 1u : 0u);
 }
 
-// Divisao exata do blender por d (1 a 63) para numeradores ate 2^16:
-// ceil(2^32 / d) erra menos que d / 2^32 por unidade.
-struct RecipTable {
-    uint64_t v[64];
-    constexpr RecipTable() : v{} {
-        for (int d = 1; d < 64; ++d) v[d] = ((1ull << 32) + uint64_t(d) - 1) / uint64_t(d);
+// Divisor do blender sem force: um divisor sem restauracao de 8 bits de
+// quociente com resto de so 3 bits. Indice = divisor de 4 bits (a soma dos
+// fatores sem os 2 bits baixos, mais 4, dividida por 4) << 11 | numerador de
+// 11 bits (soma dos produtos >> 2). Ate d = 8 da o quociente inteiro em 8
+// bits; com fatores somando mais que 1 (d > 8) o resto truncado da o lixo do
+// hardware. Comportamento do angrylion-rdp-plus (analise, nao copia).
+struct BlendDivTable {
+    uint8_t v[0x8000];
+    constexpr BlendDivTable() : v{} {
+        for (uint32_t i = 0; i < 0x8000; ++i) {
+            const uint32_t d = (i >> 11) & 15, n = i & 0x7FF;
+            uint32_t rem = ((n >> 8) - d) & 7, q = 0;
+            bool sub = false;
+            for (int bit = 7; bit >= 0; --bit) {
+                const uint32_t t = (rem << 1) + ((n >> bit) & 1) + (sub ? 16 - d : d);
+                rem = t & 7;
+                sub = t & 16;
+                q |= uint32_t(sub) << bit;
+            }
+            v[i] = uint8_t(q);
+        }
     }
 };
-constexpr RecipTable kRecipT;
-constexpr const uint64_t* kRecip = kRecipT.v;
+const BlendDivTable kBlendDivT;  // montada na carga (grande demais para constexpr)
+const uint8_t* const kBlendDiv = kBlendDivT.v;
 
 // Posicoes horizontais das duas amostras de cobertura em cada subscanline
 // (oitavos de pixel).
@@ -649,6 +664,7 @@ void Rdp::prepare_plan() {
     m.zmode = uint8_t((om >> 10) & 3);
     m.cvg_dest = uint8_t((om >> 8) & 3);
     m.dither = uint8_t((om >> 38) & 3);
+    m.alpha_dither = uint8_t((om >> 36) & 3);
 }
 
 template <bool Two, bool Bpp32, bool Tex>
@@ -683,8 +699,26 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     }
     const Color shade = p.shade;
     sl[kShade] = shade.r; sl[kShade + 1] = shade.g; sl[kShade + 2] = shade.b; sl[kShade + 3] = shade.a;
-    const int32_t noise = int32_t(rand9() & 0xFF);
-    sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = noise;
+    // Um sorteio por pixel: o ruido do combiner tem so 8 valores, 0x20 a 0x1E0
+    // de 0x40 em 0x40, e os acima de 0x17F contam como negativos (9 bits). Os
+    // mesmos 3 bits servem de ruido para o dither do alpha.
+    const uint32_t nz = rand9() & 7;
+    const int32_t noise = int32_t((nz << 6) | 0x20);
+    sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = noise >= 0x180 ? noise - 0x200 : noise;
+    // Dither: o padrao da cor (0 quadrado magico, 1 Bayer, 2 ruido, 3 nenhum)
+    // e o do alpha (0 o mesmo padrao, 1 o padrao invertido, 2 ruido, 3 nenhum);
+    // com a cor em ruido ou nenhum, o padrao do alpha e o quadrado magico ou
+    // Bayer. Com os dois no quadrado magico o alpha nao recebe dither.
+    const uint32_t didx = (uint32_t(y) & 3) * 4 + (uint32_t(x) & 3);
+    const bool pat_magic = (md.dither & 1) == 0;
+    const uint32_t pat = pat_magic ? kMagic[didx] : kBayer[didx];
+    int32_t adith;
+    switch (md.alpha_dither) {
+    case 0: adith = md.dither == 0 ? 0 : int32_t(pat); break;
+    case 1: adith = int32_t(~pat & 7); break;
+    case 2: adith = int32_t(nz); break;
+    default: adith = 0; break;
+    }
     for (int i = 0; i < 4; ++i) sl[kComb + i] = cx.comb[i];
 
     // Combiner: (A - B) * C + D em cada canal, resultado com 9 bits de sinal
@@ -705,11 +739,20 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
 
     // Alpha usado no blender e no teste de alpha.
     // cvg_times_alpha multiplica a cobertura pelo alpha; alpha_cvg_select troca o alpha pela cobertura.
-    int32_t alpha = combined.a;
+    // O alpha 255 vale 256 nessas contas.
+    int32_t alpha = combined.a == 255 ? 256 : combined.a;
     const bool cvg_x_alpha = md.cvg_x_alpha;
     uint32_t pcvg = cvg;  // 0..8
-    if (cvg_x_alpha) pcvg = (uint32_t(alpha) * cvg) >> 8;
-    if (md.alpha_cvg_sel) alpha = cvg_x_alpha ? std::min<int32_t>((alpha * int32_t(cvg)) >> 3, 255) : std::min<int32_t>(int32_t(cvg) << 5, 255);
+    const int32_t ta = (alpha * int32_t(cvg) + 4) >> 3;
+    if (cvg_x_alpha) pcvg = uint32_t(ta >> 5) & 0xF;
+    if (!md.alpha_cvg_sel) {
+        alpha += adith;
+        if (alpha & 0x100) alpha = 255;
+    } else {
+        alpha = std::min<int32_t>(cvg_x_alpha ? ta : int32_t(cvg) << 5, 255);
+    }
+    int32_t shade_a = shade.a + adith;  // shade alpha do blender tambem recebe o dither
+    if (shade_a & 0x100) shade_a = 255;
     if (md.alpha_cmp) {
         const int32_t thr = md.alpha_rand ? int32_t(rand9() & 0xFF) : blend.a;
         if (alpha < thr) return;
@@ -775,11 +818,12 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
             if (!front || !farther || !overflow) {
                 pass = max_z || (overflow ? front : nearer);
             } else {
-                // Interpenetracao: a cobertura cai com a distancia ate o z guardado.
+                // Interpenetracao: a cobertura cai com a distancia ate o z
+                // guardado. O estouro (e com ele a mistura) ja foi decidido com
+                // a cobertura original e nao muda aqui.
                 const uint32_t sh = dz_encode(uint32_t(cdz16) & 0xFFFF);
                 const uint32_t k = uint32_t((oz >> sh) - (zi >> sh)) & 0xF;
-                pcvg = std::min<uint32_t>((k * pcvg) >> 3, 8);
-                overflow = pcvg + mem_cvg >= 8;
+                pcvg = ((k * pcvg) >> 3) & 0xF;
                 pass = true;
             }
             break;
@@ -791,24 +835,29 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     if (aa && pcvg == 0) return;
 
     // Blender: (P * A + M * B) / (A + B), fatores de 5 bits.
-    auto blend_cycle = [&](int cyc, const Color& pix, int32_t pa, bool apply) -> Color {
+    // Sem force o hardware divide pela soma dos fatores (kBlendDiv); com force
+    // so desloca 5 bits, com wrap em 8 bits. O 1o ciclo do modo 2 ciclos nunca
+    // divide. Partial reject: com A = alpha do pixel e B = 1 - A, alpha >= 255
+    // devolve P sem misturar.
+    auto blend_cycle = [&](int cyc, const Color& pix, int32_t pa, bool apply, bool divide) -> Color {
         const uint32_t m1a = md.m1a[cyc], m1b = md.m1b[cyc], m2a = md.m2a[cyc], m2b = md.m2b[cyc];
         const Color* sel[4] = {&pix, &mem, &blend, &fog};
         const Color& P = *sel[m1a];
         const Color& M = *sel[m2a];
         if (!apply) return P;
-        int32_t A = m1b == 0 ? pa : m1b == 1 ? fog.a : m1b == 2 ? shade.a : 0;
+        if (divide && m1b == 0 && m2b == 0 && pa >= 255) return P;
+        int32_t A = m1b == 0 ? pa : m1b == 1 ? fog.a : m1b == 2 ? shade_a : 0;
         int32_t B = m2b == 0 ? (255 - A) : m2b == 1 ? int32_t(mem_cvg << 5) : m2b == 2 ? 255 : 0;
         int32_t a5 = A >> 3, b5 = B >> 3;
         if (m2b == 1) {  // alfa da memoria: os fatores andam pela diferenca de dz
             a5 = (a5 >> shift_a) & 0x3C;
             b5 = (b5 >> shift_b) | 3;
         }
+        const uint32_t dsel = uint32_t((((a5 & ~3) + (b5 & ~3) + 4) >> 2) & 15) << 11;
+        const bool div = divide && !md.force;
         auto mix = [&](int32_t pc, int32_t mc) {
-            int32_t v;
-            if (md.force) v = (pc * a5 + mc * (b5 + 1) + 31) >> 5;
-            else v = int32_t((uint64_t(pc * a5 + mc * (b5 + 1) + (a5 + b5)) * kRecip[a5 + b5 + 1]) >> 32);
-            return std::clamp(v, 0, 255);
+            const int32_t sum = pc * a5 + mc * (b5 + 1);
+            return div ? int32_t(kBlendDiv[dsel | (uint32_t(sum >> 2) & 0x7FF)]) : (sum >> 5) & 0xFF;
         };
         return Color{mix(P.r, M.r), mix(P.g, M.g), mix(P.b, M.b), pix.a};
     };
@@ -816,10 +865,10 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     const bool blend_on = force || (!overflow && aa && farther);
     Color out;
     if constexpr (two) {
-        const Color first = blend_cycle(0, combined, alpha, true);
-        out = blend_cycle(1, first, alpha, blend_on);
+        const Color first = blend_cycle(0, combined, alpha, true, false);
+        out = blend_cycle(1, first, alpha, blend_on, true);
     } else {
-        out = blend_cycle(0, combined, alpha, blend_on);
+        out = blend_cycle(0, combined, alpha, blend_on, true);
     }
     // color_on_cvg: sem estouro da cobertura so a cobertura muda; a cor sai da entrada M do blender.
     if (md.color_on_cvg && !overflow) {
@@ -837,19 +886,24 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     default: new_cvg = mem_cvg; break;
     }
 
-    if constexpr (bpp == 4) {
-        wr32(ca, (uint32_t(out.r) << 24) | (uint32_t(out.g) << 16) | (uint32_t(out.b) << 8) | (new_cvg << 5));
-    } else {
-        int32_t r = out.r, g = out.g, b = out.b;
-        const uint32_t dsel = md.dither;
-        if (dsel != 3) {
-            int32_t dv;
-            if (dsel == 0) dv = kMagic[(y & 3) * 4 + (x & 3)];
-            else if (dsel == 1) dv = kBayer[(y & 3) * 4 + (x & 3)];
-            else dv = int32_t(rand9() & 7);
-            auto dith = [&](int32_t c) { return (c < 248 && (c & 7) > dv) ? c + 8 : c; };
-            r = dith(r); g = dith(g); b = dith(b);
+    // Dither da cor antes de gravar, nos dois tamanhos: o canal sobe para o
+    // proximo multiplo de 8 (ou 255) quando o limiar e menor que os 3 bits
+    // baixos. Com ruido cada canal usa 3 bits proprios do sorteio.
+    int32_t r = out.r, g = out.g, b = out.b;
+    if (md.dither != 3) {
+        uint32_t dr, dg, db;
+        if (md.dither == 2) {
+            const uint32_t n9 = rand9();
+            dr = n9 & 7; dg = (n9 >> 3) & 7; db = (n9 >> 6) & 7;
+        } else {
+            dr = dg = db = pat;
         }
+        auto dith = [](int32_t c, uint32_t d) { return d < uint32_t(c & 7) ? (c > 247 ? 255 : (c & 0xF8) + 8) : c; };
+        r = dith(r, dr); g = dith(g, dg); b = dith(b, db);
+    }
+    if constexpr (bpp == 4) {
+        wr32(ca, (uint32_t(r) << 24) | (uint32_t(g) << 16) | (uint32_t(b) << 8) | (new_cvg << 5));
+    } else {
         wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
         hid_wr(ca, new_cvg);
     }
@@ -1310,6 +1364,7 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
 // passo do ruido por pixel, combiner sem a entrada COMBINED no primeiro ciclo
 // e imagens de cor e Z sem sobreposicao nas linhas y0 a y1.
 bool Rdp::plan_uses_noise() const {
+    if (((s.other_modes >> 36) & 3) == 2) return true;  // dither do alpha com ruido
     const bool two = ((s.other_modes >> 52) & 3) == 1;
     for (int cyc = two ? 0 : 1; cyc < 2; ++cyc)
         for (int ch = 0; ch < 4; ++ch)
@@ -1321,7 +1376,7 @@ bool Rdp::plan_uses_noise() const {
 bool Rdp::parallel_ok(int y0, int y1) const {
     const uint64_t om = s.other_modes;
     if ((om & 1) && ((om >> 1) & 1)) return false;                     // alpha compare com limite aleatorio
-    if (s.ci_size != 3 && ((om >> 38) & 3) == 2) return false;          // dither com ruido
+    if (((om >> 38) & 3) == 2) return false;                            // dither com ruido (sorteio extra)
     const bool two = ((om >> 52) & 3) == 1;
     const int cyc = two ? 0 : 1;
     for (int ch = 0; ch < 4; ++ch)
