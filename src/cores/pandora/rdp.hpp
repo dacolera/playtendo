@@ -38,7 +38,7 @@ struct RdpState {
     uint32_t zi_addr = 0;
     uint32_t sc_xh = 0, sc_yh = 0, sc_xl = 0, sc_yl = 0, sc_field = 0, sc_odd = 0;
     uint32_t noise = 1;
-    uint32_t pad_ = 0;
+    uint32_t min_level = 0;  // nivel minimo de LOD (SET_PRIM_COLOR)
     int32_t comb[4] = {};  // saida do combiner do pixel anterior (entrada COMBINED no modo 1 ciclo)
     RdpTile tile[8];
     uint8_t tmem[4096] = {};
@@ -119,6 +119,8 @@ private:
         int32_t s, t, w;   // coordenadas de textura em s10.5 (ja divididas por w)
         uint32_t z;        // 18 bits
         int32_t dzpix;
+        uint32_t tile0, tile1;  // tile de cada ciclo
+        int32_t lod_frac;  // -1: o pixel nao calcula LOD
     };
 
     // Pipeline de pixel pre-decodificado por primitiva (os registros nao mudam
@@ -171,6 +173,9 @@ private:
         int64_t in_lo, in_hi;
         uint32_t full;
         int64_t v0[8];
+        int32_t sp[3], nsp[3];  // s, t, w no inicio da span (aresta maior) desta linha e da seguinte
+        int unscrx;             // x do inicio da span
+        bool nvalid;            // a linha seguinte tem span
         uint32_t count;      // pixels com cobertura (chamadas de span_pixel)
         uint32_t noise_at;   // passos do gerador antes desta linha
         int32_t comb_out[4];
@@ -180,6 +185,10 @@ private:
         int32_t dzpix;
         uint32_t cycle, tile;
         bool tex, persp;
+        // LOD: calculado quando o modo pede (tex_lod) ou o combiner usa LOD_FRAC.
+        bool dolod, lod_en, sharpen, detail, lft;
+        uint32_t max_level;
+        int32_t dsdy[3];  // derivadas em y de s, t e w sem os 15 bits baixos
     };
     uint32_t tri_row(const TriSetup& t, TriRow& r, PixCtx& cx);  // devolve as chamadas de span_pixel
     uint32_t tri_row_count(const TriRow& r) const;
@@ -288,6 +297,8 @@ private:
     bool s0_only_ = false;
     // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
     static void persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);
+    static void persp_raw(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);
+    void pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px) const;
     template <class Row> static bool sample0(const Row& r, int x) {
         const int64_t sx = int64_t(x) << 16;
         return r.valid[0] && sx >= r.left[0] && sx < r.right[0];
