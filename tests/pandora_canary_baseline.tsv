@@ -1,0 +1,37 @@
+# Baseline da suite Canario do Pandora (tools/pandora_canary.py --update).
+# jogo	status	hash da imagem do VI no ultimo quadro	cores
+n64-systemtest.z64	preto	82ECC096	1
+Super Mario 64 (USA).zip	ok	A98C897D	1840
+F-Zero X (USA).zip	ok	09F541B8	3823
+Legend of Zelda, The - Ocarina of Time (USA).zip	ok	BCDDA6BE	3312
+Star Wars - Rogue Squadron (USA).zip	preto	82ECC096	1
+Star Wars Episode I - Battle for Naboo (USA).zip	preto	07958A76	1
+Indiana Jones and the Infernal Machine (USA).zip	preto	07958A76	1
+World Driver Championship (USA).zip	ok	406BD107	421
+Stunt Racer 64 (USA).zip	ok	963ED147	215
+Last Legion UX (J) [T-Eng].zip	ok	4B86C6BB	477
+Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	ok	43500D8E	1216
+Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation (Japan).zip	ok	77195D03	13
+Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	9786097C	644
+Conker's Bad Fur Day (USA).zip	ok	69ED6CA7	842
+007 - GoldenEye (USA).zip	ok	E343A6F6	39
+Perfect Dark (USA).zip	preto	82ECC096	1
+Banjo-Tooie (USA).zip	preto	82ECC096	1
+Jet Force Gemini (USA).zip	ok	7A4789CF	2782
+Resident Evil 2 (USA).zip	ok	23CB738C	2005
+Pokemon Snap (USA).zip	ok	8629A015	1179
+Paper Mario (USA).zip	ok	D03B2283	1015
+Legend of Zelda, The - Majora's Mask (USA).zip	ok	71BDB338	862
+Mario Tennis (USA).zip	ok	0F479367	6191
+Body Harvest (USA).zip	ok	E079F168	296
+Pilotwings 64 (USA).zip	preto	82ECC096	1
+Tarzan (USA).zip	ok	709871B1	257
+Gauntlet Legends (USA).zip	ok	E772CD1D	1781
+Killer Instinct Gold (USA).zip	ok	9C8CAB80	4445
+Top Gear Rally (USA).zip	ok	F219F2D7	1741
+SpaceStation Silicon Valley (USA).zip	ok	9C759182	188
+Donkey Kong 64 (USA).zip	preto	82ECC096	1
+Doubutsu no Mori (Japan).zip	ok	8CE168B3	3053
+Pokemon Stadium 2 (USA).zip	ok	BBC4C34C	8454
+Yoshi's Story (USA) (En,Ja).zip	preto	82ECC096	1
+Tetris 64 (Japan) (En).zip	ok	4483FC78	169

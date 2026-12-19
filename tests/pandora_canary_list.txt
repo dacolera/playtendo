@@ -1,0 +1,53 @@
+# Suite Canario do Pandora (N64): jogos que isolam uma parte do hardware
+# cada. Validacao rapida de toda mudanca no core (tools/pandora_canary.py);
+# a varredura da biblioteca inteira fica para os marcos.
+#
+# Colunas (separadas por TAB): arquivo na biblioteca, quadros, grupo, o que
+# o jogo testa. Nenhuma ROM entra no repositorio: so o nome do arquivo.
+# Grupos: base, diag (ROM de diagnostico), rsp (microcodigo e RSP), mem
+# (TLB, CIC, Expansion Pak), rdp (framebuffer, RDP e combiner), bus (PI, SI,
+# AI, saves e perifericos).
+#
+# As ROMs de teste do PeterLemon (CPU, CP1, RSP, RDP) ja rodam no ctest
+# (pandora_testroms, tests/pandora_testroms_baseline.tsv).
+
+n64-systemtest.z64	1800	diag	CP0, excecoes de TLB, caches, delay slots e interrupcoes MI/VI/AI/PI/SI (lemmy-64, compilado da fonte)
+
+Super Mario 64 (USA).zip	1800	base	referencia de execucao: F3D padrao, CPU, RSP e RDP comuns
+F-Zero X (USA).zip	1800	rdp	taxa de preenchimento do RDP, FPU da CPU na fisica, 60 quadros estaveis
+Legend of Zelda, The - Ocarina of Time (USA).zip	1800	rdp	framebuffer lido pela CPU (pausa, sol), combiner de 2 ciclos, Lens of Truth
+
+Star Wars - Rogue Squadron (USA).zip	1800	rsp	microcodigo Factor 5 com overlays na IMEM no mesmo quadro, FIFO do RDP, audio MusyX
+Star Wars Episode I - Battle for Naboo (USA).zip	1800	rsp	Factor 5 com mais carga, streaming por DMA, latencia do SP_INTR
+Indiana Jones and the Infernal Machine (USA).zip	1800	rsp	microcodigo proprio que depende dos 48 bits do acumulador do VU
+World Driver Championship (USA).zip	1800	rsp	microcodigo Boss Game Studios fora do F3D, VRCP/VRSQ, display list na DMEM
+Stunt Racer 64 (USA).zip	1800	rsp	Boss Game Studios, troca rapida de tarefas de audio e video, DPC_STATUS
+Last Legion UX (J) [T-Eng].zip	1800	rsp	microcodigo sensivel ao estado inicial da DMEM e dos registros do RSP
+Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	1800	rsp	microcodigo Yukes de animacao esqueletal, VCL/VCH/VCR
+Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation (Japan).zip	1800	rsp	segunda versao do microcodigo Yukes
+Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	1800	rsp	DMA pequenos e desalinhados entre RDRAM e DMEM, SP_RD_LEN/SP_WR_LEN
+
+Conker's Bad Fur Day (USA).zip	1800	mem	codigo mapeado pela TLB (KUSEG/KSEG2), PageMask, F3DEX2 modificado
+007 - GoldenEye (USA).zip	1800	mem	TLB intensa, cadencia entre CPU e RSP
+Perfect Dark (USA).zip	1800	mem	TLB, Expansion Pak, framebuffer lido pela CPU nos visores
+Banjo-Tooie (USA).zip	1800	mem	CIC-NUS-6105 conferido durante o jogo, remapeamentos de TLB
+Jet Force Gemini (USA).zip	1800	mem	CIC-NUS-6105 em tempo de jogo, interrupcoes do CP0 sob carga
+Resident Evil 2 (USA).zip	1800	mem	cartucho de 64 MB, FMV na CPU e no RSP, troca de resolucao do VI
+
+Pokemon Snap (USA).zip	1800	rdp	CPU le o framebuffer RGBA16 gravado pelo RDP para avaliar as fotos
+Paper Mario (USA).zip	1800	rdp	render-to-texture do quadro anterior, Z-buffer de 16 bits com sprites
+Legend of Zelda, The - Majora's Mask (USA).zip	1800	rdp	Expansion Pak, framebuffers auxiliares (motion blur), VI_INTR
+Mario Tennis (USA).zip	1800	rdp	framebuffer copiado como textura do telao, stride e formato do pixel
+Body Harvest (USA).zip	1800	rdp	precisao do Z e dos gradientes, scissor e recorte do rasterizador
+Pilotwings 64 (USA).zip	1800	rdp	correcao de perspectiva da textura, sombras com alpha, VI entrelacado
+
+Tarzan (USA).zip	1800	bus	MusyX: audio posicional no RSP, duplo buffer do AI, AI_DACRATE
+Gauntlet Legends (USA).zip	1800	bus	MusyX com taxa variavel no AI
+Killer Instinct Gold (USA).zip	1800	bus	consumo do FIFO do AI em sincronia com a animacao
+Top Gear Rally (USA).zip	1800	bus	latencia e interrupcao do DMA do PI nas cargas de pista
+SpaceStation Silicon Valley (USA).zip	1800	bus	tamanho da RDRAM informado pelo IPL3 e limpeza da memoria no boot
+Donkey Kong 64 (USA).zip	1800	bus	Expansion Pak obrigatorio, DMA pesado do PI nas trocas de area
+Doubutsu no Mori (Japan).zip	1800	bus	relogio de tempo real no cartucho (comandos 6/7/8 do SI), FlashRAM 1 Mbit
+Pokemon Stadium 2 (USA).zip	1800	bus	SI/PIF com varios perifericos (Transfer Pak), FlashRAM 1 Mbit
+Yoshi's Story (USA) (En,Ja).zip	1800	bus	camadas 2D com combiner e blender, EEPROM 16 Kbit
+Tetris 64 (Japan) (En).zip	1800	bus	Bio Sensor: comandos fora do padrao no Joybus sem travar a leitura dos controles
