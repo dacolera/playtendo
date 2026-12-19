@@ -28,8 +28,6 @@ struct RdpTile {
 
 struct RdpState {
     uint64_t other_modes = 0, combine = 0;
-    uint64_t cmd[44] = {};          // comando em montagem (pode cruzar DP_END)
-    uint32_t cmd_len = 0, start_pending = 0;
     uint32_t fill_color = 0, fog_color = 0, blend_color = 0, prim_color = 0, env_color = 0;
     uint32_t prim_lod_frac = 0, prim_z = 0, prim_dz = 0;
     uint32_t key_r = 0, key_g = 0, key_b = 0;
@@ -43,6 +41,11 @@ struct RdpState {
     int32_t comb[4] = {};  // saida do combiner do pixel anterior (entrada COMBINED no modo 1 ciclo)
     RdpTile tile[8];
     uint8_t tmem[4096] = {};
+    // Montagem dos comandos, feita pela thread principal: longe (uma linha de
+    // cache) do que a thread do RDP assincrono escreve.
+    uint8_t sep_[64] = {};
+    uint64_t cmd[44] = {};          // comando em montagem (pode cruzar DP_END)
+    uint32_t cmd_len = 0, start_pending = 0;
 };
 static_assert(std::has_unique_object_representations_v<RdpState>);
 

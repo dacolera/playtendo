@@ -152,6 +152,16 @@ public:
     void cvtsi2ss_x_r(int x, Reg r) { byte(0xF3); rex(false, x, 0, r); byte(0x0F); byte(0x2A); modrm_rr(x, r); }
     void cvttss2si_r_x(Reg r, int x) { byte(0xF3); rex(false, r, 0, x); byte(0x0F); byte(0x2C); modrm_rr(r, x); }
     void ucomiss_x_x(int a, int b) { rex(false, a, 0, b); byte(0x0F); byte(0x2E); modrm_rr(a, b); }
+    // 128 bits: movdqu de/para [base + index] e [base + disp], troca de bytes por u16.
+    void movdqu_x_mi(int x, Reg base, Reg index) { byte(0xF3); rex(false, x, index, base); byte(0x0F); byte(0x6F); mem_idx(x, base, index); }
+    void movdqu_mi_x(Reg base, Reg index, int x) { byte(0xF3); rex(false, x, index, base); byte(0x0F); byte(0x7F); mem_idx(x, base, index); }
+    void movdqu_x_m(int x, Reg base, int32_t d) { byte(0xF3); rex(false, x, 0, base); byte(0x0F); byte(0x6F); mem(x, base, d); }
+    void movdqu_m_x(Reg base, int32_t d, int x) { byte(0xF3); rex(false, x, 0, base); byte(0x0F); byte(0x7F); mem(x, base, d); }
+    void movdqa_x_x(int dst, int src) { byte(0x66); rex(false, dst, 0, src); byte(0x0F); byte(0x6F); modrm_rr(dst, src); }
+    void psllw_x(int x, uint8_t n) { byte(0x66); rex(false, 0, 0, x); byte(0x0F); byte(0x71); modrm_rr(6, x); byte(n); }
+    void psrlw_x(int x, uint8_t n) { byte(0x66); rex(false, 0, 0, x); byte(0x0F); byte(0x71); modrm_rr(2, x); byte(n); }
+    void por_x_x(int dst, int src) { byte(0x66); rex(false, dst, 0, src); byte(0x0F); byte(0xEB); modrm_rr(dst, src); }
+    void swap16_x(int x, int tmp) { movdqa_x_x(tmp, x); psllw_x(x, 8); psrlw_x(tmp, 8); por_x_x(x, tmp); }
     // op: 0x58 add, 0x59 mul, 0x5C sub, 0x5E div
     void sse_ss(uint8_t op, int dst, int src) { byte(0xF3); rex(false, dst, 0, src); byte(0x0F); byte(op); modrm_rr(dst, src); }
 

@@ -317,6 +317,29 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             // elementos inteiros do registro (u16 little-endian no host).
             const uint32_t type = (op >> 11) & 31, el = (op >> 7) & 15;
             const uint32_t size = 1u << type;
+            if (type == 4 && el == 0) {
+                // LQV/SQV com elemento 0 e endereco alinhado: os 16 bytes de uma vez.
+                const int vt = (op >> 16) & 31;
+                const int32_t off = int32_t(op << 25) >> 25;
+                dmem_addr(rs, uint32_t(off * 16));
+                Label slow, done;
+                e.test_r_imm(RAX, 15);
+                e.jcc(NE, slow);
+                if ((op >> 26) == 0x32) {
+                    e.movdqu_x_mi(0, R13, RAX);
+                    e.swap16_x(0, 1);
+                    e.movdqu_m_x(RBX, vr_off(vt, 0), 0);
+                } else {
+                    e.movdqu_x_m(0, RBX, vr_off(vt, 0));
+                    e.swap16_x(0, 1);
+                    e.movdqu_mi_x(R13, RAX, 0);
+                }
+                e.jmp(done);
+                e.bind(slow);
+                call_with((op >> 26) == 0x32 ? &RspJitHelpers::lwc2 : &RspJitHelpers::swc2, op);
+                e.bind(done);
+                return;
+            }
             if (type < 1 || type > 3 || (el & 1) || el + size > 16) {
                 call_with((op >> 26) == 0x32 ? &RspJitHelpers::lwc2 : &RspJitHelpers::swc2, op);
                 return;
