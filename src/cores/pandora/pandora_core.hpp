@@ -81,6 +81,7 @@ public:
     void set_rsp_trace(std::FILE* out) { rsp_.set_trace(out); }
     void set_rdp_trace(std::FILE* out) { rdp_.set_trace(out); }
     void set_rsp_jit(bool on) { rsp_.set_jit_enabled(on); }
+    void set_cpu_jit(bool on) { cpu_.set_jit_enabled(on); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }
@@ -103,6 +104,8 @@ private:
     void rsp_cop0_write(int reg, uint32_t value) override;
     void rsp_break() override;
     void rsp_catch_up();
+    uint32_t cycles_to_event(uint64_t limit) const;
+    void sync_cpu();
     // Janela maxima (ciclos da CPU) que o RSP pode ficar atras da CPU.
     static constexpr uint32_t kRspWindow = 128;
 
@@ -131,6 +134,10 @@ private:
 
     Cpu cpu_;
     Rsp rsp_;
+    // Lote de CPU em andamento (run_frame): ciclos no inicio e ja entregues.
+    uint64_t batch_base_ = 0;
+    uint32_t batch_synced_ = 0;
+    bool in_batch_ = false;
     Rdp rdp_;
     std::vector<uint8_t> rom_;
     std::vector<uint8_t> rdram_;

@@ -1,0 +1,73 @@
+#pragma once
+// Recompilador da VR4300 para x86-64. Traduz trechos de codigo em kseg0 e
+// kseg1 (RDRAM) em blocos nativos. Cada bloco recebe um limite de ciclos e
+// para exatamente onde o interpretador pararia; ALU inteira, desvios e
+// loads/stores na RDRAM sao nativos, o resto chama o interpretador para
+// aquela instrucao. Excecoes, acessos fora da RDRAM e escritas em paginas
+// com codigo encerram o bloco logo depois da instrucao.
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+
+namespace playtendo::pandora {
+
+class Cpu;
+struct CpuState;
+
+// Estado compartilhado entre os blocos e o resto do emulador.
+struct CpuJitCtx {
+    uint32_t instrs = 0;     // instrucoes executadas pela ultima entrada no codigo nativo
+    uint32_t pending = 0;    // ciclos ja gastos nela (para sincronizar o barramento)
+    uint32_t ram_limit = 0;  // ultimo endereco fisico de onde um bloco pode comecar
+    uint8_t exit = 0;        // pedido para sair do bloco depois da instrucao atual
+    uint8_t pad_[3] = {};
+};
+
+class CpuJit {
+public:
+    static constexpr uint32_t kPages = 2048;  // paginas de 4 KB em 8 MB de RDRAM
+
+    explicit CpuJit(Cpu& cpu);
+    ~CpuJit();
+    CpuJit(const CpuJit&) = delete;
+    CpuJit& operator=(const CpuJit&) = delete;
+
+    bool available() const { return code_ != nullptr; }
+    // Roda a partir de s.pc, que o chamador ja traduziu para `paddr` (mapped:
+    // o pc passou pela TLB); devolve os ciclos gastos, 0 quando esse ponto
+    // fica com o interpretador.
+    uint32_t run(uint32_t budget, uint32_t paddr, bool mapped);
+    void invalidate_page(uint32_t page);
+    void flush();
+    const uint8_t* code_pages() const { return code_page_; }
+
+private:
+    // Trampolim de entrada: salva registros, monta o contexto e salta para o bloco.
+    using EnterFn = uint32_t (*)(CpuState* s, Cpu* cpu, const uint8_t* ram, uint32_t budget, CpuJitCtx* ctx,
+                                 const void* body);
+
+    void build_trampoline();
+    const uint8_t* compile(uint64_t pc, uint32_t paddr);  // nullptr: sem espaco
+    const uint8_t* find_or_compile(uint64_t pc, uint32_t paddr, bool mapped);
+
+    Cpu& cpu_;
+    uint8_t* code_ = nullptr;
+    size_t code_cap_ = 0, code_used_ = 0, tramp_end_ = 0;
+    EnterFn enter_ = nullptr;
+    const uint8_t* epilogue_ = nullptr;  // eax = ciclos; restaura e volta
+    const uint8_t* ret_ = nullptr;       // volta com os ciclos ja acumulados (r14d)
+    const uint8_t* dispatch_ = nullptr;  // rax = proximo pc: salta para o bloco dele ou volta
+    uint8_t code_page_[kPages] = {};
+    // Blocos por [kseg0/kseg1][pagina] -> 1024 entradas (uma por instrucao).
+    const uint8_t** tbl_[2 * kPages] = {};
+    // Codigo em enderecos mapeados pela TLB: por endereco virtual, valido
+    // enquanto a traducao e a versao da pagina fisica forem as mesmas.
+    struct Mapped {
+        const uint8_t* body;
+        uint32_t paddr, gen;
+    };
+    std::unordered_map<uint64_t, Mapped> mapped_;
+    uint32_t page_gen_[kPages] = {};
+};
+
+} // namespace playtendo::pandora

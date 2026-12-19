@@ -200,7 +200,15 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
     // Limite de seguranca: dois quadros sem vsync (VI desligado conta linhas igual).
     const uint64_t limit = sys_.now + uint64_t(vi_line_cycles()) * vi_lines() * 2 + 1;
     while (!sys_.frame_done && sys_.now < limit) {
-        const uint32_t c = cpu_.step();
+        // A CPU roda em lotes que terminam no proximo evento; um acesso dela a
+        // registros no meio do lote sincroniza o relogio (sync_cpu) e encerra o lote.
+        const uint32_t budget = cycles_to_event(limit);
+        batch_base_ = cpu_.s.cycles;
+        batch_synced_ = 0;
+        in_batch_ = true;
+        const uint32_t used = cpu_.run(budget);
+        in_batch_ = false;
+        const uint32_t c = used - batch_synced_;
         sys_.now += c;
         // O RSP fica para tras e alcanca a CPU em lotes: quando a janela enche
         // ou antes de a CPU tocar em algo que ele enxerga (ver phys_read/phys_write).
@@ -224,6 +232,41 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
             raise(kIntSi);
         }
     }
+}
+
+// Ciclos ate o primeiro evento: cada um dispara quando o total gasto chega
+// no seu limite, entao o lote para exatamente onde o passo a passo pararia.
+uint32_t PandoraCore::cycles_to_event(uint64_t limit) const {
+    uint64_t b = limit > sys_.now ? limit - sys_.now : 1;
+    auto cap = [&](uint64_t at) {
+        const uint64_t d = at > sys_.now ? at - sys_.now : 1;
+        if (d < b) b = d;
+    };
+    cap(sys_.next_line);
+    if (sys_.pi_done != ~0ull) cap(sys_.pi_done);
+    if (sys_.si_done != ~0ull) cap(sys_.si_done);
+    const uint32_t window = kRspWindow * 2;
+    const uint64_t rsp = sys_.rsp_debt >= window ? 1 : (window - sys_.rsp_debt + 1) / 2;
+    if (rsp < b) b = rsp;
+    const uint64_t ai = sys_.ai_wait ? sys_.ai_wait : 1;
+    if (ai < b) b = ai;
+    return uint32_t(b > 0x10000000 ? 0x10000000 : b);
+}
+
+// A CPU vai tocar no barramento no meio de um lote: entrega os ciclos ja
+// gastos (nenhum evento cai aqui, o lote termina antes do primeiro) e pede
+// para a CPU sair depois desta instrucao, que pode criar eventos novos.
+void PandoraCore::sync_cpu() {
+    if (!in_batch_) return;
+    const uint32_t done = uint32_t(cpu_.s.cycles + cpu_.pending_cycles() - batch_base_);
+    const uint32_t d = done - batch_synced_;
+    if (d) {
+        sys_.now += d;
+        sys_.rsp_debt += d * 2;
+        ai_tick(d);
+        batch_synced_ = done;
+    }
+    cpu_.request_exit();
 }
 
 // ---------------------------------------------------------------- RSP
@@ -433,6 +476,7 @@ void PandoraCore::pi_dma(bool to_rdram) {
         left -= blk;
         first = false;
     }
+    if (to_rdram) cpu_.invalidate_ram(dram0, len + 8);
     pi_.dram_addr = (dram0 + len + 7) & 0xFFFFF8;
     pi_.cart_addr = (cart0 + len + 1) & ~1u;
     const uint32_t cart_start = cart0;
@@ -456,6 +500,7 @@ void PandoraCore::si_dma(bool to_pif) {
     } else {
         for (int i = 0; i < 64; ++i)
             if (dram + i < rdram_.size()) rdram_[dram + i] = pif_ram_[i];
+        cpu_.invalidate_ram(dram, 64);
     }
     si_.status |= 1;
     sys_.si_done = sys_.now + 6000;  // ~64 us: a troca com o PIF e lenta
@@ -476,6 +521,7 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
             if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
             else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
         }
+        if (!to_sp) cpu_.invalidate_ram(dram, len);
         mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
         dram = (dram + len) & 0xFFFFF8;
         if (r + 1 < count) dram = (dram + skip) & 0xFFFFF8;
@@ -811,6 +857,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
 
 uint64_t PandoraCore::phys_read(uint32_t a, int size) {
     a &= 0x1FFFFFFF;
+    if (a >= 0x03F00000) sync_cpu();
     if (a - 0x04000000u < 0x400000u) rsp_catch_up();  // SP, DP e MI: o RSP precisa estar em dia
     else if (a - 0x04500000u < 0x100000u) ai_flush();
     // Leituras de 8 e 16 bits no barramento do PI pegam a meia palavra
@@ -825,6 +872,8 @@ uint64_t PandoraCore::phys_read(uint32_t a, int size) {
 
 void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
     a &= 0x1FFFFFFF;
+    if (a >= 0x03F00000) sync_cpu();
+    else cpu_.invalidate_ram(a, uint32_t(size));
     if (a - 0x04000000u < 0x400000u) rsp_catch_up();
     else if (a - 0x04500000u < 0x100000u) ai_flush();
     if (size == 8) {
@@ -870,6 +919,7 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(&rsp_.s, sizeof(RspState));
     get(&rdp_.s, sizeof(RdpState));
     get(rdram_.data(), rdram_.size());
+    cpu_.jit_flush();
     get(spmem_, sizeof spmem_);
     rsp_.invalidate_imem(0, 0x1000);
     get(pif_ram_, sizeof pif_ram_);

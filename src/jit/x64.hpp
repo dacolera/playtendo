@@ -43,16 +43,16 @@ public:
         const uint8_t r = uint8_t(0x40 | (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3));
         if (r != 0x40 || force) byte(r);
     }
-    // [base + disp32]; base nao pode ser RSP/R12 (precisaria de SIB).
+    // [base + disp]; RSP e R12 como base levam o byte SIB.
     void mem(int reg, int base, int32_t disp) {
-        if (disp >= -128 && disp <= 127 && (base & 7) != 5) {
+        const bool sib = (base & 7) == 4;
+        if (disp >= -128 && disp <= 127) {
             byte(uint8_t(0x40 | ((reg & 7) << 3) | (base & 7)));
-            byte(uint8_t(disp));
-        } else if (disp >= -128 && disp <= 127) {
-            byte(uint8_t(0x40 | ((reg & 7) << 3) | (base & 7)));
+            if (sib) byte(0x24);
             byte(uint8_t(disp));
         } else {
             byte(uint8_t(0x80 | ((reg & 7) << 3) | (base & 7)));
+            if (sib) byte(0x24);
             u32(uint32_t(disp));
         }
     }
@@ -83,6 +83,33 @@ public:
     void mov_mi_r16(Reg base, Reg index, Reg r) { byte(0x66); rex(false, r, index, base); byte(0x89); mem_idx(r, base, index); }
     void mov_mi_r8(Reg base, Reg index, Reg r) { rex(false, r, index, base, r >= 4); byte(0x88); mem_idx(r, base, index); }
 
+    // ---- 64 bits
+    void mov64_r_m(Reg r, Reg base, int32_t d) { rex(true, r, 0, base); byte(0x8B); mem(r, base, d); }
+    void mov64_m_r(Reg base, int32_t d, Reg r) { rex(true, r, 0, base); byte(0x89); mem(r, base, d); }
+    void mov64_m_imm(Reg base, int32_t d, int32_t imm) { rex(true, 0, 0, base); byte(0xC7); mem(0, base, d); u32(uint32_t(imm)); }
+    void mov64_r_imm32(Reg r, int32_t imm) { rex(true, 0, 0, r); byte(0xC7); modrm_rr(0, r); u32(uint32_t(imm)); }
+    void alu64_r_r(Alu op, Reg dst, Reg src) { rex(true, src, 0, dst); byte(uint8_t(op * 8 + 1)); modrm_rr(src, dst); }
+    void alu64_r_m(Alu op, Reg r, Reg base, int32_t d) { rex(true, r, 0, base); byte(uint8_t(op * 8 + 3)); mem(r, base, d); }
+    void alu64_r_imm(Alu op, Reg dst, int32_t imm) {
+        rex(true, 0, 0, dst);
+        if (imm >= -128 && imm <= 127) { byte(0x83); modrm_rr(op, dst); byte(uint8_t(imm)); }
+        else { byte(0x81); modrm_rr(op, dst); u32(uint32_t(imm)); }
+    }
+    void shift64_imm(Shift op, Reg r, uint8_t n) { rex(true, 0, 0, r); byte(0xC1); modrm_rr(op, r); byte(n); }
+    void shift64_cl(Shift op, Reg r) { rex(true, 0, 0, r); byte(0xD3); modrm_rr(op, r); }
+    void not64(Reg r) { rex(true, 0, 0, r); byte(0xF7); modrm_rr(2, r); }
+    void movsxd(Reg dst, Reg src) { rex(true, dst, 0, src); byte(0x63); modrm_rr(dst, src); }
+    void bswap64(Reg r) { rex(true, 0, 0, r); byte(0x0F); byte(uint8_t(0xC8 + (r & 7))); }
+    void mov64_r_mi(Reg r, Reg base, Reg index) { rex(true, r, index, base); byte(0x8B); mem_idx(r, base, index); }
+    void mov64_mi_r(Reg base, Reg index, Reg r) { rex(true, r, index, base); byte(0x89); mem_idx(r, base, index); }
+    void movsx16_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x0F); byte(0xBF); mem_idx(r, base, index); }
+    void cmp8_mi_imm(Reg base, Reg index, uint8_t imm) { rex(false, 0, index, base); byte(0x80); mem_idx(7, base, index); byte(imm); }
+    void cmp8_m_imm(Reg base, int32_t d, uint8_t imm) { rex(false, 0, 0, base); byte(0x80); mem(7, base, d); byte(imm); }
+    void mov8_m_r(Reg base, int32_t d, Reg r) { rex(false, r, 0, base, r >= 4); byte(0x88); mem(r, base, d); }
+    void movzx8_r_m(Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(0x0F); byte(0xB6); mem(r, base, d); }
+    void cmp64_r_r(Reg a, Reg b) { alu64_r_r(CMP, a, b); }
+    void test64_r_r(Reg a, Reg b) { rex(true, b, 0, a); byte(0x85); modrm_rr(b, a); }
+
     // ---- aritmetica de 32 bits
     void alu_r_r(Alu op, Reg dst, Reg src) { rex(false, src, 0, dst); byte(uint8_t(op * 8 + 1)); modrm_rr(src, dst); }
     void alu_r_imm(Alu op, Reg dst, uint32_t imm) {
@@ -100,6 +127,7 @@ public:
     void movsx8_r_r(Reg dst, Reg src) { rex(false, dst, 0, src, src >= 4); byte(0x0F); byte(0xBE); modrm_rr(dst, src); }
     void movsx16_r_r(Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(0xBF); modrm_rr(dst, src); }
     void movzx16_r_r(Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(0xB7); modrm_rr(dst, src); }
+    void cmov64(Cond c, Reg dst, Reg src) { rex(true, dst, 0, src); byte(0x0F); byte(uint8_t(0x40 + c)); modrm_rr(dst, src); }
     void cmov(Cond c, Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(uint8_t(0x40 + c)); modrm_rr(dst, src); }
     void bswap(Reg r) { rex(false, 0, 0, r); byte(0x0F); byte(uint8_t(0xC8 + (r & 7))); }
     void rol16(Reg r, uint8_t n) { byte(0x66); rex(false, 0, 0, r); byte(0xC1); modrm_rr(0, r); byte(n); }
@@ -110,7 +138,32 @@ public:
     void ret() { byte(0xC3); }
     void sub_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xEC); byte(n); }
     void add_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xC4); byte(n); }
+    void call_r(Reg r) { rex(false, 0, 0, r); byte(0xFF); modrm_rr(2, r); }
     void call(const void* fn) { mov_r64_imm(RAX, uint64_t(fn)); byte(0xFF); byte(0xD0); }
+
+    // Endereco absoluto dentro do mesmo buffer executavel (rel32).
+    void jmp_to(const void* target) {
+        byte(0xE9);
+        rel_to(target);
+    }
+    void jcc_to(Cond c, const void* target) {
+        byte(0x0F);
+        byte(uint8_t(0x80 + c));
+        rel_to(target);
+    }
+    void jmp_r(Reg r) { rex(false, 0, 0, r); byte(0xFF); modrm_rr(4, r); }
+    void alu_m_imm(Alu op, Reg base, int32_t d, uint32_t imm) {
+        rex(false, 0, 0, base);
+        if (int32_t(imm) >= -128 && int32_t(imm) <= 127) { byte(0x83); mem(op, base, d); byte(uint8_t(imm)); }
+        else { byte(0x81); mem(op, base, d); u32(imm); }
+    }
+    // r = [base + index << scale] (64 bits); base nao pode ser RBP/R13.
+    void mov64_r_mis(Reg r, Reg base, Reg index, uint8_t scale) {
+        rex(true, r, index, base);
+        byte(0x8B);
+        byte(uint8_t(0x04 | ((r & 7) << 3)));
+        byte(uint8_t((scale << 6) | ((index & 7) << 3) | (base & 7)));
+    }
 
     void bind(Label& l) {
         l.pos = int32_t(pos_);
@@ -121,6 +174,10 @@ public:
     void jcc(Cond c, Label& l) { byte(0x0F); byte(uint8_t(0x80 + c)); ref(l); }
 
 private:
+    void rel_to(const void* target) {
+        const int64_t next = int64_t(reinterpret_cast<intptr_t>(buf_ + pos_ + 4));
+        u32(uint32_t(int32_t(int64_t(reinterpret_cast<intptr_t>(target)) - next)));
+    }
     void ref(Label& l) {
         const int32_t at = int32_t(pos_);
         u32(0);
