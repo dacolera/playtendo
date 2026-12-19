@@ -1,3 +1,5 @@
+#include <array>
+#include <utility>
 #include "rdp.hpp"
 
 #include <algorithm>
@@ -362,24 +364,101 @@ Rdp::Color Rdp::texel(uint32_t tile, int32_t x, int32_t y, bool* alpha_bit) {
     return c;
 }
 
-Rdp::Color Rdp::sample(uint32_t tile, int32_t s105, int32_t t105) {
-    const RdpTile& tl = s.tile[tile & 7];
+template <uint32_t Size, uint32_t F, uint32_t Tl>
+Rdp::Color Rdp::sample_t(const RdpTile& tl, int32_t s105, int32_t t105) {
     int32_t fs, ft;
     const int32_t x = tex_coord(tl, s105, false, &fs);
     const int32_t y = tex_coord(tl, t105, true, &ft);
-    if (!((s.other_modes >> 45) & 1)) return texel(tile, x, y);  // amostra pontual
-    // Filtro de tres pontos do RDP.
-    const Color t0 = texel(tile, x, y), t1 = texel(tile, x + 1, y), t2 = texel(tile, x, y + 1), t3 = texel(tile, x + 1, y + 1);
-    Color c;
-    auto lerp3 = [&](int32_t a, int32_t b, int32_t d, int32_t e) {
-        if (fs + ft < 32) return a + ((fs * (b - a) + ft * (d - a) + 16) >> 5);
-        return e + (((32 - fs) * (d - e) + (32 - ft) * (b - e) + 16) >> 5);
+    constexpr uint32_t amask = Tl ? 0x7FF : 0xFFF;
+    const uint8_t* tm = s.tmem;
+    // Mesmo endereco e decodificacao de raw_texel/texel, com o formato fixo.
+    auto fetch = [&](int32_t wx, int32_t wy) -> Color {
+        const uint32_t base = tl.tmem * 8 + uint32_t(wy) * tl.line * 8;
+        const uint32_t swap = (wy & 1) ? 4 : 0;
+        uint32_t v;
+        if constexpr (Size == 0) {
+            const uint8_t b = tm[((base + uint32_t(wx) / 2) ^ swap) & amask];
+            v = (wx & 1) ? (b & 0xF) : (b >> 4);
+        } else if constexpr (Size == 1) {
+            v = tm[((base + uint32_t(wx)) ^ swap) & amask];
+        } else if constexpr (Size == 2) {
+            const uint32_t a = ((base + uint32_t(wx) * 2) ^ swap) & amask;
+            v = (uint32_t(tm[a]) << 8) | tm[(a + 1) & 0xFFF];
+        } else {
+            const uint32_t a = ((base + uint32_t(wx) * 2) ^ swap) & 0x7FF;
+            v = (uint32_t(tm[a]) << 24) | (uint32_t(tm[a + 1]) << 16) | (uint32_t(tm[a | 0x800]) << 8) | tm[(a + 1) | 0x800];
+        }
+        if constexpr (Tl != 0 && Size <= 1) {
+            const uint32_t idx = Size == 0 ? ((tl.palette << 4) | v) : v;
+            const uint32_t a = 0x800 + idx * 8;
+            const uint32_t e = (uint32_t(tm[a & 0xFFF]) << 8) | tm[(a + 1) & 0xFFF];
+            if constexpr (Tl == 2) {
+                const int32_t i = int32_t(e >> 8);
+                return {i, i, i, int32_t(e & 0xFF)};
+            } else {
+                const uint32_t r = (e >> 11) & 31, g = (e >> 6) & 31, b = (e >> 1) & 31;
+                return {int32_t((r << 3) | (r >> 2)), int32_t((g << 3) | (g >> 2)), int32_t((b << 3) | (b >> 2)), (e & 1) ? 255 : 0};
+            }
+        } else if constexpr (Size == 0) {
+            if constexpr (F == 1) {  // IA4
+                const uint32_t i = v >> 1;
+                const int32_t c = int32_t((i << 5) | (i << 2) | (i >> 1));
+                return {c, c, c, (v & 1) ? 255 : 0};
+            } else {
+                const int32_t c = int32_t(v * 0x11);
+                return {c, c, c, c};
+            }
+        } else if constexpr (Size == 1) {
+            if constexpr (F == 1) {  // IA8
+                const int32_t c = int32_t((v >> 4) * 0x11);
+                return {c, c, c, int32_t((v & 0xF) * 0x11)};
+            } else {
+                return {int32_t(v), int32_t(v), int32_t(v), int32_t(v)};
+            }
+        } else if constexpr (Size == 2) {
+            if constexpr (F == 0) {
+                const uint32_t r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
+                return {int32_t((r << 3) | (r >> 2)), int32_t((g << 3) | (g >> 2)), int32_t((b << 3) | (b >> 2)), (v & 1) ? 255 : 0};
+            } else {  // YUV entrega os componentes para o conversor; IA16 igual
+                const int32_t c = int32_t(v >> 8);
+                return {c, c, c, int32_t(v & 0xFF)};
+            }
+        } else {
+            return {int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)};
+        }
     };
-    c.r = lerp3(t0.r, t1.r, t2.r, t3.r);
-    c.g = lerp3(t0.g, t1.g, t2.g, t3.g);
-    c.b = lerp3(t0.b, t1.b, t2.b, t3.b);
-    c.a = lerp3(t0.a, t1.a, t2.a, t3.a);
+    if (!((s.other_modes >> 45) & 1)) return fetch(wrap(tl, x, false), wrap(tl, y, true));  // amostra pontual
+    // Filtro de tres pontos do RDP.
+    const int32_t x0 = wrap(tl, x, false), x1 = wrap(tl, x + 1, false);
+    const int32_t y0 = wrap(tl, y, true), y1 = wrap(tl, y + 1, true);
+    const Color t0 = fetch(x0, y0), t1 = fetch(x1, y0), t2 = fetch(x0, y1), t3 = fetch(x1, y1);
+    Color c;
+    if (fs + ft < 32) {
+        c.r = t0.r + ((fs * (t1.r - t0.r) + ft * (t2.r - t0.r) + 16) >> 5);
+        c.g = t0.g + ((fs * (t1.g - t0.g) + ft * (t2.g - t0.g) + 16) >> 5);
+        c.b = t0.b + ((fs * (t1.b - t0.b) + ft * (t2.b - t0.b) + 16) >> 5);
+        c.a = t0.a + ((fs * (t1.a - t0.a) + ft * (t2.a - t0.a) + 16) >> 5);
+    } else {
+        const int32_t is = 32 - fs, it = 32 - ft;
+        c.r = t3.r + ((is * (t2.r - t3.r) + it * (t1.r - t3.r) + 16) >> 5);
+        c.g = t3.g + ((is * (t2.g - t3.g) + it * (t1.g - t3.g) + 16) >> 5);
+        c.b = t3.b + ((is * (t2.b - t3.b) + it * (t1.b - t3.b) + 16) >> 5);
+        c.a = t3.a + ((is * (t2.a - t3.a) + it * (t1.a - t3.a) + 16) >> 5);
+    }
     return c;
+}
+
+Rdp::Color Rdp::sample(uint32_t tile, int32_t s105, int32_t t105) {
+    static constexpr auto table = []<uint32_t... I>(std::integer_sequence<uint32_t, I...>) {
+        return std::array<SampleFn, 36>{&Rdp::sample_t<I / 9, (I / 3) % 3, I % 3>...};
+    }(std::make_integer_sequence<uint32_t, 36>{});
+    const RdpTile& tl = s.tile[tile & 7];
+    const uint32_t size = tl.size & 3;
+    uint32_t f = 0;
+    if (size <= 1) f = tl.format == 3 ? 1 : 0;
+    else if (size == 2) f = tl.format == 0 ? 0 : tl.format == 1 ? 1 : 2;
+    const uint32_t tlut = !((s.other_modes >> 47) & 1) ? 0 : ((s.other_modes >> 46) & 1) ? 2 : 1;
+    return (this->*table[size * 9 + f * 3 + tlut])(tl, s105, t105);
 }
 
 // ---------------------------------------------------------------- pixels

@@ -1,3 +1,5 @@
+#include <array>
+#include <utility>
 #include "rsp.hpp"
 
 #include "rsp_jit.hpp"
@@ -671,8 +673,9 @@ inline __m128i clamp_sum(__m128i lo32, __m128i hi32) { return _mm_packs_epi32(lo
 
 } // namespace
 
-void Rsp::vector_op(uint32_t op) {
-    const uint32_t fn = op & 0x3F;
+template <uint32_t Fn>
+void Rsp::vector_op_fn(uint32_t op) {
+    constexpr uint32_t fn = Fn;
     const int e = (op >> 21) & 15;
     const int vt = (op >> 16) & 31, vs = (op >> 11) & 31, vd = (op >> 6) & 31;
     const __m128i a = ld(s.vr[vs]);
@@ -917,8 +920,20 @@ void Rsp::vector_op(uint32_t op) {
     st(s.acc_l, l);
     st(s.vr[vd], out);
 }
+
+Rsp::VecFn Rsp::vector_fn(uint32_t fn) {
+    static constexpr auto table = []<uint32_t... I>(std::integer_sequence<uint32_t, I...>) {
+        return std::array<VecFn, 64>{&Rsp::vec_entry<I>...};
+    }(std::make_integer_sequence<uint32_t, 64>{});
+    return table[fn & 63];
+}
+
+void Rsp::vector_op(uint32_t op) { vector_fn(op)(this, op); }
 #else
 void Rsp::vector_op(uint32_t op) { vector_op_scalar(op); }
+Rsp::VecFn Rsp::vector_fn(uint32_t) {
+    return [](Rsp* r, uint32_t op) { r->vector_op_scalar(op); };
+}
 #endif
 
 // ---------------------------------------------------------------- loads e stores vetoriais
