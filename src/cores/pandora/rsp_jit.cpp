@@ -1,0 +1,412 @@
+#include "cores/pandora/rsp_jit.hpp"
+
+#include <cstddef>
+#include <cstring>
+
+#include "cores/pandora/rsp.hpp"
+#include "jit/exec_memory.hpp"
+#include "jit/x64.hpp"
+
+namespace playtendo::pandora {
+
+using namespace jit::x64;
+
+namespace {
+
+constexpr size_t kCodeSize = 16u << 20;
+constexpr uint32_t kMaxBlock = 128;
+
+constexpr int32_t gpr_off(int r) { return int32_t(offsetof(RspState, gpr) + 4 * size_t(r)); }
+constexpr int32_t kPc = int32_t(offsetof(RspState, pc));
+constexpr int32_t kNpc = int32_t(offsetof(RspState, npc));
+
+bool is_branch(uint32_t op) {
+    switch (op >> 26) {
+    case 0x00: return (op & 0x3F) == 0x08 || (op & 0x3F) == 0x09;
+    case 0x01: {
+        const uint32_t rt = (op >> 16) & 31;
+        return rt == 0x00 || rt == 0x01 || rt == 0x10 || rt == 0x11;
+    }
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: return true;
+    default: return false;
+    }
+}
+
+bool ends_block(uint32_t op) {
+    if ((op >> 26) == 0x00 && (op & 0x3F) == 0x0D) return true;           // BREAK
+    if ((op >> 26) == 0x10 && ((op >> 21) & 31) == 4) return true;        // MTC0: pode parar o RSP ou carregar a IMEM
+    return false;
+}
+
+} // namespace
+
+// Ponte para o interpretador: executa uma instrucao que nao e desvio.
+struct RspJitHelpers {
+    static void exec(Rsp* r, uint32_t op) {
+        r->execute(op);
+        r->s.gpr[0] = 0;
+    }
+    static void vec(Rsp* r, uint32_t op) { r->vector_op(op); }
+    static void cop2(Rsp* r, uint32_t op) {
+        r->cop2(op);
+        r->s.gpr[0] = 0;
+    }
+    static void lwc2(Rsp* r, uint32_t op) { r->lwc2(op); }
+    static void swc2(Rsp* r, uint32_t op) { r->swc2(op); }
+};
+
+RspJit::RspJit(Rsp& rsp) : rsp_(rsp) {
+#if defined(__x86_64__)
+    code_ = static_cast<uint8_t*>(jit::exec_alloc(kCodeSize));
+    if (code_) code_cap_ = kCodeSize;
+#endif
+}
+
+RspJit::~RspJit() {
+    if (code_) jit::exec_release(code_, code_cap_);
+}
+
+void RspJit::flush() {
+    blocks_.clear();
+    words_.clear();
+    for (auto& c : cand_) c.clear();
+    std::memset(active_, 0, sizeof active_);
+    code_used_ = 0;
+}
+
+void RspJit::invalidate(uint32_t offset, uint32_t size) {
+    const uint32_t lo = offset & 0xFFF, hi = lo + size;
+    for (auto& a : active_) {
+        if (!a) continue;
+        const uint32_t s = a->pc, e = a->pc + 4 * (a->len ? a->len : 1) + 8;
+        if (s < hi && lo < e) a = nullptr;
+    }
+}
+
+uint32_t RspJit::imem_word(uint32_t pc) const {
+    const uint8_t* m = rsp_.mem_ + 0x1000 + (pc & 0xFFC);
+    return (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
+}
+
+bool RspJit::matches(const Block& b) const {
+    const uint32_t n = b.len ? b.len : 1;
+    for (uint32_t i = 0; i < n + 2 && b.pc + 4 * i < 0x1000; ++i)
+        if (words_[b.words_at + i] != imem_word(b.pc + 4 * i)) return false;
+    return true;
+}
+
+RspJit::Block* RspJit::lookup(uint32_t pc) {
+    for (Block* b : cand_[pc >> 2])
+        if (matches(*b)) return active_[pc >> 2] = b;
+    Block* b = compile(pc);
+    if (!b) {
+        flush();
+        b = compile(pc);
+    }
+    return active_[pc >> 2] = b;
+}
+
+uint32_t RspJit::run(uint32_t max_steps) {
+    if (!code_) return 0;
+    const uint32_t pc = rsp_.s.pc & 0xFFC;
+    Block* b = active_[pc >> 2];
+    if (!b) b = lookup(pc);
+    if (!b || !b->fn) return 0;
+    return b->fn(&rsp_.s, &rsp_, rsp_.mem_, max_steps);
+}
+
+RspJit::Block* RspJit::compile(uint32_t start) {
+    // Decide o tamanho do bloco.
+    uint32_t len = 0;
+    bool branch_end = false;
+    for (uint32_t pc = start; len < kMaxBlock; pc += 4) {
+        const uint32_t op = imem_word(pc);
+        if (is_branch(op)) {
+            // Desvio no ultimo endereco ou com desvio no delay slot: interpretador.
+            if (pc + 4 >= 0x1000 || is_branch(imem_word(pc + 4))) break;
+            len += 2;
+            branch_end = true;
+            break;
+        }
+        ++len;
+        if (ends_block(op) || pc + 4 >= 0x1000) break;
+    }
+
+    auto blk = std::make_unique<Block>();
+    blk->pc = start;
+    blk->len = len;
+    blk->words_at = uint32_t(words_.size());
+    const uint32_t n = len ? len : 1;
+    for (uint32_t i = 0; i < n + 2; ++i) words_.push_back(start + 4 * i < 0x1000 ? imem_word(start + 4 * i) : 0);
+
+    if (len == 0) {
+        Block* raw = blk.get();
+        blocks_.push_back(std::move(blk));
+        cand_[start >> 2].push_back(raw);
+        return raw;
+    }
+
+    if (code_cap_ - code_used_ < 64 * 1024) return nullptr;
+    Emitter e(code_ + code_used_, code_cap_ - code_used_);
+
+    // Prologo: rbx = estado, r12 = Rsp, r13 = memoria do SP, ebp = limite.
+    e.push(RBX); e.push(RBP); e.push(R12); e.push(R13); e.push(R14); e.push(R15);
+    e.sub_rsp(8);
+    e.mov_r64_r64(RBX, RDI);
+    e.mov_r64_r64(R12, RSI);
+    e.mov_r64_r64(R13, RDX);
+    e.mov_r_r(RBP, RCX);
+
+    Label epilogue;
+    std::vector<Label> exits(len);
+    std::vector<bool> exit_used(len, false);
+
+    auto load = [&](Reg r, int g) {
+        if (g == 0) e.alu_r_r(XOR, r, r);
+        else e.mov_r_m(r, RBX, gpr_off(g));
+    };
+    auto store = [&](int g, Reg r) {
+        if (g != 0) e.mov_m_r(RBX, gpr_off(g), r);
+    };
+    auto call_with = [&](void (*fn)(Rsp*, uint32_t), uint32_t op) {
+        e.mov_r64_r64(RDI, R12);
+        e.mov_r_imm(RSI, op);
+        e.call(reinterpret_cast<const void*>(fn));
+    };
+    auto call_exec = [&](uint32_t op) { call_with(&RspJitHelpers::exec, op); };
+    // Endereco da DMEM em eax (ja limitado a 12 bits).
+    auto dmem_addr = [&](int rs, uint32_t imm) {
+        load(RAX, rs);
+        if (imm) e.alu_r_imm(ADD, RAX, imm);
+        e.alu_r_imm(AND, RAX, 0xFFF);
+    };
+    // Load/store escalar: caminho rapido quando nao cruza o fim da DMEM.
+    auto emit_mem = [&](uint32_t op) {
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
+        const uint32_t imm = uint32_t(int32_t(int16_t(op & 0xFFFF)));
+        const uint32_t kind = op >> 26;
+        const bool store_op = kind >= 0x28;
+        if (!store_op && rt == 0) return;
+        const uint32_t width = (kind & 3) == 0 ? 1 : (kind & 3) == 1 ? 2 : 4;
+        dmem_addr(rs, imm);
+        Label slow, done;
+        if (width > 1) {
+            e.alu_r_imm(CMP, RAX, 0x1000 - width);
+            e.jcc(A, slow);
+        }
+        if (store_op) {
+            load(RCX, rt);
+            if (width == 1) e.mov_mi_r8(R13, RAX, RCX);
+            else if (width == 2) { e.rol16(RCX, 8); e.mov_mi_r16(R13, RAX, RCX); }
+            else { e.bswap(RCX); e.mov_mi_r(R13, RAX, RCX); }
+        } else {
+            switch (kind) {
+            case 0x20: e.movsx8_r_mi(RCX, R13, RAX); break;
+            case 0x24: e.movzx8_r_mi(RCX, R13, RAX); break;
+            case 0x21: e.movzx16_r_mi(RCX, R13, RAX); e.rol16(RCX, 8); e.movsx16_r_r(RCX, RCX); break;
+            case 0x25: e.movzx16_r_mi(RCX, R13, RAX); e.rol16(RCX, 8); e.movzx16_r_r(RCX, RCX); break;
+            default: e.mov_r_mi(RCX, R13, RAX); e.bswap(RCX); break;
+            }
+            store(rt, RCX);
+        }
+        if (width > 1) {
+            e.jmp(done);
+            e.bind(slow);
+            call_exec(op);
+            e.bind(done);
+        }
+    };
+
+    // Emite uma instrucao que nao e desvio.
+    auto emit_plain = [&](uint32_t op) {
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
+        const uint32_t imm = uint32_t(int32_t(int16_t(op & 0xFFFF)));
+        const uint32_t uimm = op & 0xFFFF;
+        switch (op >> 26) {
+        case 0x00:
+            switch (op & 0x3F) {
+            case 0x00: case 0x02: case 0x03:
+                if (rd == 0) return;
+                load(RAX, rt);
+                if (sa) e.shift_imm((op & 0x3F) == 0 ? SHL : (op & 0x3F) == 2 ? SHR : SAR, RAX, uint8_t(sa));
+                store(rd, RAX);
+                return;
+            case 0x04: case 0x06: case 0x07:
+                if (rd == 0) return;
+                load(RCX, rs);
+                load(RAX, rt);
+                e.shift_cl((op & 0x3F) == 4 ? SHL : (op & 0x3F) == 6 ? SHR : SAR, RAX);
+                store(rd, RAX);
+                return;
+            case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: {
+                if (rd == 0) return;
+                const uint32_t f = op & 0x3F;
+                load(RAX, rs);
+                if (rt != 0) {
+                    const Alu a = f <= 0x21 ? ADD : f <= 0x23 ? SUB : f == 0x24 ? AND : f == 0x26 ? XOR : OR;
+                    e.alu_r_m(a, RAX, RBX, gpr_off(rt));
+                } else if (f == 0x24) {
+                    e.alu_r_r(XOR, RAX, RAX);
+                }
+                if (f == 0x27) e.not_r(RAX);
+                store(rd, RAX);
+                return;
+            }
+            case 0x2A: case 0x2B:
+                if (rd == 0) return;
+                load(RAX, rs);
+                e.alu_r_r(XOR, RCX, RCX);
+                if (rt != 0) e.alu_r_m(CMP, RAX, RBX, gpr_off(rt));
+                else e.alu_r_imm(CMP, RAX, 0);
+                e.setcc((op & 0x3F) == 0x2A ? L : B, RCX);
+                store(rd, RCX);
+                return;
+            case 0x0D:
+                call_exec(op);  // BREAK
+                return;
+            default:
+                return;  // sem efeito no RSP
+            }
+        case 0x08: case 0x09:
+            if (rt == 0) return;
+            load(RAX, rs);
+            if (imm) e.alu_r_imm(ADD, RAX, imm);
+            store(rt, RAX);
+            return;
+        case 0x0A: case 0x0B:
+            if (rt == 0) return;
+            load(RAX, rs);
+            e.alu_r_r(XOR, RCX, RCX);
+            e.alu_r_imm(CMP, RAX, imm);
+            e.setcc((op >> 26) == 0x0A ? L : B, RCX);
+            store(rt, RCX);
+            return;
+        case 0x0C: case 0x0D: case 0x0E:
+            if (rt == 0) return;
+            load(RAX, rs);
+            if ((op >> 26) == 0x0C) {
+                if (uimm <= 0x7F) e.alu_r_imm(AND, RAX, uimm);
+                else { e.mov_r_imm(RCX, uimm); e.alu_r_r(AND, RAX, RCX); }
+            } else if (uimm) {
+                const Alu a = (op >> 26) == 0x0D ? OR : XOR;
+                if (uimm <= 0x7F) e.alu_r_imm(a, RAX, uimm);
+                else { e.mov_r_imm(RCX, uimm); e.alu_r_r(a, RAX, RCX); }
+            }
+            store(rt, RAX);
+            return;
+        case 0x0F:
+            if (rt == 0) return;
+            e.mov_m_imm(RBX, gpr_off(rt), uimm << 16);
+            return;
+        case 0x12:
+            if (op & (1u << 25)) call_with(&RspJitHelpers::vec, op);
+            else call_with(&RspJitHelpers::cop2, op);
+            return;
+        case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27:
+        case 0x28: case 0x29: case 0x2B:
+            emit_mem(op);
+            return;
+        case 0x32: call_with(&RspJitHelpers::lwc2, op); return;
+        case 0x3A: call_with(&RspJitHelpers::swc2, op); return;
+        default:
+            call_exec(op);  // COP0 e o que sobrar
+            return;
+        }
+    };
+
+    uint32_t pc = start;
+    for (uint32_t i = 0; i < len; ++i, pc += 4) {
+        const uint32_t op = imem_word(pc);
+        const bool br = is_branch(op);
+        // Limite de instrucoes: sai antes desta se nao couber (o par desvio +
+        // delay slot conta 2 e nunca e partido aqui).
+        e.alu_r_imm(CMP, RBP, br ? i + 2 : i + 1);
+        e.jcc(B, exits[i]);
+        exit_used[i] = true;
+        if (!br) {
+            emit_plain(op);
+            continue;
+        }
+        const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
+        const uint32_t imm = uint32_t(int32_t(int16_t(op & 0xFFFF)));
+        const uint32_t link = (pc + 8) & 0xFFC;
+        uint32_t target = (pc + 4 + (imm << 2)) & 0xFFC;
+        bool reg_target = false;
+        // Condicao em r14d (0/1) com os registros de antes do delay slot.
+        auto cond = [&](Cond c, bool vs_rt) {
+            load(RAX, rs);
+            e.alu_r_r(XOR, R14, R14);
+            if (vs_rt && rt != 0) e.alu_r_m(CMP, RAX, RBX, gpr_off(rt));
+            else e.alu_r_imm(CMP, RAX, 0);
+            e.setcc(c, R14);
+        };
+        switch (op >> 26) {
+        case 0x00:
+            load(R15, rs);
+            e.alu_r_imm(AND, R15, 0xFFC);
+            e.mov_r_imm(R14, 1);
+            reg_target = true;
+            if ((op & 0x3F) == 0x09 && rd != 0) e.mov_m_imm(RBX, gpr_off(rd), link);
+            break;
+        case 0x01:
+            cond(((rt & 1) ? GE : L), false);
+            if (rt & 0x10) e.mov_m_imm(RBX, gpr_off(31), link);
+            break;
+        case 0x02: case 0x03:
+            target = (op & 0x3FF) << 2;
+            e.mov_r_imm(R14, 1);
+            if ((op >> 26) == 0x03) e.mov_m_imm(RBX, gpr_off(31), link);
+            break;
+        case 0x04: cond(E, true); break;
+        case 0x05: cond(NE, true); break;
+        case 0x06: cond(LE, false); break;
+        case 0x07: cond(G, false); break;
+        default: break;
+        }
+        // Delay slot.
+        ++i;
+        pc += 4;
+        emit_plain(imem_word(pc));
+        e.mov_r_imm(RAX, (pc + 4) & 0xFFC);
+        if (!reg_target) e.mov_r_imm(RCX, target);
+        e.test_r_r(R14, R14);
+        e.cmov(NE, RAX, reg_target ? R15 : RCX);
+        e.mov_m_r(RBX, kPc, RAX);
+        e.alu_r_imm(ADD, RAX, 4);
+        e.alu_r_imm(AND, RAX, 0xFFC);
+        e.mov_m_r(RBX, kNpc, RAX);
+        e.mov_r_imm(RAX, len);
+        e.jmp(epilogue);
+    }
+    if (!branch_end) {
+        const uint32_t next = pc & 0xFFC;
+        e.mov_m_imm(RBX, kPc, next);
+        e.mov_m_imm(RBX, kNpc, (next + 4) & 0xFFC);
+        e.mov_r_imm(RAX, len);
+        e.jmp(epilogue);
+    }
+    // Saidas por limite: param antes da instrucao i.
+    for (uint32_t i = 0; i < len; ++i) {
+        if (!exit_used[i]) continue;
+        e.bind(exits[i]);
+        const uint32_t at = (start + 4 * i) & 0xFFC;
+        e.mov_m_imm(RBX, kPc, at);
+        e.mov_m_imm(RBX, kNpc, (at + 4) & 0xFFC);
+        e.mov_r_imm(RAX, i);
+        e.jmp(epilogue);
+    }
+    e.bind(epilogue);
+    e.add_rsp(8);
+    e.pop(R15); e.pop(R14); e.pop(R13); e.pop(R12); e.pop(RBP); e.pop(RBX);
+    e.ret();
+
+    if (e.overflow()) return nullptr;
+    blk->fn = reinterpret_cast<BlockFn>(code_ + code_used_);
+    code_used_ += (e.size() + 15) & ~size_t(15);
+    Block* raw = blk.get();
+    blocks_.push_back(std::move(blk));
+    cand_[start >> 2].push_back(raw);
+    return raw;
+}
+
+} // namespace playtendo::pandora

@@ -1,0 +1,142 @@
+#pragma once
+// Emissor x86-64 minimo para os recompiladores. Escreve bytes num buffer
+// executavel; cobre so o que os blocos usam: aritmetica de 32 bits entre
+// registros, memoria em [base + desloc] e [base + indice], desvios com
+// rotulos e chamadas absolutas. Codificacao pelo manual da Intel (volume 2).
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace playtendo::jit::x64 {
+
+enum Reg : uint8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
+
+enum Cond : uint8_t { O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G };
+
+enum Alu : uint8_t { ADD = 0, OR = 1, AND = 4, SUB = 5, XOR = 6, CMP = 7 };
+
+enum Shift : uint8_t { SHL = 4, SHR = 5, SAR = 7 };
+
+struct Label {
+    int32_t pos = -1;
+    std::vector<int32_t> fixups;  // posicoes de rel32 a corrigir
+};
+
+class Emitter {
+public:
+    Emitter(uint8_t* buf, size_t cap) : buf_(buf), cap_(cap) {}
+
+    size_t size() const { return pos_; }
+    bool overflow() const { return overflow_; }
+    uint8_t* at(size_t p) const { return buf_ + p; }
+
+    void byte(uint8_t b) {
+        if (pos_ < cap_) buf_[pos_] = b;
+        else overflow_ = true;
+        ++pos_;
+    }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) byte(uint8_t(v >> (8 * i))); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; ++i) byte(uint8_t(v >> (8 * i))); }
+
+    // ---- prefixos e ModRM
+    void rex(bool w, int reg, int index, int base, bool force = false) {
+        const uint8_t r = uint8_t(0x40 | (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3));
+        if (r != 0x40 || force) byte(r);
+    }
+    // [base + disp32]; base nao pode ser RSP/R12 (precisaria de SIB).
+    void mem(int reg, int base, int32_t disp) {
+        if (disp >= -128 && disp <= 127 && (base & 7) != 5) {
+            byte(uint8_t(0x40 | ((reg & 7) << 3) | (base & 7)));
+            byte(uint8_t(disp));
+        } else if (disp >= -128 && disp <= 127) {
+            byte(uint8_t(0x40 | ((reg & 7) << 3) | (base & 7)));
+            byte(uint8_t(disp));
+        } else {
+            byte(uint8_t(0x80 | ((reg & 7) << 3) | (base & 7)));
+            u32(uint32_t(disp));
+        }
+    }
+    // [base + index] com SIB, escala 1; base pode ser R13 (usa disp8 = 0).
+    void mem_idx(int reg, int base, int index) {
+        byte(uint8_t(0x44 | ((reg & 7) << 3)));
+        byte(uint8_t(((index & 7) << 3) | (base & 7)));
+        byte(0);
+    }
+    void modrm_rr(int reg, int rm) { byte(uint8_t(0xC0 | ((reg & 7) << 3) | (rm & 7))); }
+
+    // ---- movimentos de 32 bits
+    void mov_r_m(Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(0x8B); mem(r, base, d); }
+    void mov_m_r(Reg base, int32_t d, Reg r) { rex(false, r, 0, base); byte(0x89); mem(r, base, d); }
+    void mov_m_imm(Reg base, int32_t d, uint32_t imm) { rex(false, 0, 0, base); byte(0xC7); mem(0, base, d); u32(imm); }
+    void mov_m8_imm(Reg base, int32_t d, uint8_t imm) { rex(false, 0, 0, base); byte(0xC6); mem(0, base, d); byte(imm); }
+    void mov_r_r(Reg dst, Reg src) { rex(false, src, 0, dst); byte(0x89); modrm_rr(src, dst); }
+    void mov_r_imm(Reg r, uint32_t imm) { rex(false, 0, 0, r); byte(uint8_t(0xB8 + (r & 7))); u32(imm); }
+    void mov_r64_imm(Reg r, uint64_t imm) { rex(true, 0, 0, r); byte(uint8_t(0xB8 + (r & 7))); u64(imm); }
+    void mov_r64_r64(Reg dst, Reg src) { rex(true, src, 0, dst); byte(0x89); modrm_rr(src, dst); }
+
+    // [base + index] (index de 64 bits, ja limpo)
+    void mov_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x8B); mem_idx(r, base, index); }
+    void movzx8_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x0F); byte(0xB6); mem_idx(r, base, index); }
+    void movzx16_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x0F); byte(0xB7); mem_idx(r, base, index); }
+    void movsx8_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x0F); byte(0xBE); mem_idx(r, base, index); }
+    void mov_mi_r(Reg base, Reg index, Reg r) { rex(false, r, index, base); byte(0x89); mem_idx(r, base, index); }
+    void mov_mi_r16(Reg base, Reg index, Reg r) { byte(0x66); rex(false, r, index, base); byte(0x89); mem_idx(r, base, index); }
+    void mov_mi_r8(Reg base, Reg index, Reg r) { rex(false, r, index, base, r >= 4); byte(0x88); mem_idx(r, base, index); }
+
+    // ---- aritmetica de 32 bits
+    void alu_r_r(Alu op, Reg dst, Reg src) { rex(false, src, 0, dst); byte(uint8_t(op * 8 + 1)); modrm_rr(src, dst); }
+    void alu_r_imm(Alu op, Reg dst, uint32_t imm) {
+        rex(false, 0, 0, dst);
+        if (int32_t(imm) >= -128 && int32_t(imm) <= 127) { byte(0x83); modrm_rr(op, dst); byte(uint8_t(imm)); }
+        else { byte(0x81); modrm_rr(op, dst); u32(imm); }
+    }
+    void alu_r_m(Alu op, Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(uint8_t(op * 8 + 3)); mem(r, base, d); }
+    void shift_imm(Shift op, Reg r, uint8_t n) { rex(false, 0, 0, r); byte(0xC1); modrm_rr(op, r); byte(n); }
+    void shift_cl(Shift op, Reg r) { rex(false, 0, 0, r); byte(0xD3); modrm_rr(op, r); }
+    void not_r(Reg r) { rex(false, 0, 0, r); byte(0xF7); modrm_rr(2, r); }
+    void test_r_r(Reg a, Reg b) { rex(false, b, 0, a); byte(0x85); modrm_rr(b, a); }
+    void setcc(Cond c, Reg r) { rex(false, 0, 0, r, r >= 4); byte(0x0F); byte(uint8_t(0x90 + c)); modrm_rr(0, r); }
+    void movzx8_r_r(Reg dst, Reg src) { rex(false, dst, 0, src, src >= 4); byte(0x0F); byte(0xB6); modrm_rr(dst, src); }
+    void movsx8_r_r(Reg dst, Reg src) { rex(false, dst, 0, src, src >= 4); byte(0x0F); byte(0xBE); modrm_rr(dst, src); }
+    void movsx16_r_r(Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(0xBF); modrm_rr(dst, src); }
+    void movzx16_r_r(Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(0xB7); modrm_rr(dst, src); }
+    void cmov(Cond c, Reg dst, Reg src) { rex(false, dst, 0, src); byte(0x0F); byte(uint8_t(0x40 + c)); modrm_rr(dst, src); }
+    void bswap(Reg r) { rex(false, 0, 0, r); byte(0x0F); byte(uint8_t(0xC8 + (r & 7))); }
+    void rol16(Reg r, uint8_t n) { byte(0x66); rex(false, 0, 0, r); byte(0xC1); modrm_rr(0, r); byte(n); }
+
+    // ---- pilha, chamadas e desvios
+    void push(Reg r) { rex(false, 0, 0, r); byte(uint8_t(0x50 + (r & 7))); }
+    void pop(Reg r) { rex(false, 0, 0, r); byte(uint8_t(0x58 + (r & 7))); }
+    void ret() { byte(0xC3); }
+    void sub_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xEC); byte(n); }
+    void add_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xC4); byte(n); }
+    void call(const void* fn) { mov_r64_imm(RAX, uint64_t(fn)); byte(0xFF); byte(0xD0); }
+
+    void bind(Label& l) {
+        l.pos = int32_t(pos_);
+        for (int32_t f : l.fixups) patch(f, l.pos);
+        l.fixups.clear();
+    }
+    void jmp(Label& l) { byte(0xE9); ref(l); }
+    void jcc(Cond c, Label& l) { byte(0x0F); byte(uint8_t(0x80 + c)); ref(l); }
+
+private:
+    void ref(Label& l) {
+        const int32_t at = int32_t(pos_);
+        u32(0);
+        if (l.pos >= 0) patch(at, l.pos);
+        else l.fixups.push_back(at);
+    }
+    void patch(int32_t at, int32_t target) {
+        if (size_t(at) + 4 > cap_) return;
+        const int32_t rel = target - (at + 4);
+        std::memcpy(buf_ + at, &rel, 4);
+    }
+
+    uint8_t* buf_;
+    size_t cap_;
+    size_t pos_ = 0;
+    bool overflow_ = false;
+};
+
+} // namespace playtendo::jit::x64

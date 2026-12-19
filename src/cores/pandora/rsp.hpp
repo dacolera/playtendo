@@ -6,9 +6,13 @@
 // "RSP vector instructions") e os testes RSPTest do PeterLemon.
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <type_traits>
 
 namespace playtendo::pandora {
+
+class RspJit;
+struct RspJitHelpers;
 
 // O que o RSP enxerga fora dele: DMEM/IMEM e os registros do COP0 (0-7 SP, 8-15 DP).
 class RspBus {
@@ -36,6 +40,7 @@ static_assert(std::has_unique_object_representations_v<RspState>);
 class Rsp {
 public:
     explicit Rsp(RspBus& bus);
+    ~Rsp();
 
     void power_on();
     // Executa uma instrucao. O chamador so chama quando o RSP nao esta parado.
@@ -44,9 +49,19 @@ public:
 
     void set_trace(std::FILE* out) { trace_ = out; }
 
+    // Recompilador: executa ate max_steps instrucoes em codigo nativo e
+    // devolve quantas rodou (0: o chamador usa step()). Desligado com trace.
+    uint32_t run_jit(uint32_t max_steps);
+    void set_jit_enabled(bool on) { jit_on_ = on; }
+    // Avisar sempre que a IMEM for escrita por fora (DMA, CPU, save state).
+    void invalidate_imem(uint32_t offset, uint32_t size);
+
     RspState s;
 
 private:
+    friend class RspJit;
+    friend struct RspJitHelpers;
+
     void execute(uint32_t op);
     void cop2(uint32_t op);
     void vector_op(uint32_t op);
@@ -62,6 +77,8 @@ private:
     RspBus& bus_;
     uint8_t* mem_;
     std::FILE* trace_ = nullptr;
+    std::unique_ptr<RspJit> jit_;
+    bool jit_on_ = true;
     uint16_t rcp_rom_[512];
     uint16_t rsq_rom_[512];
 };

@@ -65,6 +65,17 @@ public:
     }
     uint64_t instructions() const { return instr_; }
 
+    // Atalhos sem chamada virtual: a RDRAM (para buscar instrucoes em kseg0 e
+    // kseg1) e os registros de interrupcao do MI (pedido = intr & mask).
+    void set_fast_ram(const uint8_t* ram, uint32_t size) {
+        fast_ram_ = ram;
+        fast_ram_size_ = size;
+    }
+    void set_irq_regs(const uint32_t* intr, const uint32_t* mask) {
+        irq_intr_ = intr;
+        irq_mask_ = mask;
+    }
+
     // Leitura virtual sem efeito colateral (ferramentas); false se nao mapeia.
     bool debug_translate(uint64_t vaddr, uint32_t& paddr);
 
@@ -119,6 +130,10 @@ private:
     uint32_t extra_ = 0;  // ciclos extras desta instrucao (multiplicacao, divisao)
     std::FILE* trace_ = nullptr;
     uint64_t trace_from_ = 0, trace_count_ = 0;
+    const uint8_t* fast_ram_ = nullptr;
+    uint32_t fast_ram_size_ = 0;
+    const uint32_t* irq_intr_ = nullptr;
+    const uint32_t* irq_mask_ = nullptr;
 };
 
 } // namespace playtendo::pandora

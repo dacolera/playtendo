@@ -49,6 +49,7 @@ struct SysState {
     uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
     uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
     uint32_t frame_done = 0, rsp_debt = 0;  // rsp_debt: ciclos da CPU x2 ainda nao gastos pelo RSP
+    uint32_t ai_pend = 0, ai_wait = 0;      // ciclos ainda nao entregues ao AI e ate o proximo evento dele
 };
 
 static_assert(std::has_unique_object_representations_v<ViRegs>);
@@ -79,6 +80,7 @@ public:
     void set_trace(std::FILE* out, uint64_t from, uint64_t count) { cpu_.set_trace(out, from, count); }
     void set_rsp_trace(std::FILE* out) { rsp_.set_trace(out); }
     void set_rdp_trace(std::FILE* out) { rdp_.set_trace(out); }
+    void set_rsp_jit(bool on) { rsp_.set_jit_enabled(on); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }
@@ -100,7 +102,9 @@ private:
     uint32_t rsp_cop0_read(int reg) override;
     void rsp_cop0_write(int reg, uint32_t value) override;
     void rsp_break() override;
-    void run_rsp(uint32_t cpu_cycles);
+    void rsp_catch_up();
+    // Janela maxima (ciclos da CPU) que o RSP pode ficar atras da CPU.
+    static constexpr uint32_t kRspWindow = 128;
 
     uint32_t read_word(uint32_t paddr);
     void write_word(uint32_t paddr, uint32_t value, uint32_t mask);
@@ -119,6 +123,8 @@ private:
     void ai_push();
     void ai_start_next();
     void ai_tick(uint32_t cycles);
+    void ai_run(uint64_t cycles);
+    void ai_flush();
     void joybus();
     uint32_t vi_line_cycles() const;
     uint32_t vi_lines() const;
