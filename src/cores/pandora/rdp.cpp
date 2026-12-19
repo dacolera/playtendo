@@ -336,6 +336,44 @@ int32_t Rdp::wrap(const RdpTile& tl, int32_t c, bool is_t) {
 
 // Coordenada s10.5 -> texel inteiro: shift, subtracao do canto do tile,
 // clamp. Devolve a fracao de 5 bits em frac.
+namespace {
+// Reciproco de W do hardware: 64 pontos de 2^14 / (1 + i/64) arredondados,
+// com uma excecao medida no hardware (entrada 6 vale 14979, nao 14980), e
+// interpolacao linear entre um ponto e o seguinte.
+struct RcpTable {
+    int32_t p[65];
+    constexpr RcpTable() : p{} {
+        for (int i = 0; i <= 64; ++i) p[i] = (2 * (1 << 14) * 64 + (64 + i)) / (2 * (64 + i));
+        p[6] = 14979;
+    }
+};
+constexpr RcpTable kRcp;
+}  // namespace
+
+// Divisao de perspectiva como o RDP faz: W (16 bits, positivo) e normalizado,
+// o reciproco de 15 bits sai da tabela com interpolacao, e s e t sao
+// multiplicados por ele. O resultado tem 17 bits mais avisos de estouro e
+// depois e saturado em 16 bits; W <= 0 satura para o maximo.
+void Rdp::persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t) {
+    const bool w_carry = sext(uint32_t(sw), 16) <= 0;
+    const uint32_t w = uint32_t(sw) & 0x7FFF;
+    const int shift = w ? std::min(14, 15 - int(std::bit_width(w))) : 14;
+    const uint32_t norm = (w << shift) & 0x3FFF;
+    const uint32_t idx = norm >> 8, wn = (norm & 0xFF) << 2;
+    const int32_t rcp = ((((kRcp.p[idx + 1] - kRcp.p[idx]) * int32_t(wn)) >> 10) + kRcp.p[idx]) & 0x7FFF;
+    const int32_t oob_mask = ((1 << 30) - 1) & -((1 << 29) >> shift);
+    auto one = [&](int32_t c) -> int32_t {
+        const int32_t prod = sext(uint32_t(c), 16) * rcp;
+        if (w_carry) return 0x7FFF;
+        const int32_t oob = prod & oob_mask;
+        if (oob != 0 && oob != oob_mask) return (prod & (1 << 29)) ? -0x8000 : 0x7FFF;
+        const int32_t r = shift != 14 ? prod >> (13 - shift) : int32_t(uint32_t(prod) << 1);
+        return std::clamp(sext(uint32_t(r) & 0x1FFFF, 17), -0x8000, 0x7FFF);
+    };
+    out_s = one(ss);
+    out_t = one(st);
+}
+
 int32_t Rdp::tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac) {
     const uint32_t shift = is_t ? tl.shift_t : tl.shift_s;
     if (shift >= 1 && shift <= 10) c >>= shift;
@@ -1381,25 +1419,7 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         if (!cvg) continue;
         if (t.cycle == 3) { fill_pixel(x, y); continue; }
         int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
-        if (t.tex && t.persp) {
-            const int64_t ww = v[6] >> 16;
-            if (ww > 0) {
-                const int64_t ns = (v[4] >> 16) * 32768, nt = (v[5] >> 16) * 32768;
-                int64_t qs, qt;
-                if (std::abs(ns) < (int64_t(1) << 52) && std::abs(nt) < (int64_t(1) << 52)) {
-                    // Abaixo de 2^52 o quociente em double truncado e o da divisao inteira:
-                    // o erro relativo nao alcanca a distancia 1/ww ate o inteiro seguinte.
-                    const double dw = double(ww);
-                    qs = int64_t(double(ns) / dw);
-                    qt = int64_t(double(nt) / dw);
-                } else {
-                    qs = ns / ww;
-                    qt = nt / ww;
-                }
-                sc = int32_t(std::clamp<int64_t>(qs, -32768, 32767));
-                tc = int32_t(std::clamp<int64_t>(qt, -32768, 32767));
-            }
-        }
+        if (t.tex && t.persp) persp_div(sc, tc, int32_t(v[6] >> 16), sc, tc);
         if (t.cycle == 2) {
             if (t.tex) copy_pixel(x, y, sc, tc, t.tile);
             continue;
