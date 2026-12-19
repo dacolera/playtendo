@@ -123,6 +123,8 @@ public:
     void shift_imm(Shift op, Reg r, uint8_t n) { rex(false, 0, 0, r); byte(0xC1); modrm_rr(op, r); byte(n); }
     void shift_cl(Shift op, Reg r) { rex(false, 0, 0, r); byte(0xD3); modrm_rr(op, r); }
     void not_r(Reg r) { rex(false, 0, 0, r); byte(0xF7); modrm_rr(2, r); }
+    void neg_r(Reg r) { rex(false, 0, 0, r); byte(0xF7); modrm_rr(3, r); }
+    void test_r_imm(Reg r, uint32_t imm) { rex(false, 0, 0, r); byte(0xF7); modrm_rr(0, r); u32(imm); }
     void test_r_r(Reg a, Reg b) { rex(false, b, 0, a); byte(0x85); modrm_rr(b, a); }
     void setcc(Cond c, Reg r) { rex(false, 0, 0, r, r >= 4); byte(0x0F); byte(uint8_t(0x90 + c)); modrm_rr(0, r); }
     void movzx8_r_r(Reg dst, Reg src) { rex(false, dst, 0, src, src >= 4); byte(0x0F); byte(0xB6); modrm_rr(dst, src); }
@@ -142,6 +144,17 @@ public:
     void add_rsp(uint8_t n) { byte(0x48); byte(0x83); byte(0xC4); byte(n); }
     void call_r(Reg r) { rex(false, 0, 0, r); byte(0xFF); modrm_rr(2, r); }
     void call(const void* fn) { mov_r64_imm(RAX, uint64_t(fn)); byte(0xFF); byte(0xD0); }
+    // ---- SSE escalar (registros xmm 0 a 7)
+    void ldmxcsr(Reg base, int32_t d) { rex(false, 0, 0, base); byte(0x0F); byte(0xAE); mem(2, base, d); }
+    void stmxcsr(Reg base, int32_t d) { rex(false, 0, 0, base); byte(0x0F); byte(0xAE); mem(3, base, d); }
+    void movd_x_r(int x, Reg r) { byte(0x66); rex(false, x, 0, r); byte(0x0F); byte(0x6E); modrm_rr(x, r); }
+    void movd_r_x(Reg r, int x) { byte(0x66); rex(false, x, 0, r); byte(0x0F); byte(0x7E); modrm_rr(x, r); }
+    void cvtsi2ss_x_r(int x, Reg r) { byte(0xF3); rex(false, x, 0, r); byte(0x0F); byte(0x2A); modrm_rr(x, r); }
+    void cvttss2si_r_x(Reg r, int x) { byte(0xF3); rex(false, r, 0, x); byte(0x0F); byte(0x2C); modrm_rr(r, x); }
+    void ucomiss_x_x(int a, int b) { rex(false, a, 0, b); byte(0x0F); byte(0x2E); modrm_rr(a, b); }
+    // op: 0x58 add, 0x59 mul, 0x5C sub, 0x5E div
+    void sse_ss(uint8_t op, int dst, int src) { byte(0xF3); rex(false, dst, 0, src); byte(0x0F); byte(op); modrm_rr(dst, src); }
+
     // Chamada rel32 para um endereco do mesmo buffer executavel.
     void call_to(const void* target) {
         byte(0xE8);
