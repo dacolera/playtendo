@@ -697,7 +697,7 @@ uint32_t PandoraCore::rdram_word(uint32_t addr) const {
 
 uint32_t PandoraCore::read_word(uint32_t a) {
     if (a < 0x03F00000) {
-        if (a < CpuJit::kPages * 4096 && cpu_.rdp_ld_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync();
+        if (a < CpuJit::kPages * 4096 && cpu_.rdp_ld_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync_load(a >> Cpu::kRdpMarkShift);
         return a + 4 <= rdram_.size() ? be32(&rdram_[a]) : 0;
     }
     if (a < 0x04000000) return rdram_regs_[(a >> 2) & 0xFF];

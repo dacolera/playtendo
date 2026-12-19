@@ -208,12 +208,10 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped)
         const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
         if (tbl_[idx] && tbl_[idx][(paddr & 0xFFF) >> 2]) return tbl_[idx][(paddr & 0xFFF) >> 2];
     }
-    // O codigo e lido direto da RDRAM: antes, o RDP termina o que escreve ali.
+    // O codigo e lido direto da RDRAM: antes, o RDP termina o que escreve ali
+    // (a leitura de cada bloco marcado espera o escritor dele).
     for (uint32_t m = page << (12 - Cpu::kRdpMarkShift); m < (page + 1) << (12 - Cpu::kRdpMarkShift); ++m)
-        if (cpu_.rdp_ld_[m]) {
-            cpu_.bus_.phys_read(m << Cpu::kRdpMarkShift, 4);
-            break;
-        }
+        if (cpu_.rdp_ld_[m]) cpu_.bus_.phys_read(m << Cpu::kRdpMarkShift, 4);
     const uint8_t* body = compile(pc, paddr);
     if (!body) {
         flush();
