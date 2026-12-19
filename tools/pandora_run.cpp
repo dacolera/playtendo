@@ -45,15 +45,16 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ] [--pif ARQ] [--eeprom 0|4|16]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
     std::string frametimes_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true;
     int rdp_threads = -1;
-    std::string png, fb_path;
+    std::string png, fb_path, pif_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
+    int eeprom = -1;
     bool regs = false, hash = false, timing = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -78,6 +79,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
         else if (a == "--rdp-threads" && i + 1 < argc) rdp_threads = int(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--pif" && i + 1 < argc) pif_path = argv[++i];
+        else if (a == "--eeprom" && i + 1 < argc) eeprom = int(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--rdram" && i + 1 < argc) rdram_mb = uint32_t(std::strtoul(argv[++i], nullptr, 10));
     }
     std::ifstream f(argv[1], std::ios::binary);
@@ -93,6 +96,13 @@ int main(int argc, char** argv) {
     core.set_rsp_jit(rsp_jit);
     core.set_cpu_jit(cpu_jit);
     if (rdp_threads >= 0) core.set_rdp_threads(unsigned(rdp_threads));
+    if (eeprom >= 0) core.set_eeprom_kbit(eeprom);
+    if (!pif_path.empty()) {
+        std::ifstream pf(pif_path, std::ios::binary);
+        const std::vector<uint8_t> pif((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        if (pif.empty()) { std::fprintf(stderr, "nao li o PIF %s\n", pif_path.c_str()); return 1; }
+        core.set_firmware(playtendo::Firmware::N64Pif, pif);
+    }
     if (!core.load_rom(rom)) {
         std::fprintf(stderr, "ROM invalida\n");
         return 3;
@@ -140,6 +150,10 @@ int main(int argc, char** argv) {
 
     std::printf("PANDORA cic=%s instr=%llu pc=%08X sp_running=%d\n", cic_name(core.cic()),
                 (unsigned long long)core.instructions(), unsigned(core.cpu_state().pc), int(core.sp_running()));
+    {
+        const auto& e = core.eeprom_stats();
+        std::printf("EEPROM kbit=%d ident=%u reads=%u writes=%u\n", core.eeprom_kbit(), e.ident, e.reads, e.writes);
+    }
     if (regs) {
         const auto& s = core.cpu_state();
         for (int r = 0; r < 32; ++r) std::printf("r%-2d=%016llX%s", r, (unsigned long long)s.gpr[r], (r % 4 == 3) ? "\n" : " ");

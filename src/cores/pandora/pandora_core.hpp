@@ -72,7 +72,7 @@ public:
     bool serialize(std::span<uint8_t> buffer) const override;
     bool unserialize(std::span<const uint8_t> buffer) override;
 
-    std::span<uint8_t> battery_ram() override { return {}; }
+    std::span<uint8_t> battery_ram() override { return {eeprom_, eeprom_kbit_ == 16 ? 2048u : eeprom_kbit_ == 4 ? 512u : 0u}; }
     const uint32_t* get_framebuffer(uint32_t& width, uint32_t& height) const override;
     std::span<const int16_t> get_audio_samples() const override { return audio_; }
 
@@ -86,6 +86,12 @@ public:
     void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); rdp_async(); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
+    // EEPROM do cartucho: 0 (nenhuma), 4 ou 16 Kbit. Sem chamar, vem da tabela
+    // de jogos (save_db) ao carregar a ROM.
+    void set_eeprom_kbit(int kbit) { eeprom_forced_ = kbit; eeprom_kbit_ = kbit; }
+    int eeprom_kbit() const { return eeprom_kbit_; }
+    struct EepromStats { uint32_t ident = 0, reads = 0, writes = 0; };
+    const EepromStats& eeprom_stats() const { return eep_stats_; }
     const CpuState& cpu_state() const { return cpu_.s; }
     uint64_t instructions() const { return cpu_.instructions(); }
     Cic cic() const { return cic_; }
@@ -151,6 +157,10 @@ private:
     std::vector<uint8_t> pif_rom_;
     uint8_t spmem_[0x2000] = {};
     uint8_t pif_ram_[64] = {};
+    // EEPROM do cartucho no canal 4 do joybus. O cabecalho das ROMs comerciais
+    // nao diz o tamanho; a de 16 Kbit tambem atende quem le so os 64 blocos
+    // da de 4 Kbit. Celulas apagadas leem 1.
+    uint8_t eeprom_[2048];
     uint32_t rdram_regs_[256] = {};
     MiRegs mi_;
     ViRegs vi_;
@@ -166,6 +176,8 @@ private:
     uint8_t cic_seed_ = 0x3F;
     Region region_ = Region::NTSC;
     uint32_t rdram_size_ = 8u << 20;
+    int eeprom_kbit_ = 4, eeprom_forced_ = -1;
+    EepromStats eep_stats_;
     bool render_ = true;
     std::vector<uint32_t> frame_;
     uint32_t frame_w_ = 640, frame_h_ = 480;
