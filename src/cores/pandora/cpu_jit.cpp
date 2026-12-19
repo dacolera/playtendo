@@ -1,6 +1,7 @@
 #include "cores/pandora/cpu_jit.hpp"
 
 #include <cstring>
+#include <deque>
 #include <immintrin.h>
 #include <vector>
 
@@ -335,6 +336,18 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.jcc(NE, after[i]);
     };
 
+    // Caminhos lentos fora da linha: o rapido segue direto e o lento (no fim
+    // do bloco) chama o interpretador e volta para depois da instrucao.
+    std::deque<Label> cold_labels;
+    struct Cold { Label* slow; Label* back; uint32_t op, i; uint64_t pc; bool delay; };
+    std::vector<Cold> colds;
+    auto cold_label = [&]() -> Label& { return cold_labels.emplace_back(); };
+    auto cold = [&](Label& slow, uint32_t op, uint32_t i, uint64_t pc, bool delay) {
+        Label& back = cold_labels.emplace_back();
+        e.bind(back);
+        colds.push_back({&slow, &back, op, i, pc, delay});
+    };
+
     // COP1 utilizavel (Status.CU1); senao o interpretador toma a excecao.
     auto cu1_check = [&](Label& slow) {
         e.mov_r_m(RDX, RBX, kStatus);
@@ -378,7 +391,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     auto fpu_s = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const int ft = (op >> 16) & 31, fs = (op >> 11) & 31, fd = (op >> 6) & 31;
         const uint32_t fmt = (op >> 21) & 31, fn = op & 0x3F;
-        Label slow, done;
+        Label& slow = cold_label();
         cu1_check(slow);
         // Expoente 255 (NaN, e infinito se inf_ruim) ou denormal: lento.
         auto bad_in = [&](Reg r, bool inf_bad, bool den_bad) {
@@ -503,10 +516,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.alu_r_imm(ADD, R14, extra);
             e.alu_r_imm(SUB, RBP, extra);
         }
-        e.jmp(done);
-        e.bind(slow);
-        helper(op, i, pc, delay);
-        e.bind(done);
+        cold(slow, op, i, pc, delay);
     };
 
     // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
@@ -534,7 +544,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         case 0x37: case 0x3F: case 0x35: case 0x3D: size = 8; break;
         default: size = 4; break;
         }
-        Label slow, done;
+        Label& slow = cold_label();
         if (fpu) cu1_check(slow);
         ld(RAX, rs);
         if (imm) e.alu64_r_imm(ADD, RAX, imm);
@@ -596,10 +606,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             }
             st(rt, RAX);
         }
-        e.jmp(done);
-        e.bind(slow);
-        helper(op, i, pc, delay);
-        e.bind(done);
+        cold(slow, op, i, pc, delay);
     };
 
     // Instrucao que nao e desvio.
@@ -657,7 +664,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             case 0x20: case 0x22: case 0x2C: case 0x2E: {  // ADD, SUB, DADD, DSUB: excecao em overflow
                 const uint32_t f = op & 0x3F;
                 const bool dw = f >= 0x2C;
-                Label slow, done;
+                Label& slow = cold_label();
                 if (dw) {
                     ld(RAX, rs);
                     ld(RCX, rt);
@@ -670,10 +677,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 e.jcc(O, slow);
                 if (dw) st(rd, RAX);
                 else st32s(rd, RAX);
-                e.jmp(done);
-                e.bind(slow);
-                helper(op, i, pc, delay);
-                e.bind(done);
+                cold(slow, op, i, pc, delay);
                 return;
             }
             case 0x21: case 0x23:
@@ -718,7 +722,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 return;
             }
         case 0x08: case 0x18: {  // ADDI, DADDI: excecao em overflow
-            Label slow, done;
+            Label& slow = cold_label();
             if ((op >> 26) == 0x08) {
                 ld32(RAX, rs);
                 e.alu_r_imm(ADD, RAX, uint32_t(imm));
@@ -729,10 +733,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.jcc(O, slow);
             if ((op >> 26) == 0x08) st32s(rt, RAX);
             else st(rt, RAX);
-            e.jmp(done);
-            e.bind(slow);
-            helper(op, i, pc, delay);
-            e.bind(done);
+            cold(slow, op, i, pc, delay);
             return;
         }
         case 0x11: {  // COP1: transferencias e as contas simples de precisao simples
@@ -746,7 +747,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 helper(op, i, pc, delay);
                 return;
             }
-            Label slow, done;
+            Label& slow = cold_label();
             cu1_check(slow);
             switch (fmt) {
             case 0:  // MFC1
@@ -770,10 +771,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 fpr_d_store(rd, RAX);
                 break;
             }
-            e.jmp(done);
-            e.bind(slow);
-            helper(op, i, pc, delay);
-            e.bind(done);
+            cold(slow, op, i, pc, delay);
             return;
         }
         case 0x09:
@@ -996,6 +994,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov64_m_r(RBX, kPc, RAX);
         e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
         chain_to(len, next);
+    }
+    for (const Cold& c : colds) {
+        e.bind(*c.slow);
+        helper(c.op, c.i, c.pc, c.delay);
+        e.jmp(*c.back);
     }
     // Saidas: cada instrucao so poe o seu indice em eax e salta para a cauda
     // comum do bloco, que monta pc/npc e volta ao C++.
