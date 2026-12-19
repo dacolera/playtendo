@@ -13,7 +13,7 @@ const STATUS = {
   nofw: { label: "Falta firmware", color: "var(--copro)", hint: "O chip precisa de um firmware que não estava presente" },
 };
 const ORDER = ["ok", "frozen", "black", "jam", "crash", "unsupported", "copro", "nofw"];
-const EMU = { vega: "Vega", atlas: "Atlas", mesen2: "Mesen2", mesen: "Mesen (libretro)", nestopia: "Nestopia UE",
+const EMU = { vega: "Vega", atlas: "Atlas", pandora: "Pandora", mesen2: "Mesen2", mesen: "Mesen (libretro)", nestopia: "Nestopia UE",
   fceumm: "FCEUmm", bsnes: "bsnes", snes9x: "Snes9x", "mesen-s": "Mesen-S" };
 const SOURCE = { biblioteca: "Biblioteca", emuelec: "Coleção extra", fds: "Disk System" };
 
@@ -85,6 +85,18 @@ function renderSummary(d, root) {
         el("div", { class: "sub" }, "telas idênticas, pixel a pixel, às do Mesen2 (referência)"));
     }
     cards.append(card);
+  }
+  if (t.n64_captures) {
+    const s = t.n64_captures;
+    cards.append(el("div", { class: "card" }, el("h3", {}, "Testes de hardware do N64"),
+      el("div", { class: "big" }, `${fmt(s.same + s.near)} / ${fmt(s.total)}`),
+      el("div", { class: "sub" }, `telas iguais à captura do console nas ROMs de teste do PeterLemon: ${fmt(s.same)} idênticas pixel a pixel e ${fmt(s.near)} com diferenças mínimas de cor ou posição (até 12 níveis por canal, a até 3 pixels)`)));
+  }
+  if (t.n64_systemtest) {
+    const s = t.n64_systemtest;
+    cards.append(el("div", { class: "card" }, el("h3", {}, "n64-systemtest"),
+      el("div", { class: "big" }, pct(s.passed, s.total)),
+      el("div", { class: "sub" }, `${fmt(s.passed)} de ${fmt(s.total)} verificações de CPU, FPU, TLB, RSP, RDP e periféricos passam`)));
   }
   root.append(cards);
 }

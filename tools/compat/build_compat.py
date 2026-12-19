@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gera os dados das paginas de compatibilidade (docs/compat/data/*.json).
 
-Entrada: as varreduras de vega_sweep.sh / atlas_sweep.sh (result.tsv) e os
+Entrada: as varreduras de vega_sweep.sh / atlas_sweep.sh / pandora_sweep.sh (result.tsv) e os
 relatorios das suites de teste (tools/bench). Nenhuma ROM nem imagem entra no
 repositorio: so o nome do arquivo, o status automatico e o chip.
 
@@ -10,7 +10,11 @@ Uso:
       --vega biblioteca=SWEEP_DIR --vega emuelec=SWEEP_DIR --vega fds=SWEEP_DIR \\
       --atlas biblioteca=SWEEP_DIR --atlas emuelec=SWEEP_DIR \\
       --nes-report RUN/report.tsv --snes-identical N --snes-total M \\
-      --accuracycoin TOTAL:vega=N,mesen2=N,...
+      --accuracycoin TOTAL:vega=N,mesen2=N,... \\
+      --pandora biblioteca=SWEEP_DIR --pandora emuelec=SWEEP_DIR \\
+      --n64-captures IGUAIS:TOLERANCIA:TOTAL --n64-systemtest PASSAM:TOTAL
+
+So os cores com varredura informada sao regravados.
 """
 import argparse
 import csv
@@ -126,12 +130,17 @@ def main():
     ap.add_argument("--snes-identical", type=int)
     ap.add_argument("--snes-total", type=int)
     ap.add_argument("--accuracycoin")
+    ap.add_argument("--pandora", action="append", default=[])
+    ap.add_argument("--n64-captures", help="IGUAIS:TOLERANCIA:TOTAL das capturas de console do PeterLemon")
+    ap.add_argument("--n64-systemtest", help="PASSAM:TOTAL do n64-systemtest")
     ap.add_argument("--commit", default="")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     today = datetime.date.today().isoformat()
 
-    for core, system, specs in (("vega", "nes", a.vega), ("atlas", "snes", a.atlas)):
+    for core, system, specs in (("vega", "nes", a.vega), ("atlas", "snes", a.atlas), ("pandora", "n64", a.pandora)):
+        if not specs:
+            continue
         games = []
         for spec in specs:
             source, path = spec.split("=", 1)
@@ -156,6 +165,12 @@ def main():
             data["tests"]["snes_suite"] = {"total": m["jobs"], "by": m["same_as_mesen2"]}
         elif core == "atlas" and a.snes_identical is not None:
             data["tests"]["snes_suite"] = {"same": a.snes_identical, "total": a.snes_total}
+        if core == "pandora" and a.n64_captures:
+            same, near, total = (int(v) for v in a.n64_captures.split(":"))
+            data["tests"]["n64_captures"] = {"same": same, "near": near, "total": total}
+        if core == "pandora" and a.n64_systemtest:
+            passed, total = (int(v) for v in a.n64_systemtest.split(":"))
+            data["tests"]["n64_systemtest"] = {"passed": passed, "total": total}
         with open(os.path.join(a.out, core + ".json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         print(core, len(games), data["summary"])

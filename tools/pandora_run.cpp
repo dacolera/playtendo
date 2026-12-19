@@ -13,6 +13,9 @@
 //   --time       imprime o tempo de CPU da thread da emulacao e o de relogio,
 //                fps e o tempo de cada quadro (media, p50, p99, maximo)
 //   --frametimes ARQ grava o tempo de cada quadro (ms, um por linha)
+//   --sweep      aperta Start e A em ciclos e classifica a imagem do VI no fim:
+//                ok, black (uma cor so e parada por 10 s) ou frozen (parada
+//                por 30 s); imprime uma linha SWEEP
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -56,7 +59,7 @@ int main(int argc, char** argv) {
     std::string png, fb_path, pif_path;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
-    bool regs = false, hash = false, timing = false;
+    bool regs = false, hash = false, timing = false, sweep = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -77,6 +80,7 @@ int main(int argc, char** argv) {
         else if (a == "--time") timing = true;
         else if (a == "--frametimes" && i + 1 < argc) { frametimes_path = argv[++i]; timing = true; }
         else if (a == "--rdp-trace") rdp_trace = true;
+        else if (a == "--sweep") sweep = true;
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--no-cpu-jit") cpu_jit = false;
         else if (a == "--emux") emux = true;
@@ -112,6 +116,8 @@ int main(int argc, char** argv) {
         return 3;
     }
     playtendo::InputFrame in{};
+    uint64_t still = 0;
+    uint32_t last_crc = 0;
     // Tempo de CPU desta thread (a da emulacao) e de relogio nos quadros: as
     // threads do RDP ficam de fora do primeiro, que e o que limita a velocidade.
     timespec c0{}, w0{};
@@ -122,7 +128,18 @@ int main(int argc, char** argv) {
     if (timing) ft.reserve(frames);
     timespec prev = w0;
     for (uint64_t i = 0; i < frames; ++i) {
+        // Varredura: Start e A alternados a cada 5 s, apertados por 6 quadros,
+        // para passar das telas de titulo.
+        if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
         core.run_frame(in, true);
+        if (sweep) {
+            uint32_t w = 0, h = 0;
+            const uint32_t* fb = core.get_framebuffer(w, h);
+            uint32_t crc = 2166136261u;
+            for (size_t k = 0; fb && k < size_t(w) * h; ++k) crc = (crc ^ fb[k]) * 16777619u;
+            still = (crc == last_crc) ? still + 1 : 0;
+            last_crc = crc;
+        }
         if (timing) {
             timespec now{};
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -152,6 +169,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (sweep) {
+        uint32_t w = 0, h = 0;
+        const uint32_t* fb = core.get_framebuffer(w, h);
+        uint32_t colors[3] = {fb && w && h ? fb[0] : 0u, 0, 0};
+        int ncolors = 1;
+        for (size_t k = 0; fb && k < size_t(w) * h && ncolors < 3; ++k) {
+            bool seen = false;
+            for (int c = 0; c < ncolors; ++c) seen |= colors[c] == fb[k];
+            if (!seen) colors[ncolors++] = fb[k];
+        }
+        const char* status = "ok";
+        if (ncolors == 1 && still >= 600) status = "black";
+        else if (still >= 1800) status = "frozen";
+        std::printf("SWEEP status=%s still=%llu colors=%d\n", status, (unsigned long long)still, ncolors);
+    }
     std::printf("PANDORA cic=%s instr=%llu pc=%08X sp_running=%d\n", cic_name(core.cic()),
                 (unsigned long long)core.instructions(), unsigned(core.cpu_state().pc), int(core.sp_running()));
     {

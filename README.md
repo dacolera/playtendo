@@ -12,6 +12,7 @@ Mesen2, publicadas no GitHub Pages:
 - [Site do projeto](https://dacolera.github.io/playtendo/)
 - [Vega (NES): compatibilidade](https://dacolera.github.io/playtendo/compat/vega.html)
 - [Atlas (SNES): compatibilidade](https://dacolera.github.io/playtendo/compat/atlas.html)
+- [Pandora (N64): compatibilidade](https://dacolera.github.io/playtendo/compat/pandora.html)
 
 Os dados saem das varreduras automáticas (`tools/vega_sweep.sh`,
 `tools/atlas_sweep.sh`) e das suítes de `tools/bench`, convertidos por
