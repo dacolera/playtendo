@@ -63,10 +63,11 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 } // namespace
 
 PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
-    // Ate 3 threads auxiliares para os pixels do RDP, sem passar do que a
-    // maquina tem (o PS5 tem 8 nucleos; o resto fica para o frontend).
+    // Threads auxiliares para os pixels do RDP sem passar do que a maquina
+    // tem: com 8 ou mais, 5 (a emulacao, a thread do RDP e as 5 deixam folga
+    // para o frontend); com menos, ate 3. O resultado nao depende do numero.
     const unsigned hw = std::thread::hardware_concurrency();
-    rdp_.set_threads(hw > 1 ? std::min(3u, hw - 1) : 0u);
+    rdp_.set_threads(hw >= 8 ? 5u : hw > 1 ? std::min(3u, hw - 1) : 0u);
 }
 PandoraCore::~PandoraCore() { rdp_.set_async(false, nullptr, nullptr, 0); }
 
