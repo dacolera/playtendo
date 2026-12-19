@@ -64,6 +64,21 @@ uint32_t cmd_words(uint32_t op) {
 
 } // namespace
 
+// k passos do gerador x = a*x + c de uma vez, por quadrados sucessivos.
+static uint32_t lcg_jump(uint32_t x, uint32_t k) {
+    uint32_t A = 1, C = 0, a = 1103515245u, c = 12345u;
+    while (k) {
+        if (k & 1) {
+            A *= a;
+            C = C * a + c;
+        }
+        c = c * a + c;
+        a *= a;
+        k >>= 1;
+    }
+    return A * x + C;
+}
+
 uint32_t Rdp::rand9() {
     s.noise = s.noise * 1103515245u + 12345u;
     return (s.noise >> 16) & 0x1FF;
@@ -568,7 +583,7 @@ void Rdp::prepare_plan() {
 }
 
 template <bool Two, bool Bpp32, bool Tex>
-void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
     const uint64_t om = s.other_modes;
     constexpr bool two = Two;
     const bool aa = (om >> 3) & 1;
@@ -576,7 +591,11 @@ void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile
 
     auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
     const Color blend = unpack(s.blend_color), fog = unpack(s.fog_color);
-    int32_t* sl = plan_.slot;
+    int32_t* sl = cx.sl;
+    auto rand9 = [&cx] {
+        *cx.noise = *cx.noise * 1103515245u + 12345u;
+        return (*cx.noise >> 16) & 0x1FF;
+    };
 
     if constexpr (Tex) {
         const Color t0 = sample(tile, p.s, p.t);
@@ -590,7 +609,7 @@ void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile
     sl[kShade] = shade.r; sl[kShade + 1] = shade.g; sl[kShade + 2] = shade.b; sl[kShade + 3] = shade.a;
     const int32_t noise = int32_t(rand9() & 0xFF);
     sl[kNoise] = sl[kNoise + 1] = sl[kNoise + 2] = sl[kNoise + 3] = noise;
-    for (int i = 0; i < 4; ++i) sl[kComb + i] = s.comb[i];
+    for (int i = 0; i < 4; ++i) sl[kComb + i] = cx.comb[i];
 
     // Combiner: (A - B) * C + D em cada canal, resultado com 9 bits de sinal
     // sem saturar entre os ciclos.
@@ -606,7 +625,7 @@ void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile
     run_cycle(1);
     // So a saida final satura.
     const Color combined{clamp9(sl[kComb]), clamp9(sl[kComb + 1]), clamp9(sl[kComb + 2]), clamp9(sl[kComb + 3])};
-    s.comb[0] = combined.r; s.comb[1] = combined.g; s.comb[2] = combined.b; s.comb[3] = combined.a;
+    cx.comb[0] = combined.r; cx.comb[1] = combined.g; cx.comb[2] = combined.b; cx.comb[3] = combined.a;
 
     // Alpha usado no blender e no teste de alpha.
     // cvg_times_alpha multiplica a cobertura pelo alpha; alpha_cvg_select troca o alpha pela cobertura.
@@ -722,18 +741,23 @@ void Rdp::span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile
 }
 
 void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
+    PixCtx cx{plan_.slot, &s.noise, s.comb};
+    span_pixel(cx, x, y, p, cvg, tile);
+}
+
+void Rdp::span_pixel(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
     const bool two = ((s.other_modes >> 52) & 3) == 1;
     const bool b32 = s.ci_size == 3;
     const bool tex = tile != ~0u;
     switch ((two ? 4 : 0) | (b32 ? 2 : 0) | (tex ? 1 : 0)) {
-    case 0: span_pixel_t<false, false, false>(x, y, p, cvg, tile); break;
-    case 1: span_pixel_t<false, false, true>(x, y, p, cvg, tile); break;
-    case 2: span_pixel_t<false, true, false>(x, y, p, cvg, tile); break;
-    case 3: span_pixel_t<false, true, true>(x, y, p, cvg, tile); break;
-    case 4: span_pixel_t<true, false, false>(x, y, p, cvg, tile); break;
-    case 5: span_pixel_t<true, false, true>(x, y, p, cvg, tile); break;
-    case 6: span_pixel_t<true, true, false>(x, y, p, cvg, tile); break;
-    default: span_pixel_t<true, true, true>(x, y, p, cvg, tile); break;
+    case 0: span_pixel_t<false, false, false>(cx, x, y, p, cvg, tile); break;
+    case 1: span_pixel_t<false, false, true>(cx, x, y, p, cvg, tile); break;
+    case 2: span_pixel_t<false, true, false>(cx, x, y, p, cvg, tile); break;
+    case 3: span_pixel_t<false, true, true>(cx, x, y, p, cvg, tile); break;
+    case 4: span_pixel_t<true, false, false>(cx, x, y, p, cvg, tile); break;
+    case 5: span_pixel_t<true, false, true>(cx, x, y, p, cvg, tile); break;
+    case 6: span_pixel_t<true, true, false>(cx, x, y, p, cvg, tile); break;
+    default: span_pixel_t<true, true, true>(cx, x, y, p, cvg, tile); break;
     }
 }
 
@@ -762,6 +786,48 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
         T = int16_t(w[1] >> 32);
         dsdx = int16_t(w[1] >> 16);
         dtdy = int16_t(w[1]);
+    }
+    // Retangulo em 1 ou 2 ciclos: um span_pixel por pixel, entao as linhas
+    // podem ir para as threads nas mesmas condicoes dos triangulos.
+    if (pool_ && cycle < 2 && cx0 <= cx1 && cy1 - cy0 + 1 >= 4 &&
+        uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1) >= 256 && parallel_ok(cy0, cy1)) {
+        const uint32_t width = uint32_t(cx1 - cx0 + 1), rows = uint32_t(cy1 - cy0 + 1);
+        const uint32_t noise0 = s.noise;
+        const unsigned n = pool_->size();
+        int32_t last_comb[4] = {};
+        pool_->run([&](unsigned id) {
+            int32_t sl[kSlots];
+            std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
+            uint32_t noise = 0;
+            int32_t comb[4] = {s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
+            PixCtx cx{sl, &noise, comb};
+            for (uint32_t i = id; i < rows; i += n) {
+                const int y = cy0 + int(i);
+                noise = lcg_jump(noise0, i * width);
+                for (int x = cx0; x <= cx1; ++x) {
+                    int32_t sc = 0, tc = 0;
+                    if (textured) {
+                        const int dx = x - x0, dy = y - y0;
+                        if (flip) {
+                            sc = S + ((dsdx * dy) >> 5);
+                            tc = T + ((dtdy * dx) >> 5);
+                        } else {
+                            sc = S + ((dsdx * dx) >> 5);
+                            tc = T + ((dtdy * dy) >> 5);
+                        }
+                    }
+                    Pixel p{};
+                    p.s = sc;
+                    p.t = tc;
+                    p.z = (s.prim_z & 0x7FFF) << 3;
+                    span_pixel(cx, x, y, p, 8, tile);
+                }
+                if (i == rows - 1) std::copy(comb, comb + 4, last_comb);
+            }
+        });
+        s.noise = lcg_jump(noise0, rows * width);
+        std::copy(last_comb, last_comb + 4, s.comb);
+        return;
     }
     for (int y = cy0; y <= cy1; ++y) {
         for (int x = cx0; x <= cx1; ++x) {
@@ -838,106 +904,216 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     const int ylast = std::min<int>((yl - 1) >> 2, int((s.sc_yl + 3) >> 2) - 1);
     const int32_t scx0 = int32_t(s.sc_xh) << 14, scx1 = int32_t(s.sc_xl) << 14;  // 10.2 -> 16.16
 
+    TriSetup t;
+    for (int k = 0; k < 8; ++k) t.ddx[k] = ddx[k];
+    t.dzpix = dzpix;
+    t.cycle = cycle;
+    t.tile = tile;
+    t.tex = tex;
+    t.persp = persp;
+
+    // Primeira fase: bordas de cada linha e atributos no primeiro x.
+    rows_.clear();
+    uint64_t area = 0;
     for (int y = yfirst; y <= ylast; ++y) {
-        int32_t left[4], right[4];
-        bool valid[4];
+        TriRow r;
+        r.y = y;
         int64_t minx = INT64_MAX, maxx = INT64_MIN;
         for (int i = 0; i < 4; ++i) {
             const int32_t sy = y * 4 + i;
-            valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
+            r.valid[i] = sy >= yh && sy < yl && sy >= int32_t(s.sc_yh) && sy < int32_t(s.sc_yl);
             const int64_t xhs = int64_t(xh) + ((int64_t(dxh) * (sy - y0s)) >> 2);
             const int64_t xms = sy < ym ? int64_t(xm) + ((int64_t(dxm) * (sy - y0s)) >> 2) : int64_t(xl) + ((int64_t(dxl) * (sy - ym)) >> 2);
             int64_t lx = lft ? xhs : xms, rx = lft ? xms : xhs;
             lx = std::max<int64_t>(lx, scx0);
             rx = std::min<int64_t>(rx, scx1);
-            if (lx >= rx) valid[i] = false;
-            left[i] = int32_t(std::clamp<int64_t>(lx, INT32_MIN, INT32_MAX));
-            right[i] = int32_t(std::clamp<int64_t>(rx, INT32_MIN, INT32_MAX));
-            if (valid[i]) {
+            if (lx >= rx) r.valid[i] = false;
+            r.left[i] = int32_t(std::clamp<int64_t>(lx, INT32_MIN, INT32_MAX));
+            r.right[i] = int32_t(std::clamp<int64_t>(rx, INT32_MIN, INT32_MAX));
+            if (r.valid[i]) {
                 minx = std::min<int64_t>(minx, lx >> 16);
                 maxx = std::max<int64_t>(maxx, (rx - 1) >> 16);
             }
         }
         if (minx > maxx) continue;
-        const int x0 = int(std::max<int64_t>(minx, 0));
-        const int x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
+        r.x0 = int(std::max<int64_t>(minx, 0));
+        r.x1 = int(std::min<int64_t>(maxx, int64_t(s.ci_width) - 1));
+        if (r.x0 > r.x1) continue;  // nenhum x dentro da imagem: nada a desenhar
         const int64_t xh_row = int64_t(xh) + ((int64_t(dxh) * (y * 4 - y0s)) >> 2);
         const int64_t dy = y - (yh >> 2);
         // Faixa de x em que todas as amostras das sublinhas validas caem dentro:
         // la a cobertura e o total, sem conferir amostra por amostra.
-        int64_t in_lo = INT64_MIN, in_hi = INT64_MAX;
-        uint32_t full = 0;
+        r.in_lo = INT64_MIN;
+        r.in_hi = INT64_MAX;
+        r.full = 0;
         for (int i = 0; i < 4; ++i) {
-            if (!valid[i]) continue;
-            full += 2;
+            if (!r.valid[i]) continue;
+            r.full += 2;
             for (int j = 0; j < 2; ++j) {
                 const int64_t off = kCvgX[i][j] << 13;
                 // (x << 16) + off >= left  e  (x << 16) + off < right
-                const int64_t lo = -((off - int64_t(left[i])) >> 16);   // ceil((left - off) / 65536)
-                const int64_t hi = (int64_t(right[i]) - 1 - off) >> 16;  // floor((right - 1 - off) / 65536)
-                in_lo = std::max(in_lo, lo);
-                in_hi = std::min(in_hi, hi);
+                r.in_lo = std::max(r.in_lo, -((off - int64_t(r.left[i])) >> 16));    // ceil((left - off) / 65536)
+                r.in_hi = std::min(r.in_hi, (int64_t(r.right[i]) - 1 - off) >> 16);  // floor((right - 1 - off) / 65536)
             }
         }
         // Atributos em x0; cada passo em x soma ddx exatamente, porque dxp anda
         // de 65536 em 65536 e a parte fracionaria do produto nao muda.
-        int64_t v[8];
-        {
-            const int64_t dxp = (int64_t(x0) << 16) - xh_row;
-            for (int k = 0; k < 8; ++k) v[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
-        }
-        for (int x = x0; x <= x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += ddx[k]; }()) {
-            uint32_t cvg = 0;
-            if (x >= in_lo && x <= in_hi) {
-                cvg = full;
-            } else {
-                for (int i = 0; i < 4; ++i) {
-                    if (!valid[i]) continue;
-                    for (int j = 0; j < 2; ++j) {
-                        const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
-                        if (sx >= left[i] && sx < right[i]) ++cvg;
-                    }
-                }
-            }
-            if (!cvg) continue;
-            if (cycle == 3) { fill_pixel(x, y); continue; }
-            int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
-            if (tex && persp) {
-                const int64_t ww = v[6] >> 16;
-                if (ww > 0) {
-                    const int64_t ns = (v[4] >> 16) * 32768, nt = (v[5] >> 16) * 32768;
-                    int64_t qs, qt;
-                    if (std::abs(ns) < (int64_t(1) << 52) && std::abs(nt) < (int64_t(1) << 52)) {
-                        // Abaixo de 2^52 o quociente em double truncado e o da divisao inteira:
-                        // o erro relativo nao alcanca a distancia 1/ww ate o inteiro seguinte.
-                        const double dw = double(ww);
-                        qs = int64_t(double(ns) / dw);
-                        qt = int64_t(double(nt) / dw);
-                    } else {
-                        qs = ns / ww;
-                        qt = nt / ww;
-                    }
-                    sc = int32_t(std::clamp<int64_t>(qs, -32768, 32767));
-                    tc = int32_t(std::clamp<int64_t>(qt, -32768, 32767));
-                }
-            }
-            if (cycle == 2) {
-                if (tex) copy_pixel(x, y, sc, tc, tile);
-                continue;
-            }
-            Pixel px{};
-            for (int k = 0; k < 4; ++k) {
-                const int32_t c = int32_t(v[k] >> 16);
-                (k == 0 ? px.shade.r : k == 1 ? px.shade.g : k == 2 ? px.shade.b : px.shade.a) = clamp9(c);
-            }
-            px.s = sc;
-            px.t = tc;
-            const int64_t z = v[7] >> 13;
-            px.z = uint32_t(std::clamp<int64_t>(z, 0, 0x3FFFF));
-            px.dzpix = dzpix;
-            span_pixel(x, y, px, cvg, tex ? tile : ~0u);
-        }
+        const int64_t dxp = (int64_t(r.x0) << 16) - xh_row;
+        for (int k = 0; k < 8; ++k) r.v0[k] = int64_t(base[k]) + int64_t(dde[k]) * dy + ((int64_t(ddx[k]) * dxp) >> 16);
+        r.count = 0;
+        r.noise_at = 0;
+        area += uint64_t(r.x1 - r.x0 + 1);
+        rows_.push_back(r);
     }
+    if (rows_.empty()) return;
+
+    // Segunda fase: os pixels. Linhas diferentes nao dividem nada quando cada
+    // pixel so le o ruido (um passo por pixel, sem o alpha e o dither
+    // aleatorios), o combiner nao usa a saida do pixel anterior e as imagens
+    // de cor e de Z nao se sobrepoem; entao as linhas vao para as threads e o
+    // ruido de cada uma sai do gerador avancado ate ela.
+    if (pool_ && cycle < 2 && rows_.size() >= 4 && area >= 256 && parallel_ok(int(rows_.front().y), int(rows_.back().y))) {
+        uint32_t total = 0;
+        for (TriRow& r : rows_) {
+            r.noise_at = total;
+            r.count = tri_row_count(r);
+            total += r.count;
+        }
+        const uint32_t noise0 = s.noise;
+        const unsigned n = pool_->size();
+        pool_->run([&](unsigned id) {
+            int32_t sl[kSlots];
+            std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
+            uint32_t noise = 0;
+            int32_t comb[4] = {s.comb[0], s.comb[1], s.comb[2], s.comb[3]};
+            PixCtx cx{sl, &noise, comb};
+            for (size_t i = id; i < rows_.size(); i += n) {
+                TriRow& r = rows_[i];
+                if (!r.count) continue;
+                noise = lcg_jump(noise0, r.noise_at);
+                tri_row(t, r, cx);
+                std::copy(comb, comb + 4, r.comb_out);
+            }
+        });
+        s.noise = lcg_jump(noise0, total);
+        for (size_t i = rows_.size(); i-- > 0;) {
+            if (rows_[i].count) {
+                std::copy(rows_[i].comb_out, rows_[i].comb_out + 4, s.comb);
+                break;
+            }
+        }
+        return;
+    }
+    PixCtx cx{plan_.slot, &s.noise, s.comb};
+    for (TriRow& r : rows_) tri_row(t, r, cx);
+}
+
+// Pixels com cobertura numa linha (as mesmas contas de tri_row).
+uint32_t Rdp::tri_row_count(const TriRow& r) const {
+    uint32_t n = 0;
+    for (int x = r.x0; x <= r.x1; ++x) {
+        if (x >= r.in_lo && x <= r.in_hi) {
+            if (r.full) ++n;
+            continue;
+        }
+        bool any = false;
+        for (int i = 0; i < 4 && !any; ++i) {
+            if (!r.valid[i]) continue;
+            for (int j = 0; j < 2; ++j) {
+                const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
+                if (sx >= r.left[i] && sx < r.right[i]) any = true;
+            }
+        }
+        if (any) ++n;
+    }
+    return n;
+}
+
+void Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
+    const int y = r.y;
+    int64_t v[8];
+    for (int k = 0; k < 8; ++k) v[k] = r.v0[k];
+    for (int x = r.x0; x <= r.x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += t.ddx[k]; }()) {
+        uint32_t cvg = 0;
+        if (x >= r.in_lo && x <= r.in_hi) {
+            cvg = r.full;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (!r.valid[i]) continue;
+                for (int j = 0; j < 2; ++j) {
+                    const int64_t sx = (int64_t(x) << 16) + (kCvgX[i][j] << 13);
+                    if (sx >= r.left[i] && sx < r.right[i]) ++cvg;
+                }
+            }
+        }
+        if (!cvg) continue;
+        if (t.cycle == 3) { fill_pixel(x, y); continue; }
+        int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
+        if (t.tex && t.persp) {
+            const int64_t ww = v[6] >> 16;
+            if (ww > 0) {
+                const int64_t ns = (v[4] >> 16) * 32768, nt = (v[5] >> 16) * 32768;
+                int64_t qs, qt;
+                if (std::abs(ns) < (int64_t(1) << 52) && std::abs(nt) < (int64_t(1) << 52)) {
+                    // Abaixo de 2^52 o quociente em double truncado e o da divisao inteira:
+                    // o erro relativo nao alcanca a distancia 1/ww ate o inteiro seguinte.
+                    const double dw = double(ww);
+                    qs = int64_t(double(ns) / dw);
+                    qt = int64_t(double(nt) / dw);
+                } else {
+                    qs = ns / ww;
+                    qt = nt / ww;
+                }
+                sc = int32_t(std::clamp<int64_t>(qs, -32768, 32767));
+                tc = int32_t(std::clamp<int64_t>(qt, -32768, 32767));
+            }
+        }
+        if (t.cycle == 2) {
+            if (t.tex) copy_pixel(x, y, sc, tc, t.tile);
+            continue;
+        }
+        Pixel px{};
+        px.shade = {clamp9(int32_t(v[0] >> 16)), clamp9(int32_t(v[1] >> 16)), clamp9(int32_t(v[2] >> 16)), clamp9(int32_t(v[3] >> 16))};
+        px.s = sc;
+        px.t = tc;
+        const int64_t z = v[7] >> 13;
+        px.z = uint32_t(std::clamp<int64_t>(z, 0, 0x3FFFF));
+        px.dzpix = t.dzpix;
+        span_pixel(cx, x, y, px, cvg, t.tex ? t.tile : ~0u);
+    }
+}
+
+// O caminho paralelo so vale quando nenhum pixel depende do anterior: um
+// passo do ruido por pixel, combiner sem a entrada COMBINED no primeiro ciclo
+// e imagens de cor e Z sem sobreposicao nas linhas y0 a y1.
+bool Rdp::parallel_ok(int y0, int y1) const {
+    const uint64_t om = s.other_modes;
+    if ((om & 1) && ((om >> 1) & 1)) return false;                     // alpha compare com limite aleatorio
+    if (s.ci_size != 3 && ((om >> 38) & 3) == 2) return false;          // dither com ruido
+    const bool two = ((om >> 52) & 3) == 1;
+    const int cyc = two ? 0 : 1;
+    for (int ch = 0; ch < 4; ++ch)
+        for (uint8_t v : {plan_.a[cyc][ch], plan_.b[cyc][ch], plan_.c[cyc][ch], plan_.d[cyc][ch]})
+            if (v < kComb + 4) return false;
+    if (((om >> 4) & 1) || ((om >> 5) & 1)) {
+        const uint64_t bpp = s.ci_size == 3 ? 4 : 2;
+        const uint64_t c0 = uint64_t(s.ci_addr & 0xFFFFFF) + uint64_t(y0) * s.ci_width * bpp;
+        const uint64_t c1 = uint64_t(s.ci_addr & 0xFFFFFF) + uint64_t(y1 + 1) * s.ci_width * bpp;
+        const uint64_t z0 = uint64_t(s.zi_addr & 0xFFFFFF) + uint64_t(y0) * s.ci_width * 2;
+        const uint64_t z1 = uint64_t(s.zi_addr & 0xFFFFFF) + uint64_t(y1 + 1) * s.ci_width * 2;
+        if (c0 < z1 && z0 < c1) return false;
+        if (c1 > 0x1000000 || z1 > 0x1000000) return false;  // daria a volta nos 24 bits
+    } else {
+        const uint64_t bpp = s.ci_size == 3 ? 4 : 2;
+        if (uint64_t(s.ci_addr & 0xFFFFFF) + uint64_t(y1 + 1) * s.ci_width * bpp > 0x1000000) return false;
+    }
+    return true;
+}
+
+void Rdp::set_threads(unsigned helpers) {
+    threads_ = helpers;
+    pool_.reset();
+    if (helpers) pool_ = std::make_unique<WorkerPool>(helpers);
 }
 
 } // namespace playtendo::pandora
