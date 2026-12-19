@@ -64,7 +64,7 @@ PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
     const unsigned hw = std::thread::hardware_concurrency();
     rdp_.set_threads(hw > 1 ? std::min(3u, hw - 1) : 0u);
 }
-PandoraCore::~PandoraCore() = default;
+PandoraCore::~PandoraCore() { rdp_.set_async(false, nullptr, nullptr, 0); }
 
 void PandoraCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
     if (id == Firmware::N64Pif && data.size() >= 0x7C0) pif_rom_.assign(data.begin(), data.begin() + 0x7C0);
@@ -102,6 +102,7 @@ bool PandoraCore::load_rom(std::span<const uint8_t> data) {
 }
 
 void PandoraCore::power_on() {
+    rdp_.set_async(false, nullptr, nullptr, 0);  // a thread do RDP para antes de a RDRAM mudar
     rdram_.assign(rdram_size_, 0);
     cpu_.set_fast_ram(rdram_.data(), uint32_t(rdram_.size()));
     cpu_.set_irq_regs(&mi_.intr, &mi_.mask);
@@ -117,6 +118,7 @@ void PandoraCore::power_on() {
     dp_ = DpRegs{};
     rdp_.bind(rdram_.data(), uint32_t(rdram_.size()), spmem_);
     rdp_.power_on();
+    rdp_async();
     ri_ = RiRegs{};
     sys_ = SysState{};
     sys_.next_line = vi_line_cycles();
@@ -351,6 +353,14 @@ void PandoraCore::render_field() {
     const uint32_t xs = vi_.x_scale & 0xFFF, ys = vi_.y_scale & 0xFFF;
     const uint32_t x_off = (vi_.x_scale >> 16) & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
     const uint32_t bpp = type == 3 ? 4 : 2;
+    // O quadro lido nao pode estar com desenho pendente do RDP (com folga de
+    // uma linha e de um pixel em cada ponta).
+    {
+        const uint64_t fy_last = (uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10;
+        const uint64_t x_last = (uint64_t(x_off) + uint64_t(w - 1) * xs) >> 10;
+        const uint64_t len = ((fy_last + 2) * fb_w + x_last + 2) * bpp;
+        rdp_touch(origin, uint32_t(std::min<uint64_t>(len, 0x1000000)), false);
+    }
     // Cada linha so le a RDRAM e grava a sua linha do quadro.
     rdp_.for_rows(int(h), [&](int yi) {
         const uint32_t y = uint32_t(yi);
@@ -466,6 +476,7 @@ void PandoraCore::ai_run(uint64_t cycles) {
         budget -= sys_.ai_done;
         sys_.ai_done = cyc_per_sample;
         const uint32_t a = ai_.cur_addr & (uint32_t(rdram_.size()) - 1);
+        rdp_touch(a, 4, false);
         if (a + 4 <= rdram_.size()) {
             ai_.last_l = int16_t((rdram_[a] << 8) | rdram_[a + 1]);
             ai_.last_r = int16_t((rdram_[a + 2] << 8) | rdram_[a + 3]);
@@ -487,6 +498,7 @@ void PandoraCore::pi_dma(bool to_rdram) {
     const uint32_t dram0 = pi_.dram_addr & 0xFFFFFE;
     const uint32_t cart0 = pi_.cart_addr & ~1u;
     uint32_t dram = dram0, cart = cart0, left = len;
+    if (to_rdram) rdp_touch(dram, len + 8, true);
     bool first = true;
     while (left) {
         const uint32_t m = dram & 7;
@@ -523,6 +535,7 @@ void PandoraCore::pi_dma(bool to_rdram) {
 
 void PandoraCore::si_dma(bool to_pif) {
     const uint32_t dram = si_.dram_addr & 0xFFFFF8;
+    rdp_touch(dram, 64, !to_pif);
     if (to_pif) {
         for (int i = 0; i < 64; ++i) pif_ram_[i] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
         joybus();
@@ -545,6 +558,7 @@ void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
     uint32_t dram = sp_.dram_addr & 0xFFFFF8;
     if (to_sp && (mem & 0x1000)) rsp_.invalidate_imem(0, 0x1000);  // codigo novo para o recompilador
     for (uint32_t r = 0; r < count; ++r) {
+        rdp_touch(dram, len, !to_sp);
         if ((mem & 0xFFF) + len <= 0x1000 && uint64_t(dram) + len <= rdram_.size()) {
             // Linha sem dar a volta na memoria do SP e toda dentro da RDRAM.
             if (to_sp) std::memcpy(&spmem_[mem], &rdram_[dram], len);
@@ -629,13 +643,35 @@ uint32_t PandoraCore::cart_word(uint32_t a) const {
     return ((a & 0xFFFF) << 16) | (a & 0xFFFF);
 }
 
+void PandoraCore::rdp_async() {
+    const uint32_t pages = std::min<uint32_t>(uint32_t(rdram_.size()), CpuJit::kPages * 4096) >> Cpu::kRdpMarkShift;
+    rdp_.set_async(rdp_.threads() > 0, cpu_.rdp_ld_marks(), cpu_.rdp_st_marks(), pages);
+}
+
+// O lado da CPU, do RSP ou de um DMA vai ler (ou escrever) [a, a + len) da
+// RDRAM: se o RDP assincrono ainda mexe ali, espera ele terminar.
+void PandoraCore::rdp_touch(uint32_t a, uint32_t len, bool write) {
+    if (!len) return;
+    const uint8_t* m = write ? cpu_.rdp_st_marks() : cpu_.rdp_ld_marks();
+    const uint32_t last = std::min<uint64_t>(uint64_t(a) + len - 1, CpuJit::kPages * 4096ull - 1) >> Cpu::kRdpMarkShift;
+    for (uint32_t p = a >> Cpu::kRdpMarkShift; p <= last; ++p)
+        if (m[p]) {
+            rdp_.sync();
+            return;
+        }
+}
+
 uint32_t PandoraCore::rdram_word(uint32_t addr) const {
+    const_cast<Rdp&>(rdp_).sync();
     addr &= ~3u;
     return addr + 4 <= rdram_.size() ? be32(&rdram_[addr]) : 0;
 }
 
 uint32_t PandoraCore::read_word(uint32_t a) {
-    if (a < 0x03F00000) return a + 4 <= rdram_.size() ? be32(&rdram_[a]) : 0;
+    if (a < 0x03F00000) {
+        if (a < CpuJit::kPages * 4096 && cpu_.rdp_ld_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync();
+        return a + 4 <= rdram_.size() ? be32(&rdram_[a]) : 0;
+    }
     if (a < 0x04000000) return rdram_regs_[(a >> 2) & 0xFF];
     if (a < 0x04040000) return be32(&spmem_[a & 0x1FFC]);
     if (a < 0x04080000) {
@@ -738,6 +774,7 @@ uint32_t PandoraCore::read_word(uint32_t a) {
 
 void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     if (a < 0x03F00000) {
+        if (a < CpuJit::kPages * 4096 && cpu_.rdp_st_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync();
         if (a + 4 <= rdram_.size()) {
             const uint32_t old = be32(&rdram_[a]);
             put_be32(&rdram_[a], (old & ~mask) | (v & mask));
@@ -931,6 +968,7 @@ size_t PandoraCore::state_size() const {
 
 bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     if (buf.size() < state_size()) return false;
+    const_cast<Rdp&>(rdp_).sync();
     uint8_t* p = buf.data();
     auto put = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
     put(&cpu_.s, sizeof(CpuState));
@@ -948,11 +986,13 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
 
 bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     if (buf.size() < state_size()) return false;
+    rdp_.sync();
     const uint8_t* p = buf.data();
     auto get = [&](void* dst, size_t n) { std::memcpy(dst, p, n); p += n; };
     get(&cpu_.s, sizeof(CpuState));
     get(&rsp_.s, sizeof(RspState));
     get(&rdp_.s, sizeof(RdpState));
+    rdp_.state_changed();
     get(rdram_.data(), rdram_.size());
     cpu_.jit_flush();
     get(spmem_, sizeof spmem_);

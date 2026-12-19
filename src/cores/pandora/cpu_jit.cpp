@@ -203,6 +203,12 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped)
         const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
         if (tbl_[idx] && tbl_[idx][(paddr & 0xFFF) >> 2]) return tbl_[idx][(paddr & 0xFFF) >> 2];
     }
+    // O codigo e lido direto da RDRAM: antes, o RDP termina o que escreve ali.
+    for (uint32_t m = page << (12 - Cpu::kRdpMarkShift); m < (page + 1) << (12 - Cpu::kRdpMarkShift); ++m)
+        if (cpu_.rdp_ld_[m]) {
+            cpu_.bus_.phys_read(m << Cpu::kRdpMarkShift, 4);
+            break;
+        }
     const uint8_t* body = compile(pc, paddr);
     if (!body) {
         flush();
@@ -538,6 +544,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov_r64_imm(R8, uint64_t(code_page_));
             e.cmp8_mi_imm(R8, RDX, 0);
             e.jcc(NE, slow);
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            e.mov_r64_imm(R8, uint64_t(cpu_.rdp_st_));
+            e.cmp8_mi_imm(R8, RDX, 0);
+            e.jcc(NE, slow);
             if (kind == 0x39) fpr_s_load(RAX, rt);
             else if (kind == 0x3D) fpr_d_load(RAX, rt);
             else ld(RAX, rt);
@@ -547,6 +558,14 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             case 4: e.bswap(RAX); e.mov_mi_r(R13, RCX, RAX); break;
             default: e.bswap64(RAX); e.mov64_mi_r(R13, RCX, RAX); break;
             }
+        } else {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            e.mov_r64_imm(R8, uint64_t(cpu_.rdp_ld_));
+            e.cmp8_mi_imm(R8, RDX, 0);
+            e.jcc(NE, slow);
+        }
+        if (is_store) {
         } else if (kind == 0x31) {
             e.mov_r_mi(RAX, R13, RCX);
             e.bswap(RAX);
