@@ -82,6 +82,8 @@ public:
     void set_rdp_trace(std::FILE* out) { rdp_.set_trace(out); }
     void set_rsp_jit(bool on) { rsp_.set_jit_enabled(on); }
     void set_cpu_jit(bool on) { cpu_.set_jit_enabled(on); }
+    // Threads auxiliares do RDP (0: so serial); o resultado nao muda.
+    void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     const CpuState& cpu_state() const { return cpu_.s; }

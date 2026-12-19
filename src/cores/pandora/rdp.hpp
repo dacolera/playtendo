@@ -5,7 +5,11 @@
 // shade/textura/Z, TMEM de 4 KB, combiner, blender, Z-buffer e dither.
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <type_traits>
+#include <vector>
+
+#include "cores/pandora/worker_pool.hpp"
 
 namespace playtendo::pandora {
 
@@ -47,6 +51,9 @@ public:
     void write_start(DpRegs& r, uint32_t v);
     bool write_end(DpRegs& r, uint32_t v);
     void set_trace(std::FILE* f) { trace_ = f; }
+    // Threads auxiliares para os pixels de triangulos grandes (0: so serial).
+    // O resultado e o mesmo com qualquer numero de threads.
+    void set_threads(unsigned helpers);
 
     RdpState s;
 
@@ -75,9 +82,45 @@ private:
     bool execute(const uint64_t* w, uint32_t op);
     void triangle(const uint64_t* w, bool shade, bool tex, bool zbuf);
     void rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_t* w, bool flip);
+    // Estado que muda de pixel em pixel: vetor de entradas do combiner,
+    // gerador de ruido e saida do combiner do pixel anterior. No caminho
+    // serial aponta para o estado do RDP; cada thread do caminho paralelo
+    // tem o seu.
+    struct PixCtx {
+        int32_t* sl;
+        uint32_t* noise;
+        int32_t* comb;
+    };
     void span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+    void span_pixel(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
     template <bool Two, bool Bpp32, bool Tex>
-    void span_pixel_t(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+    void span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+
+    // Linha de um triangulo ja preparada (bordas das 4 sublinhas, faixa de x e
+    // atributos no primeiro x).
+    struct TriRow {
+        int y, x0, x1;
+        int32_t left[4], right[4];
+        bool valid[4];
+        int64_t in_lo, in_hi;
+        uint32_t full;
+        int64_t v0[8];
+        uint32_t count;      // pixels com cobertura (chamadas de span_pixel)
+        uint32_t noise_at;   // passos do gerador antes desta linha
+        int32_t comb_out[4];
+    };
+    struct TriSetup {
+        int32_t ddx[8];
+        int32_t dzpix;
+        uint32_t cycle, tile;
+        bool tex, persp;
+    };
+    void tri_row(const TriSetup& t, TriRow& r, PixCtx& cx);
+    uint32_t tri_row_count(const TriRow& r) const;
+    bool parallel_ok(int y0, int y1) const;
+    std::vector<TriRow> rows_;
+    std::unique_ptr<WorkerPool> pool_;
+    unsigned threads_ = 0;
     void fill_pixel(int x, int y);
     void copy_pixel(int x, int y, int32_t s, int32_t t, uint32_t tile);
 

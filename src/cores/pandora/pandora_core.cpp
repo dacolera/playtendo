@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace playtendo::pandora {
 namespace {
@@ -57,7 +58,12 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 
 } // namespace
 
-PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {}
+PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
+    // Ate 3 threads auxiliares para os pixels do RDP, sem passar do que a
+    // maquina tem (o PS5 tem 8 nucleos; o resto fica para o frontend).
+    const unsigned hw = std::thread::hardware_concurrency();
+    rdp_.set_threads(hw > 1 ? std::min(3u, hw - 1) : 0u);
+}
 PandoraCore::~PandoraCore() = default;
 
 void PandoraCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
