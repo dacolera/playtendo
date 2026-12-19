@@ -21,6 +21,9 @@ constexpr int32_t kHi = int32_t(offsetof(CpuState, hi));
 constexpr int32_t kLo = int32_t(offsetof(CpuState, lo));
 constexpr int32_t kPc = int32_t(offsetof(CpuState, pc));
 constexpr int32_t kNpc = int32_t(offsetof(CpuState, npc));
+constexpr int32_t kStatus = int32_t(offsetof(CpuState, status));
+constexpr int32_t fpr_off(int r) { return int32_t(offsetof(CpuState, fpr) + 8 * size_t(r)); }
+constexpr uint32_t kCu1 = 0x20000000, kFr = 0x04000000;
 constexpr int32_t kInstrs = int32_t(offsetof(CpuJitCtx, instrs));
 constexpr int32_t kPending = int32_t(offsetof(CpuJitCtx, pending));
 constexpr int32_t kExit = int32_t(offsetof(CpuJitCtx, exit));
@@ -304,20 +307,58 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.jcc(NE, after[i]);
     };
 
+    // COP1 utilizavel (Status.CU1); senao o interpretador toma a excecao.
+    auto cu1_check = [&](Label& slow) {
+        e.mov_r_m(RDX, RBX, kStatus);
+        e.alu_r_imm(AND, RDX, kCu1);
+        e.jcc(E, slow);
+    };
+    // Registros da FPU: com FR = 0 os impares sao a metade alta dos pares.
+    // Usa RDX como temporario.
+    auto fr_split = [&](int r, auto&& fr1, auto&& fr0) {
+        if (!(r & 1)) {  // par: o mesmo lugar nos dois modos
+            fr1();
+            return;
+        }
+        Label is_fr1, out;
+        e.mov_r_m(RDX, RBX, kStatus);
+        e.alu_r_imm(AND, RDX, kFr);
+        e.jcc(NE, is_fr1);
+        fr0();
+        e.jmp(out);
+        e.bind(is_fr1);
+        fr1();
+        e.bind(out);
+    };
+    auto fpr_s_load = [&](Reg dst, int r) {
+        fr_split(r, [&] { e.mov_r_m(dst, RBX, fpr_off(r)); }, [&] { e.mov_r_m(dst, RBX, fpr_off(r & ~1) + 4); });
+    };
+    auto fpr_s_store = [&](int r, Reg src) {
+        fr_split(r, [&] { e.mov_m_r(RBX, fpr_off(r), src); }, [&] { e.mov_m_r(RBX, fpr_off(r & ~1) + 4, src); });
+    };
+    auto fpr_d_load = [&](Reg dst, int r) {
+        fr_split(r, [&] { e.mov64_r_m(dst, RBX, fpr_off(r)); }, [&] { e.mov64_r_m(dst, RBX, fpr_off(r & ~1)); });
+    };
+    auto fpr_d_store = [&](int r, Reg src) {
+        fr_split(r, [&] { e.mov64_m_r(RBX, fpr_off(r), src); }, [&] { e.mov64_m_r(RBX, fpr_off(r & ~1), src); });
+    };
+
     // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
     auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const uint32_t kind = op >> 26;
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
         const int32_t imm = int32_t(int16_t(op & 0xFFFF));
-        const bool is_store = kind == 0x28 || kind == 0x29 || kind == 0x2B || kind == 0x3F;
+        const bool is_store = kind == 0x28 || kind == 0x29 || kind == 0x2B || kind == 0x3F || kind == 0x39 || kind == 0x3D;
+        const bool fpu = kind == 0x31 || kind == 0x35 || kind == 0x39 || kind == 0x3D;
         uint32_t size;
         switch (kind) {
         case 0x20: case 0x24: case 0x28: size = 1; break;
         case 0x21: case 0x25: case 0x29: size = 2; break;
-        case 0x37: case 0x3F: size = 8; break;
+        case 0x37: case 0x3F: case 0x35: case 0x3D: size = 8; break;
         default: size = 4; break;
         }
         Label slow, done;
+        if (fpu) cu1_check(slow);
         ld(RAX, rs);
         if (imm) e.alu64_r_imm(ADD, RAX, imm);
         e.movsxd(RCX, RAX);
@@ -341,13 +382,23 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov_r64_imm(R8, uint64_t(code_page_));
             e.cmp8_mi_imm(R8, RDX, 0);
             e.jcc(NE, slow);
-            ld(RAX, rt);
+            if (kind == 0x39) fpr_s_load(RAX, rt);
+            else if (kind == 0x3D) fpr_d_load(RAX, rt);
+            else ld(RAX, rt);
             switch (size) {
             case 1: e.mov_mi_r8(R13, RCX, RAX); break;
             case 2: e.rol16(RAX, 8); e.mov_mi_r16(R13, RCX, RAX); break;
             case 4: e.bswap(RAX); e.mov_mi_r(R13, RCX, RAX); break;
             default: e.bswap64(RAX); e.mov64_mi_r(R13, RCX, RAX); break;
             }
+        } else if (kind == 0x31) {
+            e.mov_r_mi(RAX, R13, RCX);
+            e.bswap(RAX);
+            fpr_s_store(rt, RAX);
+        } else if (kind == 0x35) {
+            e.mov64_r_mi(RAX, R13, RCX);
+            e.bswap64(RAX);
+            fpr_d_store(rt, RAX);
         } else if (rt != 0) {
             switch (kind) {
             case 0x20: e.movsx8_r_mi(RAX, R13, RCX); e.movsxd(RAX, RAX); break;
@@ -418,6 +469,28 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 e.shift64_cl((op & 0x3F) == 0x14 ? SHL : (op & 0x3F) == 0x16 ? SHR : SAR, RAX);
                 st(rd, RAX);
                 return;
+            case 0x20: case 0x22: case 0x2C: case 0x2E: {  // ADD, SUB, DADD, DSUB: excecao em overflow
+                const uint32_t f = op & 0x3F;
+                const bool dw = f >= 0x2C;
+                Label slow, done;
+                if (dw) {
+                    ld(RAX, rs);
+                    ld(RCX, rt);
+                    e.alu64_r_r((f & 2) ? SUB : ADD, RAX, RCX);
+                } else {
+                    ld32(RAX, rs);
+                    ld32(RCX, rt);
+                    e.alu_r_r((f & 2) ? SUB : ADD, RAX, RCX);
+                }
+                e.jcc(O, slow);
+                if (dw) st(rd, RAX);
+                else st32s(rd, RAX);
+                e.jmp(done);
+                e.bind(slow);
+                helper(op, i, pc, delay);
+                e.bind(done);
+                return;
+            }
             case 0x21: case 0x23:
                 if (rd == 0) return;
                 ld32(RAX, rs);
@@ -459,6 +532,60 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 helper(op, i, pc, delay);
                 return;
             }
+        case 0x08: case 0x18: {  // ADDI, DADDI: excecao em overflow
+            Label slow, done;
+            if ((op >> 26) == 0x08) {
+                ld32(RAX, rs);
+                e.alu_r_imm(ADD, RAX, uint32_t(imm));
+            } else {
+                ld(RAX, rs);
+                e.alu64_r_imm(ADD, RAX, imm);
+            }
+            e.jcc(O, slow);
+            if ((op >> 26) == 0x08) st32s(rt, RAX);
+            else st(rt, RAX);
+            e.jmp(done);
+            e.bind(slow);
+            helper(op, i, pc, delay);
+            e.bind(done);
+            return;
+        }
+        case 0x11: {  // COP1: so as transferencias; contas ficam com o interpretador
+            const uint32_t fmt = (op >> 21) & 31;
+            if (fmt != 0 && fmt != 1 && fmt != 4 && fmt != 5) {
+                helper(op, i, pc, delay);
+                return;
+            }
+            Label slow, done;
+            cu1_check(slow);
+            switch (fmt) {
+            case 0:  // MFC1
+                if (rt != 0) {
+                    fpr_s_load(RAX, rd);
+                    st32s(rt, RAX);
+                }
+                break;
+            case 1:  // DMFC1
+                if (rt != 0) {
+                    fpr_d_load(RAX, rd);
+                    st(rt, RAX);
+                }
+                break;
+            case 4:  // MTC1
+                ld32(RAX, rt);
+                fpr_s_store(rd, RAX);
+                break;
+            default:  // DMTC1
+                ld(RAX, rt);
+                fpr_d_store(rd, RAX);
+                break;
+            }
+            e.jmp(done);
+            e.bind(slow);
+            helper(op, i, pc, delay);
+            e.bind(done);
+            return;
+        }
         case 0x09:
             if (rt == 0) return;
             ld32(RAX, rs);
@@ -493,6 +620,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         case 0x2F: return;  // CACHE: caches ainda nao emuladas
         case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x37:
         case 0x28: case 0x29: case 0x2B: case 0x3F:
+        case 0x31: case 0x35: case 0x39: case 0x3D:
             mem_op(op, i, pc, delay);
             return;
         default:
