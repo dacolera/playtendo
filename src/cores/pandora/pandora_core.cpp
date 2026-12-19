@@ -134,6 +134,20 @@ void PandoraCore::power_on() {
     pif_ram_[0x25] = 0x02;
     pif_ram_[0x26] = cic_seed_;
     pif_ram_[0x27] = cic_seed_;
+    // RDRAM ja dimensionada. O IPL3 descobre os chips calibrando a corrente
+    // de saida de cada um (le de volta um padrao enquanto varre o registrador
+    // Mode), um efeito analogico que nao da para reproduzir: sem ele a
+    // calibracao nunca acha chip e o tamanho fica 0, o que derruba jogos que
+    // olham osMemSize. Deixa o RI como o IPL3 o deixa depois de dimensionar
+    // (RI_SELECT diferente de zero faz o IPL3 pular a calibracao) e grava o
+    // tamanho onde cada IPL3 o publica: 0x318 (6102 e familia) e 0x3F0 (6105).
+    const uint32_t chips2mb = uint32_t(rdram_.size() >> 21);
+    ri_.r[0] = 0x0E;                                            // RI_MODE
+    ri_.r[1] = 0x40;                                            // RI_CONFIG
+    ri_.r[3] = 0x14;                                            // RI_SELECT
+    ri_.r[4] = 0x00063634u | (((1u << chips2mb) - 1) << 19);   // RI_REFRESH
+    put_be32(&rdram_[0x318], uint32_t(rdram_.size()));
+    put_be32(&rdram_[0x3F0], uint32_t(rdram_.size()));
 }
 
 void PandoraCore::reset(bool /*hard_reset*/) {
