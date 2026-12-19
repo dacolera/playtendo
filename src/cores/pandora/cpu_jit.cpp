@@ -267,8 +267,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             }
             break;
         }
-        if (is_cop1_branch(op)) break;
-        if (is_branch(op)) {
+        if (is_branch(op) || is_cop1_branch(op)) {
             if (pa + 8 > page_end || pa + 8 > ram_size) break;
             const uint32_t d = word(pa + 4);
             if (is_branch(d) || is_cop0(d) || is_cop1_branch(d)) break;
@@ -928,6 +927,20 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov64_m_imm(RSP, kNextSlot, int32_t(uint32_t(jtarget)));
             if ((op >> 26) == 0x03) e.mov64_m_imm(RBX, gpr_off(31), int32_t(uint32_t(link)));
             break;
+        case 0x11: {  // BC1F/BC1T/BC1FL/BC1TL: com COP1 desligado o interpretador toma a excecao
+            cu1_check(before[i]);
+            e.mov_r_m(RAX, RBX, kFcr31);
+            e.test_r_imm(RAX, 0x00800000);
+            e.setcc((rt & 1) ? NE : E, RAX);
+            e.mov8_m_r(RSP, kCondSlot, RAX);
+            e.mov64_r_imm32(RCX, int32_t(uint32_t(dpc + 4)));
+            e.mov64_r_imm32(RDX, int32_t(uint32_t(target)));
+            e.cmp8_m_imm(RSP, kCondSlot, 0);
+            e.cmov64(NE, RCX, RDX);
+            e.mov64_m_r(RSP, kNextSlot, RCX);
+            likely = rt & 2;
+            break;
+        }
         case 0x04: case 0x14: cond(E, true); likely = (op >> 26) == 0x14; break;
         case 0x05: case 0x15: cond(NE, true); likely = (op >> 26) == 0x15; break;
         case 0x06: case 0x16: cond(LE, false); likely = (op >> 26) == 0x16; break;
