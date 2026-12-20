@@ -21,7 +21,8 @@
 <dt>Tela preta</dt><dd>uma cor só por 10 s ou mais no fim.</dd>
 <dt>Falha</dt><dd>o emulador encerrou ou estourou o tempo.</dd>
 </dl>
-<p class="muted" style="margin-bottom:0">Os testes de hardware comparam a tela final das ROMs de teste do PeterLemon com capturas feitas num console de verdade. O n64-systemtest roda milhares de verificações automáticas no próprio console emulado e conta quantas passam.</p>
+<p class="muted">Os testes de hardware comparam o framebuffer das ROMs de teste do PeterLemon, depois de 120 quadros, com capturas feitas num console de verdade. O n64-systemtest roda milhares de verificações automáticas no próprio console emulado e conta quantas passam.</p>
+<p class="muted" style="margin-bottom:0">A referência de comparação é o <a href="https://ares-emu.net/">ares</a>, o emulador de Nintendo 64 mais preciso hoje, rodado na mesma máquina, sem mudanças no core e com as configurações padrão (RDP na GPU com o paraLLEl-RDP). O framebuffer dele é lido da RDRAM pela mesma regra usada no Pandora.</p>
 </div>
 </main>
 <footer><div class="wrap">playtendo, BSD 3-Clause. Nenhuma ROM, BIOS ou imagem de jogo é distribuída: as páginas listam só o nome do arquivo testado e o resultado automático.</div></footer>
