@@ -314,14 +314,69 @@ void Rdp::load_block(const uint64_t w) {
 void Rdp::load_tlut(const uint64_t w) {
     RdpTile& t = s.tile[bits(w, 24, 3)];
     t.sl = bits(w, 44, 12); t.tl = bits(w, 32, 12); t.sh = bits(w, 12, 12); t.th = bits(w, 0, 12);
-    const uint32_t s0 = t.sl >> 2, s1 = t.sh >> 2, row = t.tl >> 2;
-    // Cada entrada de 16 bits e gravada quatro vezes, uma por banco.
-    for (uint32_t i = s0; i <= s1; ++i) {
-        const uint16_t v = rd16(s.ti_addr + (row * s.ti_width + i) * 2);
-        const uint32_t dst = t.tmem * 8 + (i - s0) * 8;
+    // LOAD_TLUT passa pelo mesmo caminho de carga do LOAD_TILE, com tres
+    // diferencas: so carrega se o comando ficar numa linha so; a coordenada
+    // s anda em quartos de texel (a cada passo, 4 texels da imagem: uma
+    // palavra de 64 bits da TMEM num tile de 4 bits); e com o endereco par
+    // o dado lido e a meia palavra do endereco repetida 4 vezes. Imagem de
+    // 4 bits trava o carregamento (nada e gravado). O lugar na TMEM segue o
+    // formato e o tamanho do tile, como numa carga comum. Regras dos testes
+    // LoadTLUT do PeterLemon (capturas de console).
+    const uint32_t yh = t.tl, yl = t.th | 3;
+    if ((yl >> 2) > (yh >> 2) || s.ti_size == 0) return;
+    const uint32_t row = yh >> 2;
+    const uint32_t xend = t.sl >> 2;
+    const uint32_t xstart = yh < yl ? (t.sh >> 2) & 0xFFF : 0;  // sem subscanline valida: 0
+    const uint32_t length = (xstart - xend + 1) & 0xFFF;
+    const uint32_t tiadv = s.ti_size == 2 ? 2 : 8, spanadv = s.ti_size == 1 ? 8 : s.ti_size == 2 ? 1 : 2;
+    const uint32_t ds = 0x200u >> s.ti_size;  // s10.5 por passo
+    uint32_t tiptr = (s.ti_addr + (((s.ti_width * row + xend) << s.ti_size) >> 1)) & 0xFFFFFF;
+    const uint32_t fmt = t.format == 1 ? 0 : (t.format == 0 && t.size == 3) ? 1 : 2;
+    auto put16 = [&](uint32_t idx, uint16_t v) {
+        s.tmem[(idx * 2) & 0xFFF] = uint8_t(v >> 8);
+        s.tmem[(idx * 2 + 1) & 0xFFF] = uint8_t(v);
+    };
+    uint32_t sv = (t.sl << 3) & 0xFFFF;
+    for (uint32_t j = 0; j < length; j += spanadv, sv = (sv + ds) & 0xFFFF, tiptr += tiadv) {
+        const int32_t sss = (int32_t(int16_t(uint16_t(sv))) - int32_t(t.sl << 3)) >> 3;
+        // Indices dos 4 bancos (linha 0 do tile: t = 0).
+        uint32_t sh16 = t.size == 1 || t.format == 1 ? uint32_t(sss) >> 1 : t.size >= 2 ? uint32_t(sss) : uint32_t(sss) >> 2;
+        sh16 &= 0x7FF;
+        const bool bit3 = (sh16 & 2) != 0;
+        const uint32_t a0 = ((t.tmem << 2) + sh16) & 0x7FD;
+        const bool hibit = (a0 & 0x400) != 0;
+        uint32_t idx[4] = {0, 0, 0, 0};
         for (uint32_t k = 0; k < 4; ++k) {
-            s.tmem[(dst + k * 2) & 0xFFF] = uint8_t(v >> 8);
-            s.tmem[(dst + k * 2 + 1) & 0xFFF] = uint8_t(v);
+            const uint32_t v = (a0 + k) & 0x7FF;
+            idx[v & 3] = v & 0x3FF;
+        }
+        // 8 bytes a partir de tiptr; com endereco par, a meia palavra repetida.
+        uint64_t q = 0;
+        if (!(tiptr & 1)) {
+            const uint64_t h = (uint64_t(rd8(tiptr)) << 8) | rd8(tiptr + 1);
+            q = (h << 48) | (h << 32) | (h << 16) | h;
+        } else {
+            for (uint32_t k = 0; k < 8; ++k) q = (q << 8) | rd8(((tiptr & ~7u) + (tiptr & 7) + k));
+        }
+        auto sh = [&](int k) { return uint16_t(q >> (48 - 16 * k)); };
+        if (fmt == 2) {
+            const uint32_t hi = hibit ? 0x400 : 0;
+            for (int k = 0; k < 4; ++k) put16(idx[k] | hi, sh(k));
+        } else {
+            uint32_t v0, v1;
+            if (fmt == 0) {  // YUV: bytes pares numa metade, impares na outra
+                auto by = [&](int k) { return uint32_t(q >> (56 - 8 * k)) & 0xFF; };
+                v0 = (by(0) << 24) | (by(2) << 16) | (by(4) << 8) | by(6);
+                v1 = (by(1) << 24) | (by(3) << 16) | (by(5) << 8) | by(7);
+            } else {  // RGBA 32: RG numa metade, BA na outra
+                v0 = (uint32_t(sh(0)) << 16) | sh(2);
+                v1 = (uint32_t(sh(1)) << 16) | sh(3);
+            }
+            const uint32_t i0 = bit3 ? idx[2] : idx[0], i1 = bit3 ? idx[3] : idx[1];
+            put16(i0, uint16_t(v0 >> 16));
+            put16(i1, uint16_t(v0));
+            put16(i0 | 0x400, uint16_t(v1 >> 16));
+            put16(i1 | 0x400, uint16_t(v1));
         }
     }
 }
@@ -486,19 +541,29 @@ void Rdp::pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v,
     }
 }
 
-int32_t Rdp::tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac) {
+// Coordenada de textura: shift (com o sinal de 16 bits antes de deslocar
+// para a direita), canto do tile e clamp. O clamp vale com cs/ct ou sem
+// mascara: abaixo de zero vira o texel 0, e a partir do canto final do tile
+// (comparado ja com o shift, em 10.2) vira a largura do tile em texels
+// inteiros, com 10 bits; nos dois casos a fracao zera. O modo copia nao
+// tem clamp. Regras dos testes TexturesMaskShiftMirror (capturas de console).
+int32_t Rdp::tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac, bool copy) {
     const uint32_t shift = is_t ? tl.shift_t : tl.shift_s;
-    if (shift >= 1 && shift <= 10) c >>= shift;
-    else if (shift >= 11) c = int32_t(uint32_t(c) << (16 - shift));
-    c = sext(uint32_t(c), 16);
+    if (shift < 11) c = sext(uint32_t(c), 16) >> shift;
+    else c = sext(uint32_t(c) << (16 - shift), 16);
     const int32_t lo = int32_t(is_t ? tl.tl : tl.sl), hi = int32_t(is_t ? tl.th : tl.sh);
+    const bool maxed = (c >> 3) >= hi;
     c -= lo << 3;
     const uint32_t mask = is_t ? tl.mask_t : tl.mask_s;
-    const bool clamp = (is_t ? tl.ct : tl.cs) || !mask;
-    if (clamp) {
-        const int32_t cmax = (hi - lo) << 3;
-        if (c < 0) c = 0;
-        else if (c > cmax) c = cmax;
+    if (!copy && ((is_t ? tl.ct : tl.cs) || !mask)) {
+        if (maxed) {
+            *frac = 0;
+            return ((hi >> 2) - (lo >> 2)) & 0x3FF;
+        }
+        if (c < 0) {
+            *frac = 0;
+            return 0;
+        }
     }
     *frac = c & 31;
     return c >> 5;
@@ -697,11 +762,11 @@ void Rdp::fill_pixel(int x, int y) {
     }
 }
 
-void Rdp::copy_pixel(int x, int y, int32_t s105, int32_t t105, uint32_t tile) {
+void Rdp::copy_pixel(int x, int y, int32_t s105, int32_t t105, uint32_t tile, int texel) {
     const RdpTile& tl = s.tile[tile & 7];
     int32_t fs, ft;
-    const int32_t tx = wrap(tl, tex_coord(tl, s105, false, &fs), false);
-    const int32_t ty = wrap(tl, tex_coord(tl, t105, true, &ft), true);
+    const int32_t tx = wrap(tl, tex_coord(tl, s105, false, &fs, true) + texel, false);
+    const int32_t ty = wrap(tl, tex_coord(tl, t105, true, &ft, true), true);
     uint32_t v = raw_texel(tl, tx, ty);
     const bool tlut = (s.other_modes >> 47) & 1;
     if (tlut && tl.size <= 1) {
@@ -1539,6 +1604,22 @@ uint32_t Rdp::tri_row_count(const TriRow& r) const {
 uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
     const int y = r.y;
     uint32_t calls = 0;
+    if (t.cycle == 2 && t.tex && t.lft && s.ci_size == 2) {
+        // Copia em triangulo (aresta maior a esquerda): sem cobertura, todos
+        // os pixels do span; a coordenada e avaliada uma vez por grupo de 4
+        // pixels (8 bytes), contados do inicio do span, a partir do valor do
+        // inicio nao cortado (o scissor nao desloca a textura), e anda um
+        // passo de s/t/w por grupo; o grupo le 4 texels seguidos.
+        for (int x = r.x0; x <= r.x1; ++x) {
+            const int g = (x - r.x0) >> 2;
+            int32_t sc = int32_t((int64_t(r.sp[0]) + int64_t(t.ddx[4]) * g) >> 16);
+            int32_t tc = int32_t((int64_t(r.sp[1]) + int64_t(t.ddx[5]) * g) >> 16);
+            if (t.persp) persp_div(sc, tc, int32_t((int64_t(r.sp[2]) + int64_t(t.ddx[6]) * g) >> 16), sc, tc);
+            copy_pixel(x, y, sc, tc, t.tile, (x - r.x0) & 3);
+            ++calls;
+        }
+        return calls;
+    }
     int64_t v[8];
     for (int k = 0; k < 8; ++k) v[k] = r.v0[k];
     for (int x = r.x0; x <= r.x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += t.ddx[k]; }()) {
@@ -1829,9 +1910,12 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
     case 0x3F: p.ci_range[0] = ~0ull; p.ci_range[1] = 0; p.ci_size = bits(w0, 51, 2); p.ci_width = bits(w0, 32, 10) + 1; p.ci_addr = bits(w0, 0, 26); break;
     case 0x2D: p.sc_yh = bits(w0, 32, 12); p.sc_yl = bits(w0, 0, 12); break;
     case 0x2F: p.other_modes = w0 & 0x00FFFFFFFFFFFFFFull; break;
-    case 0x30: {  // LOAD_TLUT: entradas de 16 bits de uma linha
-        const uint64_t s0 = bits(w0, 44, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, row = bits(w0, 32, 12) >> 2;
-        if (s1 >= s0) mark(p.ti_addr + (row * p.ti_width + s0) * 2, p.ti_addr + (row * p.ti_width + s1) * 2 + 2, false);
+    case 0x30: {  // LOAD_TLUT: uma linha, passos de 2 ou 8 bytes (ver Rdp::load_tlut)
+        const uint64_t s0 = bits(w0, 44, 12) >> 2, row = bits(w0, 32, 12) >> 2;
+        const uint64_t len = ((bits(w0, 12, 12) >> 2) - s0 + 1) & 0xFFF;
+        const uint64_t adv = p.ti_size == 2 ? 2 : 8, span = p.ti_size == 1 ? 8 : p.ti_size == 2 ? 1 : 2;
+        const uint64_t lo = p.ti_addr + uint32_t(tex_bytes(row * p.ti_width + s0));
+        mark(lo, lo + (len + span - 1) / span * adv + 8, false);
         break;
     }
     case 0x33: {  // LOAD_BLOCK
