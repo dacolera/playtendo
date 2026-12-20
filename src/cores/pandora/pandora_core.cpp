@@ -234,9 +234,14 @@ uint32_t PandoraCore::vi_line_cycles() const {
     return uint32_t(double(h) * kCpuHz / vi_hz + 0.5);
 }
 
+// Linhas do campo atual. VI_V_SYNC (V_TOTAL) e o total de meias-linhas menos
+// 1. Com um total impar (entrelacado: 524 no NTSC, 624 no PAL) o campo 0
+// tem uma linha a mais: V_CURRENT vai de 0x000 a 0x20C no campo 0 e de
+// 0x001 a 0x20B no campo 1 (n64brew, "Video Interface").
 uint32_t PandoraCore::vi_lines() const {
     const uint32_t vs = (vi_.v_sync & 0x3FF) ? (vi_.v_sync & 0x3FF) : (region_ == Region::PAL ? 625 : 525);
-    return (vs + 1) / 2;
+    const uint32_t half = vs + 1;
+    return (half & 1) && vi_.field ? half / 2 : (half + 1) / 2;
 }
 
 void PandoraCore::vi_line() {
@@ -292,6 +297,11 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
             si_.status |= 0x1000;
             raise(kIntSi);
         }
+    }
+    // As amostras de saida ate aqui entram no audio deste quadro.
+    if (sys_.ai_pend) {
+        ai_run(sys_.ai_pend);
+        sys_.ai_pend = 0;
     }
 }
 
@@ -710,10 +720,16 @@ void PandoraCore::ai_tick(uint32_t cycles) {
     }
     ai_run(uint64_t(sys_.ai_pend) + cycles);
     sys_.ai_pend = 0;
-    const uint64_t per_out = uint64_t(kCpuHz);
-    uint64_t wait = (per_out - sys_.audio_accum + kAudioRate - 1) / kAudioRate;
-    if ((ai_.control & 1) && ai_.cur_left && (ai_.dacrate & 0x3FFF) && sys_.ai_done < wait) wait = sys_.ai_done;
-    sys_.ai_wait = uint32_t(wait);
+    // A CPU so enxerga o AI pelos registros (que antes chamam ai_flush) e pela
+    // interrupcao do fim do buffer: o proximo evento e o fim do buffer atual.
+    // Parado, o AI nao muda nada que a CPU veja.
+    uint64_t wait = 0x10000000;
+    if ((ai_.control & 1) && ai_.cur_left && (ai_.dacrate & 0x3FFF)) {
+        const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
+        const uint64_t cps = uint64_t(kCpuHz / (vi_hz / double((ai_.dacrate & 0x3FFF) + 1)));
+        wait = std::min<uint64_t>(sys_.ai_done, cps) + uint64_t(ai_.cur_left / 4 - 1) * cps;
+    }
+    sys_.ai_wait = uint32_t(std::clamp<uint64_t>(wait, 1, 0x10000000));
 }
 
 void PandoraCore::ai_flush() {
@@ -722,7 +738,22 @@ void PandoraCore::ai_flush() {
     sys_.ai_wait = 0;
 }
 
+// Entrega um trecho longo ao AI em pedacos que terminam nos eventos dele
+// (amostra de saida em 48 kHz e amostra do DAC): a mesma sequencia que se
+// os lotes da CPU parassem em cada evento, sem que eles precisem parar.
 void PandoraCore::ai_run(uint64_t cycles) {
+    const uint64_t per_out = uint64_t(kCpuHz);
+    while (cycles) {
+        uint64_t d = (per_out - sys_.audio_accum + kAudioRate - 1) / kAudioRate;
+        if ((ai_.control & 1) && ai_.cur_left && (ai_.dacrate & 0x3FFF) && sys_.ai_done < d) d = sys_.ai_done;
+        d = std::clamp<uint64_t>(d, 1, cycles);
+        ai_step(d);
+        cycles -= d;
+    }
+}
+
+// Um pedaco sem evento do AI no meio (no maximo um, no fim).
+void PandoraCore::ai_step(uint64_t cycles) {
     // Amostras de saida em 48 kHz: pega a amostra do AI no instante certo.
     const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
     const double dac_hz = vi_hz / double((ai_.dacrate & 0x3FFF) + 1);
