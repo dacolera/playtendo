@@ -20,6 +20,9 @@ public:
     virtual ~RspBus() = default;
     virtual uint8_t* sp_mem() = 0;  // 8 KB: DMEM em 0x0000, IMEM em 0x1000
     virtual uint32_t rsp_cop0_read(int reg) = 0;
+    // SP_STATUS para o JIT ler direto (MFC0 de 4, 5 e 6), ou nullptr. So vale
+    // se o valor esta sempre em dia durante uma rodada do RSP.
+    virtual const uint32_t* rsp_sp_status() { return nullptr; }
     virtual void rsp_cop0_write(int reg, uint32_t value) = 0;
     virtual void rsp_break() = 0;  // BREAK: para o RSP e talvez gere interrupcao
 };
