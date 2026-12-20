@@ -1,18 +1,18 @@
 # Baseline da suite Canario do Pandora (tools/pandora_canary.py --update).
 # jogo	status	hash da imagem do VI no ultimo quadro	cores
-n64-systemtest.z64	ok	0DA021B6	779
-Super Mario 64 (USA).zip	ok	EBF8DA4D	42738
+n64-systemtest.z64	ok	1A2FE9AF	778
+Super Mario 64 (USA).zip	ok	D19AB85A	42667
 F-Zero X (USA).zip	ok	6E6120D7	9974
-Legend of Zelda, The - Ocarina of Time (USA).zip	ok	65A9B986	42889
-Star Wars - Rogue Squadron (USA).zip	ok	4B725E15	10222
-Star Wars Episode I - Battle for Naboo (USA).zip	ok	748860B0	18739
+Legend of Zelda, The - Ocarina of Time (USA).zip	ok	C94D222E	42862
+Star Wars - Rogue Squadron (USA).zip	ok	0E981E3A	10094
+Star Wars Episode I - Battle for Naboo (USA).zip	ok	40F9BC40	18740
 Indiana Jones and the Infernal Machine (USA).zip	ok	0BD84FA2	5528
 World Driver Championship (USA).zip	ok	95EE04A7	41450
 Stunt Racer 64 (USA).zip	ok	3DD55945	7757
 Last Legion UX (J) [T-Eng].zip	ok	46EF3409	9751
 Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	ok	F878BE53	29286
 Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation (Japan).zip	ok	6A518CBC	122
-Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	82E19409	28713
+Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	2840CF58	28783
 Conker's Bad Fur Day (USA).zip	ok	82C7B086	24851
 007 - GoldenEye (USA).zip	ok	32529103	1618
 Perfect Dark (USA).zip	ok	CEFB2A8D	17327
@@ -24,14 +24,14 @@ Paper Mario (USA).zip	ok	0B4FB996	34845
 Legend of Zelda, The - Majora's Mask (USA).zip	ok	9F55F32D	28609
 Mario Tennis (USA).zip	ok	7CA702F4	29971
 Body Harvest (USA).zip	ok	3F876486	13498
-Pilotwings 64 (USA).zip	ok	974DFC04	73941
+Pilotwings 64 (USA).zip	ok	BF7AF019	73939
 Tarzan (USA).zip	ok	FD7F02FC	56875
 Gauntlet Legends (USA).zip	ok	92345573	44682
 Killer Instinct Gold (USA).zip	ok	804058DF	5375
 Top Gear Rally (USA).zip	ok	D7CD48B4	25204
-SpaceStation Silicon Valley (USA).zip	ok	94F3F232	4061
+SpaceStation Silicon Valley (USA).zip	ok	688791CA	4066
 Donkey Kong 64 (USA).zip	ok	E7F5B635	46450
 Doubutsu no Mori (Japan).zip	ok	8FF7A6F3	74958
 Pokemon Stadium 2 (USA).zip	ok	EAE08845	168135
-Yoshi's Story (USA) (En,Ja).zip	ok	F79F9828	27043
+Yoshi's Story (USA) (En,Ja).zip	ok	CB582AA7	27008
 Tetris 64 (Japan) (En).zip	ok	F340B438	44697

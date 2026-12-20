@@ -649,7 +649,7 @@ void Rsp::vector_op_core(uint32_t op, int64_t* acc) {
                 if (!ne) {
                     const uint32_t sum = uint32_t(a) + b;
                     const bool lz = (sum & 0xFFFF) == 0, carry = sum > 0xFFFF;
-                    le = ce ? (lz || carry) : (lz && carry);
+                    le = ce ? (lz || !carry) : (lz && !carry);
                 }
                 res = le ? uint16_t(-b) : a;
             } else {
@@ -780,19 +780,9 @@ void Rsp::vector_op_core(uint32_t op, int64_t* acc) {
         s.vr[vd][de] = res;
         return;
     }
-    case 0x37:  // VNOP
+    case 0x37: case 0x3F:  // VNOP e VNULL: nada (n64-systemtest)
         return;
-    case 0x3F:  // VNULL: zera o acumulador e nao escreve vd (RSPTest RESERVED V073)
-        for (int i = 0; i < 8; ++i) acc[i] = 0;
-        return;
-    case 0x1C: case 0x1E: case 0x1F: case 0x3C: case 0x3D: case 0x3E:
-        // Reservados que somam vs na parte baixa do acumulador (RSPTest RESERVED).
-        for (int i = 0; i < 8; ++i) {
-            set_acc_lo(acc[i], uint16_t(acc_lo(acc[i]) + uint16_t(sv[i])));
-            out[i] = 0;
-        }
-        break;
-    default:  // opcodes sem implementacao no RSP: soma no acumulador, resultado 0
+    default:  // reservados (VSUM, VINST... ): vs + vt na parte baixa do acumulador, resultado 0
         for (int i = 0; i < 8; ++i) {
             set_acc_lo(acc[i], uint16_t(sv[i] + t[i]));
             out[i] = 0;
@@ -1039,7 +1029,8 @@ void Rsp::vector_op_fn(uint32_t op) {
         const __m128i sign = lanes(s.vco), ne = lanes(s.vco >> 8), ce = lanes(s.vce);
         const __m128i sum = _mm_add_epi16(a, b);
         const __m128i carry = ltu(sum, a), lz = _mm_cmpeq_epi16(sum, zero);
-        const __m128i le_new = _mm_blendv_epi8(_mm_and_si128(lz, carry), _mm_or_si128(lz, carry), ce);
+        const __m128i ncarry = _mm_xor_si128(carry, _mm_set1_epi16(-1));
+        const __m128i le_new = _mm_blendv_epi8(_mm_and_si128(lz, ncarry), _mm_or_si128(lz, ncarry), ce);
         const __m128i ge_new = _mm_xor_si128(ltu(a, b), _mm_set1_epi16(-1));
         const __m128i le = _mm_blendv_epi8(lanes(s.vcc), le_new, _mm_andnot_si128(ne, sign));
         const __m128i ge = _mm_blendv_epi8(lanes(s.vcc >> 8), ge_new, _mm_andnot_si128(_mm_or_si128(ne, sign), _mm_set1_epi16(-1)));
@@ -1093,12 +1084,7 @@ void Rsp::vector_op_fn(uint32_t op) {
     case 0x2B: out = _mm_xor_si128(_mm_or_si128(a, b), _mm_set1_epi16(-1)); l = out; break;
     case 0x2C: out = _mm_xor_si128(a, b); l = out; break;
     case 0x2D: out = _mm_xor_si128(_mm_xor_si128(a, b), _mm_set1_epi16(-1)); l = out; break;
-    case 0x37:  // VNOP
-        return;
-    case 0x3F:  // VNULL
-        st(s.acc_h, zero);
-        st(s.acc_m, zero);
-        st(s.acc_l, zero);
+    case 0x37: case 0x3F:  // VNOP, VNULL
         return;
     default:
         vector_op_scalar(op);
@@ -1175,18 +1161,23 @@ void Rsp::lwc2(uint32_t op) {
             s.vr[vt][i] = uint16_t(dmem((addr & ~7u) + ((uint32_t(int(addr & 7) - e + i * 2)) & 15)) << 7);
         return;
     }
-    case 9: {  // LFV: quatro elementos
+    case 9: {  // LFV: monta 8 elementos e grava so os bytes de e a e + 7 (ate o 15)
         const uint32_t addr = base + uint32_t(off * 16);
+        const int idx = int(addr & 7) - e;
+        uint16_t tmp[8];
         for (int i = 0; i < 4; ++i) {
-            const int lane = (e >> 1) + i;
-            if (lane >= 8) break;
-            s.vr[vt][lane] = uint16_t(dmem((addr & ~7u) + ((uint32_t(int(addr & 7) - e + i * 4)) & 15)) << 7);
+            tmp[i] = uint16_t(dmem((addr & ~7u) + (uint32_t(idx + i * 4) & 15)) << 7);
+            tmp[i + 4] = uint16_t(dmem((addr & ~7u) + (uint32_t(idx + i * 4 + 8) & 15)) << 7);
         }
+        for (int b = e; b < std::min(e + 8, 16); ++b)
+            set_vbyte(vt, b, uint8_t((b & 1) ? tmp[b >> 1] : tmp[b >> 1] >> 8));
         return;
     }
     case 11: {  // LTV: transposto em 8 registros
         const uint32_t addr = base + uint32_t(off * 16);
-        const uint32_t start = addr & ~15u;
+        // Os 16 bytes a partir de addr & ~7, lidos em sequencia (dando a
+        // volta) a partir de (e + (addr & 8)) & 15.
+        const uint32_t start = addr & ~7u;
         for (int i = 0; i < 8; ++i) {
             const int reg = (vt & ~7) | ((i + (e >> 1)) & 7);
             const uint32_t o = (uint32_t(e + i * 2) + (addr & 8)) & 15;
@@ -1250,11 +1241,17 @@ void Rsp::swc2(uint32_t op) {
         return;
     }
     case 9: {  // SFV
+        // Elementos gravados (de 4 em 4 bytes) para cada e; os outros valores
+        // de e gravam zeros (n64-systemtest, "RSP SFV").
+        static constexpr int8_t kOrder[16][4] = {
+            {0, 1, 2, 3}, {6, 7, 4, 5}, {-1, -1, -1, -1}, {-1, -1, -1, -1},
+            {1, 2, 3, 0}, {7, 4, 5, 6}, {-1, -1, -1, -1}, {-1, -1, -1, -1},
+            {4, 5, 6, 7}, {-1, -1, -1, -1}, {-1, -1, -1, -1}, {3, 0, 1, 2},
+            {5, 6, 7, 4}, {-1, -1, -1, -1}, {-1, -1, -1, -1}, {0, 1, 2, 3}};
         const uint32_t addr = base + uint32_t(off * 16);
-        const int start = (e >> 1) & 7;
         for (int i = 0; i < 4; ++i) {
-            const int lane = (start & 4) | ((start + i) & 3);
-            set_dmem((addr & ~7u) + (((addr & 7) + uint32_t(i * 4)) & 15), uint8_t(s.vr[vt][lane] >> 7));
+            const int lane = kOrder[e][i];
+            set_dmem((addr & ~7u) + (((addr & 7) + uint32_t(i * 4)) & 15), lane < 0 ? 0 : uint8_t(s.vr[vt][lane] >> 7));
         }
         return;
     }
