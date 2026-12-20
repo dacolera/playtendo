@@ -24,11 +24,13 @@
 // de cada um em ~/.local/share/playtendo/dumps/<nome>-<hora>/, para analisar
 // um defeito visual quadro a quadro.
 //
-// Cadencia fixa: com vsync, cada quadro do jogo fica na tela o mesmo numero
-// de refreshes (2 numa tela de 120 Hz, 1 numa de 60 Hz). Ritmo irregular faz
-// a interpolacao de movimento das TVs tremular bordas e textos. O audio se
-// ajusta a esse ritmo com uma reamostragem leve (ate 0,5%) que mantem a fila
-// perto de 1/10 s.
+// Um relogio so, o do audio: cada quadro emulado entra na fila de som, que
+// fica com no maximo kAudioLatency segundos, e a emulacao espera enquanto
+// ela esta cheia. O video nao bloqueia (sem vsync): o quadro vai para a tela
+// assim que fica pronto, uma vez. Dois relogios (vsync e fila de som) brigam
+// e fazem quadros atrasarem, repetirem e o som falhar.
+// PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
+// de espera do audio e de apresentacao, e o minimo da fila de som.
 #include <dlfcn.h>
 #include <ctime>
 #include <fcntl.h>
@@ -37,6 +39,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -100,7 +103,8 @@ struct Sdl {
     X(SDL_GetQueuedAudioSize, uint32_t, uint32_t)                                           \
     X(SDL_PauseAudioDevice, void, uint32_t, int)                                            \
     X(SDL_GetWindowDisplayMode, int, void*, SdlDisplayMode*)                                \
-    X(SDL_Delay, void, uint32_t)
+    X(SDL_Delay, void, uint32_t)                                                            \
+    X(SDL_GetRendererInfo, int, void*, void*)
     SDL_LIST(SDL_FN)
 #undef SDL_FN
 
@@ -254,8 +258,13 @@ int main(int argc, char** argv) {
     const int w = b.w * scale / 100, h = b.h * scale / 100;
     void* win = sdl.SDL_CreateWindow("Pandora", b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h, kWinShown | kWinResizable);
     if (!win) { std::fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.SDL_GetError()); return 1; }
-    void* ren = sdl.SDL_CreateRenderer(win, -1, 0x2 | 0x4);  // acelerado, vsync
+    void* ren = sdl.SDL_CreateRenderer(win, -1, 0x2);  // acelerado, sem vsync
     if (!ren) { std::fprintf(stderr, "SDL_CreateRenderer: %s\n", sdl.SDL_GetError()); return 1; }
+    {
+        struct { const char* name; uint32_t flags, ntex, tex[16]; int mw, mh; } info{};
+        if (sdl.SDL_GetRendererInfo(ren, &info) == 0)
+            std::fprintf(stderr, "renderer %s, vsync %s\n", info.name ? info.name : "?", (info.flags & 0x4) ? "sim" : "nao");
+    }
     int top = 0, left = 0, bottom = 0, right = 0;
     for (int i = 0; i < 20 && sdl.SDL_GetWindowBordersSize(win, &top, &left, &bottom, &right) == 0 && top == 0; ++i) {
         void* ev = std::calloc(1, 64);
@@ -270,13 +279,14 @@ int main(int argc, char** argv) {
     const uint32_t dev = sdl.SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (dev) sdl.SDL_PauseAudioDevice(dev, 0);
     else std::fprintf(stderr, "sem audio: %s\n", sdl.SDL_GetError());
-    // Quantos refreshes cada quadro do jogo ocupa.
-    SdlDisplayMode mode{};
-    int repeats = 1;
-    if (sdl.SDL_GetWindowDisplayMode(win, &mode) == 0 && mode.refresh_rate > 0)
-        repeats = std::max(1, (mode.refresh_rate + 30) / 60);
-    std::fprintf(stderr, "tela %d Hz, %d refresh(es) por quadro\n", mode.refresh_rate, repeats);
-    std::vector<int16_t> resampled;
+    // Fila de som maxima, em segundos: o que segura a emulacao no ritmo.
+    constexpr double kAudioLatency = 0.064;
+    constexpr double kBytesPerSec = 48000.0 * 4;
+    auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    // PANDORA_STATS=1: a cada 300 quadros, tempos medios e fila de audio.
+    const bool stats = std::getenv("PANDORA_STATS") != nullptr;
+    double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
+    int st_empty = 0;
 
     void* pad = nullptr;
     auto open_pad = [&] {
@@ -346,24 +356,27 @@ int main(int argc, char** argv) {
         p.analog_x = int16_t(std::clamp(ax, -32767, 32767));
         p.analog_y = int16_t(std::clamp(ay, -32767, 32767));
 
+        const double t_emu0 = now_s();
         core.run_frame(in, true);
+        st_emu += now_s() - t_emu0;
         const auto a = core.get_audio_samples();
         if (dev && !a.empty()) {
-            // A fila tende a 1/10 s: acima disso o trecho encolhe um pouco,
-            // abaixo estica. Com mais de 1/4 s (tela rapida demais), espera.
-            const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / (48000.0 * 4);
-            const double ratio = 1.0 + std::clamp((0.1 - fill) * 0.05, -0.005, 0.005);
-            const size_t in_n = a.size() / 2, out_n = std::max<size_t>(1, size_t(double(in_n) * ratio + 0.5));
-            resampled.resize(out_n * 2);
-            for (size_t i = 0; i < out_n; ++i) {
-                const double pos = double(i) * double(in_n - 1) / double(out_n > 1 ? out_n - 1 : 1);
-                const size_t j = std::min(size_t(pos), in_n - 1), k = std::min(j + 1, in_n - 1);
-                const double f = pos - double(j);
-                for (int c = 0; c < 2; ++c)
-                    resampled[i * 2 + c] = int16_t(double(a[j * 2 + c]) * (1.0 - f) + double(a[k * 2 + c]) * f);
+            // Audio bloqueante: com a fila cheia, dorme o tempo que falta
+            // para caber este trecho (o som sai como o core gerou).
+            const double t_w0 = now_s();
+            const double chunk = double(a.size() * sizeof(int16_t)) / kBytesPerSec;
+            for (;;) {
+                const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
+                if (fill + chunk <= kAudioLatency) break;
+                const double over = fill + chunk - kAudioLatency;
+                struct timespec ts{0, long(std::clamp(over, 0.0002, 0.01) * 1e9)};
+                nanosleep(&ts, nullptr);
             }
-            while (sdl.SDL_GetQueuedAudioSize(dev) > 48000 * 4 / 4) sdl.SDL_Delay(1);
-            sdl.SDL_QueueAudio(dev, resampled.data(), uint32_t(resampled.size() * sizeof(int16_t)));
+            const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
+            if (fill == 0.0 && frame > 60) ++st_empty;
+            st_fill_min = std::min(st_fill_min, fill);
+            st_wait += now_s() - t_w0;
+            sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
         }
         uint32_t fw = 0, fh = 0;
         const uint32_t* fb = core.get_framebuffer(fw, fh);
@@ -389,10 +402,19 @@ int main(int argc, char** argv) {
                 if (--dump_left == 0) std::fprintf(stderr, "gravacao pronta: %s\n", dump_dir.c_str());
             }
         }
-        for (int rep = 0; rep < repeats; ++rep) {
-            sdl.SDL_RenderClear(ren);
-            if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
-            sdl.SDL_RenderPresent(ren);
+        // Video nao bloqueante: o quadro vai para a tela uma vez, ja.
+        const double t_p0 = now_s();
+        sdl.SDL_RenderClear(ren);
+        if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
+        sdl.SDL_RenderPresent(ren);
+        st_present += now_s() - t_p0;
+        if (stats && frame % 300 == 299) {
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d\n",
+                         static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
+                         st_present / 300 * 1000, st_fill_min * 1000, st_empty);
+            st_emu = st_wait = st_present = 0;
+            st_empty = 0;
+            st_fill_min = 1e9;
         }
         if (++frame % 300 == 0) save();
     }
