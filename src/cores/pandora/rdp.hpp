@@ -236,7 +236,7 @@ private:
     std::unique_ptr<WorkerPool> pool_;
     unsigned threads_ = 0;
     void fill_pixel(int x, int y);
-    void copy_pixel(int x, int y, int32_t s, int32_t t, uint32_t tile);
+    void copy_pixel(int x, int y, int32_t s, int32_t t, uint32_t tile, int texel = 0);
 
     void load_tile(const uint64_t w);
     void load_block(const uint64_t w);
@@ -250,7 +250,7 @@ private:
     Color sample_t(const RdpTile& tl, int32_t s105, int32_t t105);
     using SampleFn = Color (Rdp::*)(const RdpTile&, int32_t, int32_t);
     uint32_t raw_texel(const RdpTile& tl, int32_t s, int32_t t);
-    int32_t tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac);
+    int32_t tex_coord(const RdpTile& tl, int32_t c, bool is_t, int32_t* frac, bool copy = false);
     int32_t wrap(const RdpTile& tl, int32_t c, bool is_t);
 
     uint32_t rand9();
