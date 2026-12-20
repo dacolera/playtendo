@@ -137,6 +137,8 @@ private:
     // RspBus
     uint8_t* sp_mem() override { return spmem_; }
     uint32_t rsp_cop0_read(int reg) override;
+    // A rodada para antes de cada evento do DMA e a CPU nao anda durante ela.
+    const uint32_t* rsp_sp_status() override { return &sp_.status; }
     void rsp_cop0_write(int reg, uint32_t value) override;
     void rsp_break() override;
     void rsp_catch_up();

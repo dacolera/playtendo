@@ -35,7 +35,13 @@ bool is_branch(uint32_t op) {
 
 bool ends_block(uint32_t op) {
     if ((op >> 26) == 0x00 && (op & 0x3F) == 0x0D) return true;           // BREAK
-    if ((op >> 26) == 0x10 && ((op >> 21) & 31) == 4) return true;        // MTC0: pode parar o RSP ou carregar a IMEM
+    // MTC0 pode parar o RSP, comecar um DMA (que pode carregar a IMEM e muda
+    // o limite da rodada) ou mexer no RDP. Os enderecos do proximo DMA (0 e 1)
+    // e o semaforo (7) so guardam um valor.
+    if ((op >> 26) == 0x10 && ((op >> 21) & 31) == 4) {
+        const uint32_t rd = (op >> 11) & 15;
+        return rd != 0 && rd != 1 && rd != 7;
+    }
     return false;
 }
 
@@ -195,6 +201,8 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     e.mov_r_r(RBP, RCX);
     e.mov_m_imm(RSP, 0, 0);  // [rsp] = instrucoes dos blocos anteriores desta entrada
     const size_t body_off = e.size();
+    Label body;
+    e.bind(body);
 
     Label epilogue;
 
@@ -256,7 +264,24 @@ RspJit::Block* RspJit::compile(uint32_t start) {
 
     // Emite uma instrucao que nao e desvio.
     uint32_t cur_before = 0;  // ciclos antes da emissao sendo gerada
+    const uint32_t* sp_status = rsp_.bus_.rsp_sp_status();
     auto emit_plain = [&](uint32_t op) {
+        if ((op >> 21) == 0x200 && sp_status) {
+            // MFC0 de SP_STATUS, SP_DMA_FULL e SP_DMA_BUSY: leitura sem efeito
+            // colateral de um valor que nao muda durante a rodada.
+            const int crd = (op >> 11) & 15, crt = (op >> 16) & 31;
+            if (crd >= 4 && crd <= 6) {
+                if (crt == 0) return;
+                e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(sp_status)));
+                e.mov_r_m(RAX, RAX, 0);
+                if (crd != 4) {
+                    e.shift_imm(SHR, RAX, crd == 5 ? 3 : 2);
+                    e.alu_r_imm(AND, RAX, 1);
+                }
+                e.mov_m_r(RBX, gpr_off(crt), RAX);
+                return;
+            }
+        }
         if ((op >> 26) == 0x10) {
             // COP0 ve os registros do SP na hora exata: ciclos dos blocos
             // anteriores desta entrada ([rsp]) mais os da emissao.
@@ -554,7 +579,17 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             e.bind(four);
             write_pipe(p_t1);
         } else {
-            write_pipe((target & 4) ? p_t1 : p_t0);
+            const RspPipe& pt = (target & 4) ? p_t1 : p_t0;
+            if (target == start && pt == entry && !stop_end) {
+                // Laco para o proprio inicio com o mesmo estado do pipeline: a
+                // memoria ja tem esse estado (a entrada confere), entao so
+                // desconta os ciclos e volta ao corpo, sem procurar o bloco.
+                e.alu_r_imm(SUB, RBP, total + 1);
+                e.alu_m_imm(ADD, RSP, 0, total + 1);
+                e.jmp(body);
+            } else {
+                write_pipe(pt);
+            }
         }
         e.mov_r_imm(RCX, total + 1);
         e.bind(done);
