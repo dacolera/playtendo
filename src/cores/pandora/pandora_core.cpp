@@ -372,6 +372,14 @@ void PandoraCore::render_field() {
         return;
     }
     const uint32_t out_h = interlaced ? h * 2 : h;
+    // Area visivel: comeca 108 ciclos de pixel depois do sincronismo (128 no
+    // PAL, reconhecido por mais de 550 meias linhas) e tem 640 pixels. Guarda
+    // do VI: uma janela que comeca dentro dela perde os 8 primeiros pixels e
+    // uma que termina antes do fim perde os 7 ultimos.
+    const bool pal = (vi_.v_sync & 0x3FF) > 550;
+    const int32_t vis_start = int32_t(h_start) - (pal ? 128 : 108);
+    const uint32_t blank_l = vis_start >= 0 ? 8 : 0;
+    const uint32_t blank_r = vis_start + int32_t(h_end - h_start) < 640 ? 7 : 0;
     if (frame_w_ != w || frame_h_ != out_h || frame_.size() != size_t(w) * out_h) {
         frame_w_ = w;
         frame_h_ = out_h;
@@ -589,6 +597,9 @@ void PandoraCore::render_field() {
                 out[x] = r;
             }
         }
+        // Pixels cortados pela guarda do VI saem pretos.
+        for (uint32_t x = 0; x < blank_l && x < w; ++x) out[x] = 0;
+        for (uint32_t x = w > blank_r ? w - blank_r : 0; x < w; ++x) out[x] = 0;
     });
 }
 

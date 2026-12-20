@@ -116,7 +116,8 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(pandora_run PRIVATE playtendo_pandora playtendo_database)
   # Player de desktop com janela, som e controle (SDL2 carregado em tempo de execucao).
   add_executable(pandora_play tools/pandora_play.cpp)
-  target_link_libraries(pandora_play PRIVATE playtendo_pandora ${CMAKE_DL_LIBS})
+  target_include_directories(pandora_play PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_link_libraries(pandora_play PRIVATE playtendo_pandora playtendo_database ${CMAKE_DL_LIBS})
   # Banco de comparacao com os concorrentes (cores libretro).
   add_executable(retro_host tools/bench/retro_host.cpp)
   target_include_directories(retro_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)

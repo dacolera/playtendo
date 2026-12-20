@@ -1,6 +1,8 @@
 // pandora_run: roda o Pandora (N64) sem interface, para testes.
 //   --frames N   quadros a rodar (padrao 60)
 //   --png ARQ    grava a imagem do VI no fim
+//   --dump DIR INI FIM  grava a imagem do VI de cada quadro de INI a FIM em
+//                DIR/NNNNNN.png e os registradores do VI em DIR/vi.txt
 //   --fb WxH ARQ grava o framebuffer cru (a partir de VI_ORIGIN, 16 ou 32 bits)
 //   --trace FROM:COUNT imprime COUNT instrucoes a partir da numero FROM (stderr)
 //   --rdp-trace imprime cada comando do RDP (stderr)
@@ -64,7 +66,8 @@ int main(int argc, char** argv) {
     std::string frametimes_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false;
     int rdp_threads = -1;
-    std::string png, fb_path, pif_path;
+    std::string png, fb_path, pif_path, dump_dir;
+    uint64_t dump_from = 0, dump_to = 0;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
     bool regs = false, hash = false, timing = false, sweep = false, pak = false;
@@ -73,6 +76,11 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--png" && i + 1 < argc) png = argv[++i];
+        else if (a == "--dump" && i + 3 < argc) {
+            dump_dir = argv[++i];
+            dump_from = std::strtoull(argv[++i], nullptr, 10);
+            dump_to = std::strtoull(argv[++i], nullptr, 10);
+        }
         else if (a == "--fb" && i + 2 < argc) {
             const std::string d = argv[++i];
             fb_w = uint32_t(std::strtoul(d.c_str(), nullptr, 10));
@@ -180,6 +188,20 @@ int main(int argc, char** argv) {
         }
         if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
         core.run_frame(in, true);
+        if (!dump_dir.empty() && i >= dump_from && i <= dump_to) {
+            uint32_t w = 0, h = 0;
+            if (const uint32_t* px = core.get_framebuffer(w, h)) {
+                char name[32];
+                std::snprintf(name, sizeof name, "/%06llu.png", static_cast<unsigned long long>(i));
+                playtendo::tools::write_png(dump_dir + name, px, w, h);
+            }
+            const auto& v = core.vi();
+            if (FILE* vf = std::fopen((dump_dir + "/vi.txt").c_str(), i == dump_from ? "w" : "a")) {
+                std::fprintf(vf, "%llu ctrl=%08X origin=%06X width=%u h_video=%08X v_video=%08X xs=%08X ys=%08X field=%u\n",
+                             static_cast<unsigned long long>(i), v.ctrl, v.origin, v.width, v.h_video, v.v_video, v.x_scale, v.y_scale, v.field);
+                std::fclose(vf);
+            }
+        }
         if (sweep) {
             uint32_t w = 0, h = 0;
             const uint32_t* fb = core.get_framebuffer(w, h);

@@ -1855,9 +1855,15 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         const uint64_t bpp = p.ci_size == 3 ? 4 : 2;
         auto put = [&](uint64_t base, uint64_t b, uint64_t (&range)[2]) {
             const uint64_t lo = base + uint64_t(y0) * w * b, hi = base + uint64_t(y1 + 1) * w * b;
-            if (lo >= range[0] && hi <= range[1]) {  // ja marcado: so o ultimo escritor muda
+            if (lo >= range[0] && hi <= range[1]) {
+                // Faixa ja marcada: muda o ultimo escritor e repoe a marca de
+                // escrita pendente, que um sync_load pode ter apagado bloco a
+                // bloco (sem isso uma leitura posterior ali nao esperaria).
                 uint32_t p0, p1;
-                if (mark_blocks(lo, hi, p0, p1)) mark_writer(p0, p1);
+                if (mark_blocks(lo, hi, p0, p1)) {
+                    std::memset(ld_marks_ + p0, 1, p1 - p0);
+                    mark_writer(p0, p1);
+                }
                 return;
             }
             mark(lo, hi, true);
