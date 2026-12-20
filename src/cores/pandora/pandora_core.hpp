@@ -36,9 +36,12 @@ struct PiRegs {
 };
 struct SiRegs { uint32_t dram_addr = 0, status = 0, pending = 0, to_pif = 0; };
 struct SpRegs {
-    // mem_addr e dram_addr sao os valores escritos pela CPU; a leitura mostra
-    // os enderecos do DMA em curso (cur_*), que so mudam quando um DMA comeca.
-    uint32_t mem_addr = 0, dram_addr = 0, len = 0, cur_mem = 0, cur_dram = 0, status = 1, semaphore = 0, pad_ = 0;
+    // mem_addr e dram_addr sao os valores escritos pela CPU (vao para o DMA
+    // pendente); a leitura mostra os do DMA em curso (cur_*), que andam a cada
+    // linha copiada. len e o contador visivel: comprimento, linhas que faltam e salto.
+    uint32_t mem_addr = 0, dram_addr = 0, len = 0, cur_mem = 0, cur_dram = 0, status = 1, semaphore = 0;
+    uint32_t dir = 0;                                     // DMA em curso: 1 RDRAM->SP, 2 SP->RDRAM
+    uint32_t p_mem = 0, p_dram = 0, p_len = 0, p_dir = 0;  // DMA pendente (bit 3 do status)
 };
 struct DpRegs { uint32_t start = 0, end = 0, current = 0, status = 0x80, clock = 0, pad_ = 0; };
 struct RiRegs { uint32_t r[8] = {}; };
@@ -47,6 +50,7 @@ struct SysState {
     uint64_t now = 0;             // ciclos da CPU
     uint64_t next_line = 0;       // proxima linha do VI
     uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
+    uint64_t sp_dma_at = ~0ull;   // fim da linha em curso do DMA do SP, no relogio do RSP (meios ciclos da CPU)
     uint64_t pi_io_until = 0;     // fim do IO ocupado da escrita da CPU no cartucho
     uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
     uint32_t frame_done = 0;
@@ -146,6 +150,11 @@ private:
     void pi_dma(bool to_rdram);
     void si_dma(bool to_pif);
     void sp_dma(bool to_sp, uint32_t reg);
+    void sp_dma_start(uint64_t t);
+    void sp_dma_row();
+    void sp_dma_advance(uint64_t t);
+    uint64_t rsp_time() const { return uint64_t(int64_t(2 * sys_.now) - sys_.rsp_debt); }
+    uint64_t io_time() const { return io_time_ != ~0ull ? io_time_ : 2 * sys_.now; }
     void ai_push();
     void ai_start_next();
     void ai_tick(uint32_t cycles);
@@ -163,6 +172,7 @@ private:
     uint64_t batch_base_ = 0;
     uint32_t batch_synced_ = 0;
     bool in_batch_ = false;
+    uint64_t io_time_ = ~0ull;  // hora do acesso do RSP a um registro (o da CPU e 2 * now)
     // A thread do RDP escreve no objeto dele o tempo todo: linhas de cache
     // proprias, longe do estado que a thread principal mexe a cada lote.
     alignas(64) Rdp rdp_;

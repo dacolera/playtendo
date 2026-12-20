@@ -146,6 +146,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             add(len, 1);
             add(len, 1);
             branch_end = true;
+            stop_end = ends_block(imem_word(pc + 4));  // MTC0 ou BREAK no delay slot
             break;
         }
         uint32_t n = 1;
@@ -156,6 +157,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
             add(len, 2);
             add(len, 1);
             branch_end = true;
+            stop_end = ends_block(imem_word(pc + 8));
             break;
         }
         add(len, n);
@@ -253,7 +255,15 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     };
 
     // Emite uma instrucao que nao e desvio.
+    uint32_t cur_before = 0;  // ciclos antes da emissao sendo gerada
     auto emit_plain = [&](uint32_t op) {
+        if ((op >> 26) == 0x10) {
+            // COP0 ve os registros do SP na hora exata: ciclos dos blocos
+            // anteriores desta entrada ([rsp]) mais os da emissao.
+            e.mov_r_m(RAX, RSP, 0);
+            if (cur_before) e.alu_r_imm(ADD, RAX, cur_before);
+            e.mov_m_r(RBX, int32_t(offsetof(RspState, cop0_at)), RAX);
+        }
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
         const uint32_t imm = uint32_t(int32_t(int16_t(op & 0xFFFF)));
         const uint32_t uimm = op & 0xFFFF;
@@ -465,6 +475,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         const uint32_t op0 = imem_word(pc);
         const uint32_t last_op = imem_word(pc + 4 * (grp.n - 1));
         const bool br = is_branch(last_op);
+        cur_before = grp.before;
         // Limite: a emissao comeca se sobra ciclo; o desvio so entra se o
         // delay slot tambem couber (o par nunca e partido aqui).
         e.alu_r_imm(CMP, RBP, br ? grp.before + grp.cost : grp.before);
@@ -514,6 +525,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         }
         // Delay slot: a emissao seguinte, sempre sozinha.
         ++g;
+        cur_before = groups[g].before;
         const uint32_t dpc = bpc + 4;
         emit_plain(imem_word(dpc));
         // Estado e custo: nao tomado como esta; tomado com um ciclo a mais e,

@@ -319,16 +319,25 @@ void PandoraCore::sync_cpu() {
 // os ciclos dela inteiros (paradas incluidas): a divida pode ficar negativa.
 // Parado, o resto que nao forma um ciclo se perde.
 void PandoraCore::rsp_catch_up() {
+    // O DMA do SP anda mesmo com o RSP parado (n64brew: HALT nao pausa o DMA).
     auto halted = [&] {
         if (sys_.rsp_debt > 0) sys_.rsp_debt %= 3;
+        sp_dma_advance(rsp_time());
     };
     if (sp_.status & 1) {
         halted();
         return;
     }
     while (sys_.rsp_debt >= 3) {
+        // Linhas do DMA que ja acabaram entram antes da proxima emissao, e a
+        // rodada para antes da proxima: uma emissao comeca se a hora dela
+        // ainda e anterior ao fim da linha.
+        const uint64_t t = rsp_time();
+        sp_dma_advance(t);
+        uint32_t lim = uint32_t(sys_.rsp_debt / 3);
+        if (sys_.sp_dma_at != ~0ull) lim = uint32_t(std::min<uint64_t>(lim, (sys_.sp_dma_at - t + 2) / 3));
         if (!(sp_.status & 0x20)) {
-            const uint32_t n = rsp_.run_jit(uint32_t(sys_.rsp_debt / 3));
+            const uint32_t n = rsp_.run_jit(lim);
             if (n) {
                 sys_.rsp_debt -= int32_t(n * 3);
                 if (sp_.status & 1) {
@@ -342,17 +351,24 @@ void PandoraCore::rsp_catch_up() {
         if (sp_.status & 0x20) sp_.status |= 1;  // passo a passo: para depois de uma emissao
         if (sp_.status & 1) {
             halted();
-            break;
+            return;
         }
     }
+    sp_dma_advance(rsp_time());
 }
 
+// A hora do RSP no acesso: a da rodada mais os ciclos ja gastos nela.
 uint32_t PandoraCore::rsp_cop0_read(int reg) {
-    return read_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4);
+    io_time_ = rsp_time() + 3ull * rsp_.s.cop0_at;
+    const uint32_t v = read_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4);
+    io_time_ = ~0ull;
+    return v;
 }
 
 void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
+    io_time_ = rsp_time() + 3ull * rsp_.s.cop0_at;
     write_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4, v, 0xFFFFFFFF);
+    io_time_ = ~0ull;
 }
 
 void PandoraCore::rsp_break() {
@@ -778,36 +794,79 @@ void PandoraCore::si_dma(bool to_pif) {
     sys_.si_done = sys_.now + 6000;  // ~64 us: a troca com o PIF e lenta
 }
 
+// DMA do SP: uma transferencia em curso e uma pendente (n64brew, "RSP
+// Interface"). Escrever RD_LEN/WR_LEN com a fila cheia troca a pendente.
+// Cada linha leva um ciclo do RSP a cada 8 bytes e e copiada quando acaba;
+// o salto (skip) entra entre as linhas e so vale na RDRAM. O relogio e o do
+// RSP: quem observa (o RSP rodando, a CPU lendo os registros, que antes poe
+// o RSP em dia) processa as linhas que ja terminaram.
+namespace {
+uint64_t sp_dma_row_cost(uint32_t len) { return (uint64_t((len & 0xFF8) + 8) * 20 + 36) / 37; }
+} // namespace
+
 void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
-    // Cada linha copia len bytes alinhados a 8; o salto (skip) entra entre
-    // as linhas e o endereco da RDRAM volta a ser alinhado a cada linha.
-    const uint32_t len = ((reg & 0xFFF) | 7) + 1;
-    const uint32_t count = ((reg >> 12) & 0xFF) + 1;
-    const uint32_t skip = (reg >> 20) & 0xFFF;
-    uint32_t mem = sp_.mem_addr & 0x1FF8;
-    uint32_t dram = sp_.dram_addr & 0xFFFFF8;
-    if (to_sp && (mem & 0x1000)) rsp_.invalidate_imem(0, 0x1000);  // codigo novo para o recompilador
-    for (uint32_t r = 0; r < count; ++r) {
-        rdp_touch(dram, len, !to_sp);
-        if ((mem & 0xFFF) + len <= 0x1000 && uint64_t(dram) + len <= rdram_.size()) {
-            // Linha sem dar a volta na memoria do SP e toda dentro da RDRAM.
-            if (to_sp) std::memcpy(&spmem_[mem], &rdram_[dram], len);
-            else std::memcpy(&rdram_[dram], &spmem_[mem], len);
-        } else {
-            for (uint32_t i = 0; i < len; ++i) {
-                const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
-                if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
-                else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
-            }
-        }
-        if (!to_sp) cpu_.invalidate_ram(dram, len);
-        mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
-        dram = (dram + len) & 0xFFFFF8;
-        if (r + 1 < count) dram = (dram + skip) & 0xFFFFF8;
+    sp_.p_mem = sp_.mem_addr & 0x1FF8;
+    sp_.p_dram = sp_.dram_addr & 0xFFFFF8;
+    sp_.p_len = reg;
+    sp_.p_dir = to_sp ? 1 : 2;
+    sp_.status |= 8;  // pendente (DMA_FULL)
+    if (!(sp_.status & 4)) sp_dma_start(io_time());
+}
+
+// A pendente vira a transferencia em curso a partir da hora t.
+void PandoraCore::sp_dma_start(uint64_t t) {
+    sp_.status = (sp_.status & ~8u) | 4;  // DMA_BUSY
+    sp_.dir = sp_.p_dir;
+    sp_.cur_mem = sp_.p_mem;
+    sp_.cur_dram = sp_.p_dram;
+    sp_.len = sp_.p_len & ~7u;
+    sys_.sp_dma_at = t + sp_dma_row_cost(sp_.len);
+}
+
+// Copia a linha em curso e avanca os enderecos.
+void PandoraCore::sp_dma_row() {
+    const bool to_sp = sp_.dir == 1;
+    const uint32_t len = (sp_.len & 0xFF8) + 8;
+    const uint32_t mem = sp_.cur_mem, dram = sp_.cur_dram;
+    rdp_touch(dram, len, !to_sp);
+    if (to_sp && (mem & 0x1000)) {
+        if ((mem & 0xFFF) + len <= 0x1000) rsp_.invalidate_imem(mem & 0xFFF, len);
+        else rsp_.invalidate_imem(0, 0x1000);
     }
-    sp_.cur_mem = mem;
-    sp_.cur_dram = dram;
-    sp_.len = (reg & 0xFFF00000) | 0xFF8;  // contador esgotado: len = -8, count = 0
+    if ((mem & 0xFFF) + len <= 0x1000 && uint64_t(dram) + len <= rdram_.size()) {
+        // Linha sem dar a volta na memoria do SP e toda dentro da RDRAM.
+        if (to_sp) std::memcpy(&spmem_[mem], &rdram_[dram], len);
+        else std::memcpy(&rdram_[dram], &spmem_[mem], len);
+    } else {
+        for (uint32_t i = 0; i < len; ++i) {
+            const uint32_t m = (mem & 0x1000) | ((mem + i) & 0xFFF);
+            if (to_sp) spmem_[m] = dram + i < rdram_.size() ? rdram_[dram + i] : 0;
+            else if (dram + i < rdram_.size()) rdram_[dram + i] = spmem_[m];
+        }
+    }
+    if (!to_sp) cpu_.invalidate_ram(dram, len);
+    sp_.cur_mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
+    sp_.cur_dram = (dram + len) & 0xFFFFF8;
+}
+
+// Processa as linhas que terminam ate a hora t.
+void PandoraCore::sp_dma_advance(uint64_t t) {
+    while (sys_.sp_dma_at <= t) {
+        const uint64_t at = sys_.sp_dma_at;
+        sp_dma_row();
+        const uint32_t count = (sp_.len >> 12) & 0xFF;
+        if (count) {
+            sp_.len = (sp_.len & ~0xFF000u) | ((count - 1) << 12);
+            sp_.cur_dram = (sp_.cur_dram + (sp_.len >> 20)) & 0xFFFFF8;
+            sys_.sp_dma_at = at + sp_dma_row_cost(sp_.len);
+            continue;
+        }
+        sp_.len = (sp_.len & 0xFFF00000) | 0xFF8;  // contador esgotado: len = -8, count = 0
+        sp_.dir = 0;
+        sp_.status &= ~4u;
+        sys_.sp_dma_at = ~0ull;
+        if (sp_.status & 8) sp_dma_start(at);
+    }
 }
 
 // ---------------------------------------------------------------- PIF
@@ -1087,8 +1146,8 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         case 0x04: return sp_.cur_dram;
         case 0x08: case 0x0C: return sp_.len;
         case 0x10: return sp_.status;
-        case 0x14: return 0;
-        case 0x18: return 0;
+        case 0x14: return (sp_.status >> 3) & 1;
+        case 0x18: return (sp_.status >> 2) & 1;
         case 0x1C: { const uint32_t v = sp_.semaphore; sp_.semaphore = 1; return v; }
         }
     }

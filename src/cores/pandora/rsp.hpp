@@ -63,7 +63,7 @@ struct RspState {
     uint8_t vce = 0, dph = 0;      // dph: VRCPH/VRSQH deixou a metade alta pronta
     uint8_t branch = 0, taken = 0;  // proxima instrucao e delay slot; o desvio foi tomado
     uint32_t pc = 0, npc = 4;
-    uint32_t pad2_ = 0;
+    uint32_t cop0_at = 0;  // ciclos do RSP ja gastos nesta rodada quando o COP0 executa (o JIT grava)
     RspPipe pipe;
 };
 static_assert(std::has_unique_object_representations_v<RspState>);

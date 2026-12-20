@@ -300,6 +300,7 @@ uint32_t Rsp::imem_word(uint32_t pc) const {
 
 uint32_t Rsp::step() {
     const bool delay_taken = s.branch && s.taken;
+    s.cop0_at = 0;  // a emissao comeca na hora em que a rodada comeca
     RspOpInfo info[2];
     const uint32_t op0 = imem_word(s.pc);
     info[0] = rsp_op_info(op0);
