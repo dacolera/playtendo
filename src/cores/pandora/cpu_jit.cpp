@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <immintrin.h>
 #include <vector>
 
@@ -272,6 +273,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             }
             break;
         }
+        if ((op >> 26) == 0x2F && ((op >> 16) & 3) == 0) {  // CACHE no de instrucoes: fecha o bloco
+            ++len;
+            break;
+        }
         if (is_branch(op) || is_cop1_branch(op)) {
             if (pa + 8 > page_end || pa + 8 > ram_size) break;
             const uint32_t d = word(pa + 4);
@@ -322,6 +327,32 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (i) e.alu_r_imm(ADD, RAX, i);
     };
 
+    // Cache de instrucoes: o interpretador confere a etiqueta a cada busca;
+    // dentro de uma linha so a primeira pode falhar, entao o bloco confere no
+    // comeco dele e em cada inicio de linha (etiqueta e indice sao constantes).
+    const uint32_t pc32 = uint32_t(pc0);
+    const bool icached = pc32 >= 0x80000000u && pc32 < 0xC0000000u ? pc32 < 0xA0000000u : cpu_.tlb_cached(pc0);
+    // Desvio (br): a falha pode esgotar o limite entre o desvio e o delay
+    // slot; o interpretador entao para depois do desvio e o delay slot fica
+    // para a proxima fatia. Aqui o desvio vai pelo interpretador e o bloco sai.
+    std::function<void(uint32_t, uint32_t, uint64_t)> branch_alone;
+    auto icheck = [&](uint64_t pc, uint32_t pa, bool br = false, uint32_t op = 0, uint32_t i = 0) {
+        const int32_t off = int32_t(offsetof(CpuState, itag) + 4 * ((uint32_t(pc) >> 5) & 0x1FF));
+        const uint32_t tag = (pa & ~0xFFFu) | 1;
+        Label hit;
+        e.alu_m_imm(CMP, RBX, off, tag);
+        e.jcc(E, hit);
+        e.mov_m_imm(RBX, off, tag);
+        e.alu_r_imm(ADD, R14, Cpu::kIcacheMiss);
+        e.alu_r_imm(SUB, RBP, Cpu::kIcacheMiss);
+        if (br) {
+            e.alu_r_imm(CMP, RBP, i + 1);
+            e.jcc(G, hit);
+            branch_alone(op, i, pc);
+        }
+        e.bind(hit);
+    };
+
     // Instrucao pelo interpretador. delay: s.pc recebe o destino guardado na pilha.
     auto helper = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         cycles_so_far(i);
@@ -340,6 +371,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.alu_r_r(SUB, RBP, RAX);
         e.cmp8_m_imm(R15, kExit, 0);
         e.jcc(NE, after[i]);
+    };
+    branch_alone = [&](uint32_t op, uint32_t i, uint64_t pc) {
+        helper(op, i, pc, false);
+        e.jmp(after[i]);
     };
 
     // Caminhos lentos fora da linha: o rapido segue direto e o lento (no fim
@@ -537,6 +572,27 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.cmp8_mi_imm(R8, RDX, 0);
         }
     };
+    // Cache de dados no caminho nativo (rax = vaddr, rcx = paddr na RDRAM):
+    // kseg0 com a etiqueta certa conta o acerto; falha vai pelo
+    // interpretador, que enche a linha e conta. kseg1 nao custa a mais.
+    auto dcheck = [&](Label& slow, bool write) {
+        Label uncached;
+        e.mov_r_r(RDX, RAX);
+        e.alu_r_imm(CMP, RDX, 0xA0000000u);
+        e.jcc(AE, uncached);
+        e.mov_r_r(RDX, RCX);
+        e.shift_imm(SHR, RDX, 2);
+        e.alu_r_imm(AND, RDX, 0x7FC);
+        e.mov_r_r(R8, RCX);
+        e.alu_r_imm(AND, R8, 0x1FFFF000);
+        e.alu_r_imm(OR, R8, 1);
+        e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
+        e.jcc(NE, slow);
+        if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
+        e.bind(uncached);
+    };
     auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const uint32_t kind = op >> 26;
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
@@ -576,6 +632,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
             mark_check(cpu_.rdp_st_);
             e.jcc(NE, slow);
+            dcheck(slow, true);
             if (kind == 0x39) fpr_s_load(RAX, rt);
             else if (kind == 0x3D) fpr_d_load(RAX, rt);
             else ld(RAX, rt);
@@ -590,6 +647,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
             mark_check(cpu_.rdp_ld_);
             e.jcc(NE, slow);
+            dcheck(slow, false);
         }
         if (is_store) {
         } else if (kind == 0x31) {
@@ -811,7 +869,6 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             if (rt == 0) return;
             e.mov64_m_imm(RBX, gpr_off(rt), int32_t(uimm << 16));
             return;
-        case 0x2F: return;  // CACHE: caches ainda nao emuladas
         case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x37:
         case 0x28: case 0x29: case 0x2B: case 0x3F:
         case 0x31: case 0x35: case 0x39: case 0x3D:
@@ -857,6 +914,14 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.jmp_to(dispatch_);
     };
 
+    if (icached) {
+        // Mesma condicao de entrada da instrucao 0 (ver o laco abaixo).
+        e.alu_r_imm(CMP, RBP, branch_end && len == 2 ? 1 : 0);
+        e.jcc(LE, before[0]);
+        icheck(pc0, paddr0, branch_end && len == 2, word(paddr0), 0);
+    }
+
+    bool idle = false;
     // Laco ocioso (desvio incondicional para si mesmo com nop no delay slot):
     // cada volta so gasta 2 ciclos e 2 instrucoes, entao as voltas que cabem
     // no limite sao contadas de uma vez; a ultima checagem sai como antes.
@@ -865,7 +930,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         const bool self_b = op == 0x1000FFFFu;  // beq zero, zero, .
         const bool self_j = (op >> 26) == 0x02 && (op & 0x03FFFFFF) == ((uint32_t(pc0) >> 2) & 0x03FFFFFF) &&
                             ((pc0 + 4) & ~0x0FFFFFFFull) == (pc0 & ~0x0FFFFFFFull);
-        if (self_b || self_j) {
+        // Com o delay slot em outra linha do cache a primeira volta pode
+        // falhar duas vezes: o laco segue o caminho comum (raro).
+        const bool split = icached && !((uint32_t(pc0) + 4) & 31);
+        if ((self_b || self_j) && !split) {
+            idle = true;
             Label skip;
             e.alu_r_imm(CMP, RBP, 1);
             e.jcc(LE, skip);
@@ -888,8 +957,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         // Limite: o desvio so entra com espaco para ele e o delay slot. ebp
         // guarda o que resta do limite (limite - r14d), com sinal: extras do
         // interpretador podem passar do limite.
-        e.alu_r_imm(CMP, RBP, br ? i + 1 : i);
-        e.jcc(LE, before[i]);
+        if (i || !icached || idle) {  // com cache, a instrucao 0 ja passou pela conferencia (antes da etiqueta)
+            e.alu_r_imm(CMP, RBP, br ? i + 1 : i);
+            e.jcc(LE, before[i]);
+        }
+        if (icached && i && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, br, op, i);
         if (cop0_block) {
             helper(op, i, pc, false);
             e.jmp(after[i]);  // o pc pode ter mudado (ERET)
@@ -963,6 +1035,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         // Delay slot.
         ++i;
         pc += 4;
+        if (icached && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i);
         plain(word(paddr0 + 4 * i), i, pc, true);
         auto to_const = [&](uint32_t n, uint64_t next) {
             e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
