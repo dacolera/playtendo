@@ -1,0 +1,21 @@
+# Gera um .inc com um binario SPIR-V como array de uint32_t (palavras em
+# little-endian, a ordem em que o glslangValidator grava no x86 e no ARM).
+# Uso: cmake -DIN=shader.spv -DOUT=saida.inc -DNAME=simbolo -P embed_spirv.cmake
+file(READ "${IN}" hex HEX)
+string(LENGTH "${hex}" n)
+set(body "")
+set(i 0)
+while(i LESS n)
+  string(SUBSTRING "${hex}" ${i} 8 w)
+  string(SUBSTRING "${w}" 6 2 b3)
+  string(SUBSTRING "${w}" 4 2 b2)
+  string(SUBSTRING "${w}" 2 2 b1)
+  string(SUBSTRING "${w}" 0 2 b0)
+  string(APPEND body "0x${b3}${b2}${b1}${b0}u,")
+  math(EXPR i "${i} + 8")
+  math(EXPR col "${i} % 64")
+  if(col EQUAL 0)
+    string(APPEND body "\n")
+  endif()
+endwhile()
+file(WRITE "${OUT}" "constexpr uint32_t ${NAME}[] = {\n${body}};\n")

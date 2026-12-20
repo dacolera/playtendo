@@ -8,6 +8,7 @@
 //   --rdp-trace imprime cada comando do RDP (stderr)
 //   --no-rsp-jit RSP so no interpretador
 //   --no-cpu-jit CPU so no interpretador
+//   --rdp-gpu    RDP em Vulkan compute (sem GPU adequada, avisa e segue no software)
 //   --emux       mostra o texto das extensoes de emulador (XLOG) do homebrew
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
     std::string frametimes_path;
-    bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false;
+    bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false, rdp_gpu = false;
     int rdp_threads = -1;
     std::string png, fb_path, pif_path, dump_dir, wav_path, save_path;
     std::vector<int16_t> wav;
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
         else if (a == "--pak") pak = true;
         else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
         else if (a == "--no-rsp-jit") rsp_jit = false;
+        else if (a == "--rdp-gpu") rdp_gpu = true;
         else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
         else if (a == "--save" && i + 1 < argc) save_path = argv[++i];
         else if (a == "--no-cpu-jit") cpu_jit = false;
@@ -124,6 +126,11 @@ int main(int argc, char** argv) {
     if (trace_count) core.set_trace(stderr, trace_from, trace_count);
     if (rdp_trace) core.set_rdp_trace(stderr);
     core.set_rsp_jit(rsp_jit);
+    if (rdp_gpu) {
+        std::string info;
+        if (core.set_rdp_gpu(true, &info)) std::fprintf(stderr, "RDP GPU: %s\n", info.c_str());
+        else std::fprintf(stderr, "RDP GPU indisponivel (%s): segue no software\n", info.c_str());
+    }
     core.set_cpu_jit(cpu_jit);
     // Texto que o homebrew manda pelas extensoes de emulador (XLOG) vai para a saida.
     if (emux) core.set_debug_log([](void*, const char* t, size_t n) { std::fwrite(t, 1, n, stdout); }, nullptr);
@@ -277,6 +284,7 @@ int main(int argc, char** argv) {
         const auto& e = core.eeprom_stats();
         std::printf("EEPROM kbit=%d ident=%u reads=%u writes=%u\n", core.eeprom_kbit(), e.ident, e.reads, e.writes);
         const auto& c = core.cart_stats();
+        if (const auto* g = core.rdp_gpu()) std::printf("RDPGPU itens=%llu envios=%llu\n", (unsigned long long)g->items_total(), (unsigned long long)g->submits_total());
         std::printf("CARTSAVE sram_reads=%u sram_writes=%u flash_cmds=%u\n", c.sram_reads, c.sram_writes, c.flash_cmds);
     }
     if (regs) {

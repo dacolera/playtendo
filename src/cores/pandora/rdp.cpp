@@ -178,6 +178,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
         batch_.clear();
         qcv_.notify_one();
     }
+    if (!async && gpu_) gpu_->finish();
     r.status |= 0x80;            // buffer de comandos pronto
     r.status &= ~0x170u;         // pipe, cmd e tmem livres
     return irq;
@@ -185,6 +186,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
 
 bool Rdp::execute(const uint64_t* w, uint32_t op) {
     const uint64_t w0 = w[0];
+    if (gpu_ && gpu_->pending() && !gpu_takes(w, op)) gpu_->finish();
     if (trace_) std::fprintf(trace_, "RDP %02X %016llX\n", op, static_cast<unsigned long long>(w0));
     switch (op) {
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
@@ -1316,6 +1318,24 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     const int cx0 = std::max(x0, sx0), cy0 = std::max(y0, sy0);
     const int cx1 = std::min({x1, sx1, int(s.ci_width) - 1}), cy1 = std::min(y1, sy1);
     const uint32_t tile = textured ? bits(w[0], 24, 3) : ~0u;
+    if (use_gpu() && cycle == 3) {
+        // Preenchimento: cobertura cheia em todo o retangulo cortado.
+        if (cx0 > cx1) return;
+        const uint32_t st = gpu_->state(gpu_state(cycle));
+        for (int y = cy0; y <= cy1; ++y) {
+            GpuItem it{};
+            it.y = y;
+            it.x0 = cx0;
+            it.x1 = cx1;
+            it.state = st;
+            it.valid = 0xF;
+            it.in_lo = cx0;
+            it.in_hi = cx1;
+            it.full = 8;
+            gpu_->item(it);
+        }
+        return;
+    }
     if (!fillcopy) prepare_plan();
     int32_t S = 0, T = 0, dsdx = 0, dtdy = 0;
     if (textured) {
@@ -1663,6 +1683,29 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         }
     }
 
+    if (use_gpu() && cycle == 3) {
+        const uint32_t st = gpu_->state(gpu_state(cycle));
+        for (int y = yfirst; y <= ylast; ++y) {
+            TriRow r;
+            if (!setup_row(y, r)) continue;
+            GpuItem it{};
+            it.y = y;
+            it.x0 = r.x0;
+            it.x1 = r.x1;
+            it.state = st;
+            for (int i = 0; i < 4; ++i) {
+                it.left[i] = r.left[i];
+                it.right[i] = r.right[i];
+                if (r.valid[i]) it.valid |= 1u << i;
+            }
+            it.in_lo = int32_t(std::clamp<int64_t>(r.in_lo, INT32_MIN, INT32_MAX));
+            it.in_hi = int32_t(std::clamp<int64_t>(r.in_hi, INT32_MIN, INT32_MAX));
+            it.full = r.full;
+            gpu_->item(it);
+        }
+        return;
+    }
+
     // Primeira fase: todas as linhas preparadas.
     rows_.clear();
     uint64_t area = 0;
@@ -1936,12 +1979,20 @@ void Rdp::async_loop() {
             const uint32_t op = uint32_t(work_[i] >> 56) & 0x3F;
             execute(&work_[i], op);
             i += cmd_words(op);
+            ++exec_seq_;
             // Progresso por comando, para quem espera so um bloco (sync_load).
-            done_seq_.store(++exec_seq_, std::memory_order_seq_cst);
+            // Com a GPU o comando so acaba quando ela acaba: o progresso sai
+            // no fim do lote.
+            if (gpu_) continue;
+            done_seq_.store(exec_seq_, std::memory_order_seq_cst);
             if (waiting_.load(std::memory_order_seq_cst)) {
                 { std::lock_guard<std::mutex> lk(qm_); }
                 done_cv_.notify_all();
             }
+        }
+        if (gpu_) {
+            gpu_->finish();
+            done_seq_.store(exec_seq_, std::memory_order_seq_cst);
         }
         done_.fetch_add(work_.size(), std::memory_order_release);
         work_.clear();
@@ -2117,6 +2168,58 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         break;
     }
     default: break;
+    }
+}
+
+// ---------------------------------------------------------------- GPU
+
+bool Rdp::set_gpu(bool on, std::string* info) {
+    sync();
+    gpu_.reset();
+    if (!on) return true;
+    std::string err;
+    gpu_ = RdpGpu::create(&err);
+    if (!gpu_) {
+        if (info) *info = err;
+        return false;
+    }
+    if (info) *info = gpu_->device_name();
+    if (rdram_) bind_gpu();
+    if (!gpu_ && info) *info = "a GPU nao importou a RDRAM";
+    return gpu_ != nullptr;
+}
+
+void Rdp::bind_gpu() {
+    if (!gpu_ || !rdram_) return;
+    if (!rdram_bytes_ || !gpu_->bind(rdram_, rdram_size_, rdram_bytes_, hidden_.data(), uint32_t(hidden_.size()),
+                                     PageAlloc<uint8_t>::capacity_bytes(hidden_.size())))
+        gpu_.reset();
+}
+
+GpuState Rdp::gpu_state(uint32_t cycle) const {
+    GpuState g{};
+    g.ci_addr = s.ci_addr;
+    g.ci_width = s.ci_width;
+    g.ci_size = s.ci_size;
+    g.fill_color = s.fill_color;
+    g.cycle = cycle;
+    g.s0_only = s0_only_;
+    return g;
+}
+
+// Comandos que podem rodar com trabalho ainda na GPU: os que so mudam estado
+// e as primitivas que a GPU faz. Os demais (cargas da TMEM, primitivas no
+// software) leem ou gravam a RDRAM e esperam a GPU antes.
+bool Rdp::gpu_takes(const uint64_t*, uint32_t op) const {
+    const uint32_t cycle = (s.other_modes >> 52) & 3;
+    switch (op) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+    case 0x24: case 0x25: case 0x36:
+        return cycle == 3;
+    case 0x30: case 0x33: case 0x34:
+        return false;
+    default:
+        return true;
     }
 }
 

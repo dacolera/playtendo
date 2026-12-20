@@ -148,7 +148,7 @@ void PandoraCore::power_on() {
     si_ = SiRegs{};
     sp_ = SpRegs{};
     dp_ = DpRegs{};
-    rdp_.bind(rdram_.data(), uint32_t(rdram_.size()), spmem_);
+    rdp_.bind(rdram_.data(), uint32_t(rdram_.size()), spmem_, PageAlloc<uint8_t>::capacity_bytes(rdram_.size()));
     rdp_.power_on();
     rdp_async();
     ri_ = RiRegs{};

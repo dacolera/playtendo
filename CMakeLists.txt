@@ -86,19 +86,41 @@ target_include_directories(playtendo_atlas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 target_link_libraries(playtendo_atlas PUBLIC playtendo_core_interface)
 
 # ---------------------------------------------------------------- Pandora (N64)
+# RDP em Vulkan compute: so os cabecalhos do Vulkan (a libvulkan e carregada
+# em tempo de execucao) e o glslangValidator para gerar o SPIR-V, que vai
+# embutido no binario. A pasta de cabecalhos e montada no build com so o
+# vulkan/ do sistema, para nao trazer o resto de /usr/include.
+find_path(PLAYTENDO_VK_HEADER_DIR vulkan/vulkan_core.h REQUIRED)
+set(PLAYTENDO_VK_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/vkinc)
+file(MAKE_DIRECTORY ${PLAYTENDO_VK_INCLUDE})
+file(CREATE_LINK ${PLAYTENDO_VK_HEADER_DIR}/vulkan ${PLAYTENDO_VK_INCLUDE}/vulkan SYMBOLIC)
+find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
+set(RDP_SPV ${CMAKE_CURRENT_BINARY_DIR}/generated/rdp.spv)
+set(RDP_SPV_INC ${CMAKE_CURRENT_BINARY_DIR}/generated/rdp_spv.inc)
+add_custom_command(
+  OUTPUT ${RDP_SPV_INC}
+  COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.1 -o ${RDP_SPV} ${CMAKE_CURRENT_SOURCE_DIR}/src/cores/pandora/shaders/rdp.comp
+  COMMAND ${CMAKE_COMMAND} -DIN=${RDP_SPV} -DOUT=${RDP_SPV_INC} -DNAME=kRdpSpv -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/cores/pandora/shaders/rdp.comp ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake
+  COMMENT "Compilando o shader do RDP")
 add_library(playtendo_pandora STATIC
   src/cores/pandora/cpu.cpp
   src/cores/pandora/cpu_jit.cpp
   src/cores/pandora/pandora_core.cpp
   src/cores/pandora/rdp.cpp
+  src/cores/pandora/rdp_gpu.cpp
   src/cores/pandora/save_db.cpp
   src/cores/pandora/rsp.cpp
   src/cores/pandora/rsp_jit.cpp
   src/jit/exec_memory.cpp
+  src/gfx_vulkan/vk_compute.cpp
+  ${RDP_SPV_INC}
 )
-target_include_directories(playtendo_pandora PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(playtendo_pandora PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+                           PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_include_directories(playtendo_pandora SYSTEM PRIVATE ${PLAYTENDO_VK_INCLUDE})
 find_package(Threads REQUIRED)
-target_link_libraries(playtendo_pandora PUBLIC playtendo_core_interface Threads::Threads)
+target_link_libraries(playtendo_pandora PUBLIC playtendo_core_interface Threads::Threads ${CMAKE_DL_LIBS})
 
 # ---------------------------------------------------------------- ferramentas
 if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
