@@ -28,6 +28,7 @@ struct AiRegs {
     uint32_t fifo_count = 0;
     uint32_t cur_addr = 0, cur_left = 0;  // buffer tocando
     int16_t last_l = 0, last_r = 0;
+    int16_t hist_l[3] = {}, hist_r[3] = {};  // amostras anteriores do DAC, da mais antiga para a mais nova
 };
 struct PiRegs {
     uint32_t dram_addr = 0, cart_addr = 0, rd_len = 0x7F, wr_len = 0x7F, status = 0;
