@@ -1,0 +1,70 @@
+# RDP do Pandora em Vulkan compute
+
+Plano do RDP em GPU (SPEC, item 4). O RDP em software (`src/cores/pandora/rdp.cpp`)
+continua sendo a referencia: o resultado da GPU tem de ser igual bit a bit,
+RDRAM e bits ocultos, e qualquer primitiva que a GPU ainda nao sabe fazer roda
+no software, na ordem certa.
+
+## Divisao do trabalho
+
+A thread do RDP continua lendo a lista de comandos, guardando o estado, fazendo
+as cargas da TMEM e a preparacao de cada primitiva (bordas das 4 sublinhas,
+faixa de x, atributos no inicio da linha, contagem do ruido). O que vai para a
+GPU e so o trabalho por pixel: cobertura, textura, combiner, blender, Z e
+dither, a parte que hoje esta em `tri_row`, `span_pixel_t`, `fill_pixel` e
+`copy_pixel`.
+
+## Ordem dos pixels
+
+Cada linha de tela vira uma lista de itens (uma linha de primitiva cada), na
+ordem dos comandos. Um grupo de trabalho cuida de uma linha y; a thread t do
+grupo e dona dos pixels com x = t (mod largura do grupo) e passa por todos os
+itens da linha em ordem. Cada pixel e sempre tratado pela mesma thread, entao a
+ordem por pixel e a do software, sem barreira entre itens.
+
+A lista e quebrada em despachos separados (com barreira) quando a imagem de cor
+ou de Z muda de endereco, largura ou tamanho, para que dois pixels diferentes
+nunca caiam no mesmo endereco em threads diferentes.
+
+## Memoria
+
+A RDRAM e os bits ocultos ficam em memoria do host importada pela GPU
+(`VK_EXT_external_memory_host`): a GPU le e grava direto, sem copia. No PS5
+(memoria unificada) e o caso natural; no PC passa pelo PCIe. As marcas de pagina
+do modo assincrono (`rdp_ld_`/`rdp_st_`) continuam valendo: a CPU que esbarra
+numa marca chama `sync()`, que agora tambem espera a GPU.
+
+Uma carga da TMEM que le memoria escrita por trabalho ainda na GPU espera a GPU
+antes (render to texture).
+
+## Estado por primitiva
+
+Cada primitiva aponta para um registro de estado (modo do pixel, plano do
+combiner, cores, tiles) e para uma versao da TMEM; os dois so sao copiados
+quando mudam.
+
+## Casos que ficam no software
+
+- `COMBINED` como entrada do primeiro ciclo (depende do pixel anterior);
+- ruido com sorteio extra (alpha compare aleatorio, dither com ruido);
+- ruido numa linha cujos pixels cobertos nao sao contiguos.
+
+Nesses casos a GPU termina o que tem na fila e a primitiva roda no software.
+
+## Etapas
+
+1. Infraestrutura Vulkan (contexto de compute, memoria importada, shaders em
+   SPIR-V embutidos no binario), opcao `--rdp-gpu` e preenchimento (modo FILL).
+2. Copia (modo COPY) em retangulos e triangulos.
+3. Ciclo 1 e 2 sem textura: shade, combiner, blender, Z, cobertura, dither.
+4. Textura: formatos, TLUT, filtro, LOD, conversor.
+5. Ruido, casos de borda e desempenho (lotes, ocupacao).
+
+Cada etapa compara a GPU com o software nos jogos do jitcheck e do benchmark
+(hash do VI igual com e sem `--rdp-gpu`).
+
+## Pendente de confirmar
+
+Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os
+shaders sao GLSL de compute comum, para facilitar levar a outra API se for o
+caso.

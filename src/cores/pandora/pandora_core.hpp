@@ -99,6 +99,9 @@ public:
     void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); rdp_async(); }
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
+    // RDP em Vulkan compute; false (motivo em info) sem GPU adequada.
+    bool set_rdp_gpu(bool on, std::string* info = nullptr) { return rdp_.set_gpu(on, info); }
+    const RdpGpu* rdp_gpu() const { return rdp_.gpu(); }
     // EEPROM do cartucho: 0 (nenhuma), 4 ou 16 Kbit. Sem chamar, vem da tabela
     // de jogos (save_db) ao carregar a ROM.
     void set_eeprom_kbit(int kbit) { eeprom_forced_ = kbit; eeprom_kbit_ = kbit; }
@@ -194,7 +197,7 @@ private:
     // proprias, longe do estado que a thread principal mexe a cada lote.
     alignas(64) Rdp rdp_;
     alignas(64) std::vector<uint8_t> rom_;
-    std::vector<uint8_t> rdram_;
+    std::vector<uint8_t, PageAlloc<uint8_t>> rdram_;  // alinhada: a GPU pode importar (RDP em Vulkan)
     std::vector<uint8_t> pif_rom_;
     uint8_t spmem_[0x2000] = {};
     uint8_t pif_ram_[64] = {};

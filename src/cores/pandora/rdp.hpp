@@ -13,8 +13,11 @@
 #include <memory>
 #include <type_traits>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "cores/pandora/page_alloc.hpp"
+#include "cores/pandora/rdp_gpu.hpp"
 #include "cores/pandora/worker_pool.hpp"
 
 namespace playtendo::pandora {
@@ -54,12 +57,21 @@ struct DpRegs;
 
 class Rdp {
 public:
-    void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem) {
+    // rdram_bytes: memoria realmente reservada (alinhada por PageAlloc), para a GPU.
+    void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem, size_t rdram_bytes = 0) {
+        sync();
         rdram_ = rdram;
         rdram_size_ = rdram_size;
+        rdram_bytes_ = rdram_bytes;
         dmem_ = dmem;
         hidden_.assign(rdram_size / 2, 3);
+        bind_gpu();
     }
+    // RDP em Vulkan compute (docs/pandora_rdp_gpu.md). false, com o motivo em
+    // info, se nao ha GPU adequada; com true, info traz o nome da GPU.
+    bool set_gpu(bool on, std::string* info = nullptr);
+    bool gpu_on() const { return gpu_ != nullptr; }
+    const RdpGpu* gpu() const { return gpu_.get(); }
     // Bits ocultos da RDRAM (o 9o bit de cada byte): 2 por pixel de 16 bits,
     // os bits baixos da cobertura. So o RDP le e grava; a CPU nao os enxerga.
     // Comecam em 3 (cobertura cheia com o bit do pixel ligado).
@@ -82,7 +94,7 @@ public:
     // antes de cada lista, com cmd nulo; fase 1 depois de cada comando, com
     // as palavras dele. Com observador o RDP roda sem a thread assincrona.
     using CmdHook = void (*)(void* ctx, int phase, const uint64_t* cmd, unsigned words, const uint8_t* rdram, const uint8_t* hidden, uint32_t size);
-    void set_cmd_hook(CmdHook fn, void* ctx) { sync(); hook_ = fn; hook_ctx_ = ctx; }
+    void set_cmd_hook(CmdHook fn, void* ctx) { sync(); if (gpu_) gpu_->finish(); hook_ = fn; hook_ctx_ = ctx; }
     // Threads auxiliares para os pixels de triangulos grandes (0: so serial).
     // O resultado e o mesmo com qualquer numero de threads.
     void set_threads(unsigned helpers);
@@ -295,7 +307,13 @@ private:
         wr16(a + 2, uint16_t(v));
     }
 
-    std::vector<uint8_t> hidden_;
+    std::vector<uint8_t, PageAlloc<uint8_t>> hidden_;
+    size_t rdram_bytes_ = 0;
+    std::unique_ptr<RdpGpu> gpu_;
+    bool use_gpu() const { return gpu_ && !hook_; }
+    bool gpu_takes(const uint64_t* w, uint32_t op) const;  // o comando pode seguir com trabalho na GPU
+    void bind_gpu();
+    GpuState gpu_state(uint32_t cycle) const;
     bool s0_only_ = false;
     // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
     static void persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);

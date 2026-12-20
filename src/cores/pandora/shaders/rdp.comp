@@ -1,0 +1,102 @@
+#version 450
+// RDP do Pandora em compute (docs/pandora_rdp_gpu.md). Um grupo por linha de
+// tela; a thread t do grupo cuida dos pixels com x = t (mod 64) e passa pelos
+// itens da linha na ordem dos comandos, entao cada pixel ve a mesma sequencia
+// que no RDP em software (rdp.cpp, que e a referencia).
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 64) in;
+
+struct State {
+    uint ci_addr, ci_width, ci_size, fill_color;
+    uint cycle, s0_only, pad0, pad1;
+};
+struct Item {
+    int y, x0, x1;
+    uint state;
+    int left[4], right[4];
+    uint valid;
+    int in_lo, in_hi;
+    uint full;
+};
+
+layout(std430, binding = 0) buffer Rdram { uint8_t rdram[]; };
+layout(std430, binding = 1) buffer Hidden { uint8_t hidden[]; };
+layout(std430, binding = 2) readonly buffer States { State st[]; };
+layout(std430, binding = 3) readonly buffer Items { Item it[]; };
+layout(std430, binding = 4) readonly buffer Rows { uint rows[]; };
+
+layout(push_constant) uniform Push {
+    uint row_base;   // inicio desta faixa em rows: nrows pares (inicio, quantos), depois os indices
+    int y0;
+    uint nrows;
+    uint rdram_size;
+    uint hidden_size;
+} pc;
+
+const int kCvgX[8] = int[8](0, 4, 2, 6, 0, 4, 2, 6);  // [sublinha][amostra]
+
+void wr8(uint a, uint v) {
+    a &= 0xFFFFFFu;
+    if (a < pc.rdram_size) rdram[a] = uint8_t(v);
+}
+void wr16(uint a, uint v) {
+    wr8(a, v >> 8);
+    wr8(a + 1u, v);
+}
+void wr32(uint a, uint v) {
+    wr16(a, v >> 16);
+    wr16(a + 2u, v);
+}
+void hid_wr(uint a, uint v) {
+    a = (a & 0xFFFFFFu) >> 1;
+    if (a < pc.hidden_size) hidden[a] = uint8_t(v & 3u);
+}
+
+void fill_pixel(State s, int x, int y) {
+    const uint bpp = s.ci_size == 3u ? 4u : s.ci_size == 2u ? 2u : 1u;
+    const uint a = s.ci_addr + uint(y) * s.ci_width * bpp;
+    if (s.ci_size == 3u) {
+        wr32(a + uint(x) * 4u, s.fill_color);
+    } else if (s.ci_size == 2u) {
+        const uint v = ((x & 1) != 0 ? s.fill_color : s.fill_color >> 16) & 0xFFFFu;
+        wr16(a + uint(x) * 2u, v);
+        hid_wr(a + uint(x) * 2u, (v & 1u) != 0u ? 3u : 0u);
+    } else {
+        wr8(a + uint(x), s.fill_color >> (24 - 8 * (x & 3)));
+    }
+}
+
+// Cobertura do pixel x no item (mesmas contas de Rdp::tri_row).
+uint coverage(Item r, State s, int x) {
+    if (x >= r.in_lo && x <= r.in_hi) return s.s0_only != 0u ? ((r.valid & 1u) != 0u ? 8u : 0u) : r.full;
+    if (s.s0_only != 0u) return ((r.valid & 1u) != 0u && (x << 16) >= r.left[0] && (x << 16) < r.right[0]) ? 8u : 0u;
+    uint cvg = 0u;
+    for (int i = 0; i < 4; ++i) {
+        if ((r.valid & (1u << i)) == 0u) continue;
+        for (int j = 0; j < 2; ++j) {
+            const int sx = (x << 16) + (kCvgX[i * 2 + j] << 13);
+            if (sx >= r.left[i] && sx < r.right[i]) ++cvg;
+        }
+    }
+    return cvg;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.nrows) return;
+    const int y = pc.y0 + int(row);
+    const uint first = rows[pc.row_base + row * 2u], count = rows[pc.row_base + row * 2u + 1u];
+    const int t = int(gl_LocalInvocationID.x);
+    for (uint k = 0u; k < count; ++k) {
+        const Item r = it[rows[first + k]];
+        const State s = st[r.state];
+        // Primeiro x desta thread dentro do item.
+        int x = r.x0 + ((t - r.x0) & 63);
+        for (; x <= r.x1; x += 64) {
+            if (coverage(r, s, x) == 0u) continue;
+            if (s.cycle == 3u) fill_pixel(s, x, y);
+        }
+    }
+}
