@@ -128,9 +128,11 @@ void Rdp::write_start(DpRegs& r, uint32_t v) {
 bool Rdp::write_end(DpRegs& r, uint32_t v) {
     r.end = v & 0xFFFFF8;
     if (s.start_pending) {
+        // Um comando pela metade continua no buffer do RDP: a troca de
+        // DP_START so muda de onde vem o resto (o microcodigo pode trocar de
+        // buffer no meio de um texrect).
         r.current = r.start;
         s.start_pending = 0;
-        s.cmd_len = 0;
         r.status &= ~0x400u;
     }
     if (r.status & 2) return false;  // congelado
