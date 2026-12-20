@@ -173,6 +173,7 @@ private:
     void ai_start_next();
     void ai_tick(uint32_t cycles);
     void ai_run(uint64_t cycles);
+    void ai_step(uint64_t cycles);
     void ai_flush();
     void joybus();       // escrita no PIF: comandos de boot e interpretacao do quadro joybus
     void joybus_run();   // leitura por DMA: executa o quadro interpretado
