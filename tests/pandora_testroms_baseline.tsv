@@ -141,7 +141,7 @@ n64/N64/RDP/32BPP/Triangle/Plot/FillTriangle/LeftMajorTriangle320x240/LeftMajorT
 n64/N64/RDP/32BPP/Triangle/Plot/FillTriangle/RightMajorTriangle320x240/RightMajorTriangle32BPP320X240.N64	6A93E720
 n64/N64/RDP/8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64	8761E6C5
 n64/N64/RDP/CombinerLongTailConstants/CombinerLongTailConstants.N64	ECDDD913
-n64/N64/RDP/CombinerOverflow/CombinerOverflow.N64	FBB9E297
+n64/N64/RDP/CombinerOverflow/CombinerOverflow.N64	3BB55E12
 n64/N64/RDP/LoadTLUT/LoadTLUT_b16_b4.N64	A637E107
 n64/N64/RDP/RDPTex0And1/RDPTex0And1.N64	F5FF3057
 n64/N64/RDPTest/CPU/RDPTestCPU.N64	8584B695
@@ -150,7 +150,7 @@ n64/N64/RDP/TextureCoordinates1b/TextureCoordinates1b.N64	E3D25699
 n64/N64/RDP/TextureCoordinates1/TextureCoordinates1.N64	7D8F2BD0
 n64/N64/RDP/TextureCoordinates2b/TextureCoordinates2b.N64	876F898F
 n64/N64/RDP/TextureCoordinates2/TextureCoordinates2.N64	62609707
-n64/N64/RDP/TextureCoordinates/TextureCoordinates.N64	3BBB762A
+n64/N64/RDP/TextureCoordinates/TextureCoordinates.N64	02A5DA41
 n64/N64/RDP/TexturesMaskShiftMirror/TexturesMaskCMShiftT0_1.N64	55F0E982
 n64/N64/RDP/TexturesMaskShiftMirror/TexturesMaskCMShiftT0_2.N64	6B0E8B38
 n64/N64/RDP/TexturesMaskShiftMirror/TexturesMaskCMShiftT1_1.N64	66458B35

@@ -609,8 +609,16 @@ Rdp::Color Rdp::texel(uint32_t tile, int32_t x, int32_t y, bool* alpha_bit) {
     uint32_t v = raw_texel(tl, x, y);
     const bool tlut = (s.other_modes >> 47) & 1;
     Color c{};
-    if (tlut && tl.size <= 1) {
-        const uint32_t idx = tl.size == 0 ? ((tl.palette << 4) | v) : v;
+    if (tlut) {
+        // Indice da TLUT: 4 bits com a paleta, 8 bits direto; em 16 e 32 bits o
+        // byte alto da meia palavra na metade baixa (sem paleta), e no YUV 16 o
+        // byte do texel.
+        uint32_t idx;
+        if (tl.size == 0) idx = (tl.palette << 4) | v;
+        else if (tl.size == 1) idx = v;
+        else if (tl.size == 2 && tl.format == 1) idx = s.tmem[((tl.tmem * 8 + uint32_t(y) * tl.line * 8 + uint32_t(x)) ^ ((y & 1) ? 4 : 0)) & 0x7FF];
+        else if (tl.size == 2) idx = v >> 8;
+        else idx = v >> 24;
         const uint32_t a = 0x800 + idx * 8;
         const uint32_t e = (uint32_t(s.tmem[a & 0xFFF]) << 8) | s.tmem[(a + 1) & 0xFFF];
         if (alpha_bit) *alpha_bit = e & 1;
@@ -684,8 +692,13 @@ Rdp::Color Rdp::sample_t(const RdpTile& tl, int32_t s105, int32_t t105) {
             const uint32_t a = ((base + uint32_t(wx) * 2) ^ swap) & 0x7FF;
             v = (uint32_t(tm[a]) << 24) | (uint32_t(tm[a + 1]) << 16) | (uint32_t(tm[a | 0x800]) << 8) | tm[(a + 1) | 0x800];
         }
-        if constexpr (Tl != 0 && Size <= 1) {
-            const uint32_t idx = Size == 0 ? ((tl.palette << 4) | v) : v;
+        if constexpr (Tl != 0) {  // indice como em texel()
+            uint32_t idx;
+            if constexpr (Size == 0) idx = (tl.palette << 4) | v;
+            else if constexpr (Size == 1) idx = v;
+            else if constexpr (Size == 2 && F == 1) idx = tm[((base + uint32_t(wx)) ^ swap) & 0x7FF];
+            else if constexpr (Size == 2) idx = v >> 8;
+            else idx = v >> 24;
             const uint32_t a = 0x800 + idx * 8;
             const uint32_t e = (uint32_t(tm[a & 0xFFF]) << 8) | tm[(a + 1) & 0xFFF];
             if constexpr (Tl == 2) {
@@ -729,7 +742,10 @@ Rdp::Color Rdp::sample_t(const RdpTile& tl, int32_t s105, int32_t t105) {
     const int32_t y0 = wrap(tl, y, true), y1 = wrap(tl, y + 1, true);
     const Color t0 = fetch(x0, y0), t1 = fetch(x1, y0), t2 = fetch(x0, y1), t3 = fetch(x1, y1);
     Color c;
-    if (fs + ft < 32) {
+    if (fs == 16 && ft == 16 && ((s.other_modes >> 44) & 1)) {  // mid_texel: no centro, a media dos quatro
+        auto avg = [&](int32_t Color::*m) { return t3.*m + ((((t1.*m + t2.*m) << 6) - (t3.*m << 7) + ((~(t3.*m) + t0.*m) << 6) + 0xC0) >> 8); };
+        c = {avg(&Color::r), avg(&Color::g), avg(&Color::b), avg(&Color::a)};
+    } else if (fs + ft < 32) {
         c.r = t0.r + ((fs * (t1.r - t0.r) + ft * (t2.r - t0.r) + 16) >> 5);
         c.g = t0.g + ((fs * (t1.g - t0.g) + ft * (t2.g - t0.g) + 16) >> 5);
         c.b = t0.b + ((fs * (t1.b - t0.b) + ft * (t2.b - t0.b) + 16) >> 5);
@@ -778,7 +794,7 @@ Rdp::Color Rdp::sample_conv(uint32_t tile, int32_t s105, int32_t t105, int cycle
     const bool convert = cycle && ((om >> 41) & 1);
     const bool filt = ((om >> 45) & 1) || ((om >> 47) & 1);
     const bool yuv = tl.format == 1;
-    const bool yuv16 = yuv && tl.size == 2;
+    const bool yuv16 = yuv && tl.size == 2 && !((om >> 47) & 1);  // com TLUT o texel vem da paleta (texel())
     auto kk = [&](int i) { return sext(s.k[i], 9) * 2 + 1; };
     auto conv = [&](const Color& base, const Color& uv) {
         return Color{(base.b + ((kk(0) * uv.g + 0x80) >> 8)) & 0x1FF, (base.b + ((kk(1) * uv.r + kk(2) * uv.g + 0x80) >> 8)) & 0x1FF,
@@ -1048,13 +1064,14 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     // Dither: o padrao da cor (0 quadrado magico, 1 Bayer, 2 ruido, 3 nenhum)
     // e o do alpha (0 o mesmo padrao, 1 o padrao invertido, 2 ruido, 3 nenhum);
     // com a cor em ruido ou nenhum, o padrao do alpha e o quadrado magico ou
-    // Bayer. Com os dois no quadrado magico o alpha nao recebe dither.
+    // Bayer. Com os dois no quadrado magico o alpha tambem recebe o padrao
+    // (capturas AlphaCoverage e AlphaCompare do PeterLemon).
     const uint32_t didx = (uint32_t(y) & 3) * 4 + (uint32_t(x) & 3);
     const bool pat_magic = (md.dither & 1) == 0;
     const uint32_t pat = pat_magic ? kMagic[didx] : kBayer[didx];
     int32_t adith;
     switch (md.alpha_dither) {
-    case 0: adith = md.dither == 0 ? 0 : int32_t(pat); break;
+    case 0: adith = int32_t(pat); break;
     case 1: adith = int32_t(~pat & 7); break;
     case 2: adith = int32_t(nz); break;
     default: adith = 0; break;
