@@ -181,6 +181,7 @@ private:
     void cop0_write(int reg, uint64_t v);
     void tick_count(uint32_t cycles);
     bool kernel_mode() const;
+    bool reverse_endian() const;
     bool mode64_kernel() const { return s.status & 0x80; }
 
     // FPU

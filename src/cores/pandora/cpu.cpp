@@ -370,10 +370,17 @@ void Cpu::cache_op(uint32_t op) {
     }
 }
 
+// Status.RE em modo usuario inverte a ordem dos bytes: o endereco fisico
+// troca de lado dentro da palavra dupla (byte ^ 7, meia ^ 6, palavra ^ 4).
+// BadVAddr continua com o endereco da instrucao.
+bool Cpu::reverse_endian() const { return (s.status & 0x02000016) == 0x02000010; }
+static uint32_t re_xor(int size) { return size == 1 ? 7 : size == 2 ? 6 : size == 4 ? 4 : 0; }
+
 bool Cpu::load(uint64_t vaddr, int size, uint64_t& out) {
     if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Load); return false; }
     uint32_t paddr;
     if (!translate(vaddr, Access::Load, paddr)) return false;
+    if (reverse_endian()) paddr ^= re_xor(size);
     dcache_access(vaddr, paddr, false);
     out = bus_.phys_read(paddr, size);
     return true;
@@ -383,6 +390,7 @@ bool Cpu::store(uint64_t vaddr, int size, uint64_t value) {
     if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Store); return false; }
     uint32_t paddr;
     if (!translate(vaddr, Access::Store, paddr)) return false;
+    if (reverse_endian()) paddr ^= re_xor(size);
     dcache_access(vaddr, paddr, true);
     bus_.phys_write(paddr, value, size);
     return true;
@@ -595,6 +603,7 @@ uint32_t Cpu::step() {
             cached_ = uint32_t(pc) < 0xA0000000u;
         }
         if (direct ? true : translate(s.pc, Access::Fetch, paddr)) {
+            if (!direct && reverse_endian()) paddr ^= 4;
             icache_fetch(pc, paddr);
             jctx_.pending = extra_;  // a busca ja passou: o barramento ve esse tempo
             uint32_t op;
@@ -666,7 +675,8 @@ uint32_t Cpu::run(uint32_t budget) {
                 mapped = true;
                 ok = !(s.status & 0x80) && pc == sext32(uint32_t(pc)) && tlb_lookup(pc, Access::Fetch, pa, false);
             }
-            if (ok && pa + 4 <= fast_ram_size_) {
+            // Fora do modo kernel (jogos nao usam) tudo fica com o interpretador.
+            if (ok && kernel_mode() && pa + 4 <= fast_ram_size_) {
                 // A interrupcao e conferida no comeco de cada bloco, como em step().
                 const bool irq = irq_intr_ ? (*irq_intr_ & *irq_mask_) != 0 : bus_.rcp_irq();
                 if (irq) s.cause |= 0x400;
@@ -704,7 +714,25 @@ void Cpu::branch(bool taken, uint64_t target, bool likely, bool link_ra) {
     }
 }
 
+// Instrucoes de 64 bits: fora do modo kernel, com o modo de 32 bits (UX ou
+// SX desligado), dao Reserved Instruction. DIV e DIVU nao entram.
+static bool is_op64(uint32_t op) {
+    const uint32_t p = op >> 26;
+    if (p == 0) {
+        const uint32_t f = op & 0x3F;
+        return f == 0x14 || f == 0x16 || f == 0x17 || (f >= 0x1C && f <= 0x1F) || (f >= 0x2C && f <= 0x2F) ||
+               f == 0x38 || f == 0x3A || f == 0x3B || f == 0x3C || f == 0x3E || f == 0x3F;
+    }
+    if (p == 0x10) return ((op >> 21) & 31) == 1 || ((op >> 21) & 31) == 5;  // DMFC0, DMTC0
+    return p == 0x18 || p == 0x19 || p == 0x1A || p == 0x1B || p == 0x2C || p == 0x2D || p == 0x34 || p == 0x37 ||
+           p == 0x3C || p == 0x3F;
+}
+
 void Cpu::execute(uint32_t op) {
+    if (!kernel_mode() && !(s.status & (((s.status >> 3) & 3) == 1 ? 0x40 : 0x20)) && is_op64(op)) {
+        exception(kRi);
+        return;
+    }
     const int rs = rs_of(op), rt = rt_of(op);
     const uint64_t a = s.gpr[rs], b = s.gpr[rt];
     const uint64_t target = s.pc + (simm(op) << 2);  // s.pc ja aponta o delay slot
@@ -750,12 +778,13 @@ void Cpu::execute(uint32_t op) {
         const uint64_t addr = a + simm(op);
         uint64_t d;
         if (!load(addr & ~7ull, 8, d)) return;
+        const uint32_t k = reverse_endian() ? 7 - uint32_t(addr & 7) : uint32_t(addr & 7);  // little-endian: espelhado
         if ((op >> 26) == 0x1A) {
-            const int sh = int(addr & 7) * 8;
+            const int sh = int(k) * 8;
             const uint64_t keep = sh ? (b & ((1ull << sh) - 1)) : 0;
             set_rd(rt, (d << sh) | keep);
         } else {
-            const int sh = int(7 - (addr & 7)) * 8;
+            const int sh = int(7 - k) * 8;
             const uint64_t keep = sh ? (b & ~(~0ull >> sh)) : 0;
             set_rd(rt, (d >> sh) | keep);
         }
@@ -766,13 +795,14 @@ void Cpu::execute(uint32_t op) {
     case 0x22: case 0x26: {  // LWL, LWR
         const uint64_t addr = a + simm(op);
         if (!load(addr & ~3ull, 4, v)) return;
+        const uint32_t k = reverse_endian() ? 3 - uint32_t(addr & 3) : uint32_t(addr & 3);  // little-endian: espelhado
         const uint32_t w = uint32_t(v), old = uint32_t(b);
         uint32_t r;
         if ((op >> 26) == 0x22) {
-            const int sh = int(addr & 3) * 8;
+            const int sh = int(k) * 8;
             r = (w << sh) | (sh ? (old & ((1u << sh) - 1)) : 0);
         } else {
-            const int sh = int(3 - (addr & 3)) * 8;
+            const int sh = int(3 - k) * 8;
             r = (w >> sh) | (sh ? (old & ~(0xFFFFFFFFu >> sh)) : 0);
             // Sem o byte de cima da palavra (deslocamento != 3) o LWR nao
             // estende o sinal: os 32 bits de cima do registrador ficam.
@@ -796,14 +826,17 @@ void Cpu::execute(uint32_t op) {
         // (nao o alinhado) em BadVAddr. A pagina e a mesma.
         if (!translate(addr, Access::Store, pa)) return;
         pa &= ~3u;
+        const bool re = reverse_endian();
+        if (re) pa ^= 4;
+        const uint32_t k = re ? 3 - uint32_t(addr & 3) : uint32_t(addr & 3);  // little-endian: espelhado
         dcache_access(addr & ~3ull, pa, true);
         const uint32_t m = uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
         uint32_t w;
         if ((op >> 26) == 0x2A) {
-            const int sh = int(addr & 3) * 8;
+            const int sh = int(k) * 8;
             w = (r32 >> sh) | (sh ? (m & ~(0xFFFFFFFFu >> sh)) : 0);
         } else {
-            const int sh = int(3 - (addr & 3)) * 8;
+            const int sh = int(3 - k) * 8;
             w = (r32 << sh) | (sh ? (m & ((1u << sh) - 1)) : 0);
         }
         bus_.phys_write(pa, w, 4);
@@ -815,14 +848,15 @@ void Cpu::execute(uint32_t op) {
         uint32_t pa;
         if (!translate(addr, Access::Store, pa)) return;  // como no SWL/SWR
         pa &= ~7u;
+        const uint32_t k = reverse_endian() ? 7 - uint32_t(addr & 7) : uint32_t(addr & 7);  // little-endian: espelhado
         dcache_access(addr & ~7ull, pa, true);
         const uint64_t m = bus_.phys_read(pa, 8);
         uint64_t w;
         if ((op >> 26) == 0x2C) {
-            const int sh = int(addr & 7) * 8;
+            const int sh = int(k) * 8;
             w = (b >> sh) | (sh ? (m & ~(~0ull >> sh)) : 0);
         } else {
-            const int sh = int(7 - (addr & 7)) * 8;
+            const int sh = int(7 - k) * 8;
             w = (b << sh) | (sh ? (m & ((1ull << sh) - 1)) : 0);
         }
         bus_.phys_write(pa, w, 8);
