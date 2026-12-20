@@ -173,19 +173,22 @@ void Cpu::exception(uint32_t code, uint32_t ce, bool tlb_refill, bool xtlb) {
     exc_taken_ = true;
 }
 
-void Cpu::address_error(uint64_t vaddr, Access acc) {
-    s.bad_vaddr = vaddr;
-    // O erro de endereco tambem grava o BadVPN2 em Context e XContext.
-    s.context = (s.context & ~0x7FFFF0ull) | ((vaddr >> 9) & 0x7FFFF0ull);
-    s.xcontext = (s.xcontext & ~0x1FFFFFFF0ull) | ((vaddr >> 9) & 0x7FFFFFF0ull) | ((vaddr >> 31) & 0x180000000ull);
-    exception(acc == Access::Store ? kAdes : kAdel);
-}
-
-void Cpu::tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb) {
+// Erro de endereco e excecao de TLB gravam o mesmo: BadVAddr, o BadVPN2 em
+// Context e XContext, e a regiao com o VPN2 em EntryHi (o ASID fica).
+void Cpu::fault_regs(uint64_t vaddr) {
     s.bad_vaddr = vaddr;
     s.context = (s.context & ~0x7FFFF0ull) | ((vaddr >> 9) & 0x7FFFF0ull);
     s.xcontext = (s.xcontext & ~0x1FFFFFFF0ull) | ((vaddr >> 9) & 0x7FFFFFF0ull) | ((vaddr >> 31) & 0x180000000ull);
     s.entry_hi = (vaddr & 0xC00000FFFFFFE000ull) | (s.entry_hi & 0xFF);
+}
+
+void Cpu::address_error(uint64_t vaddr, Access acc) {
+    fault_regs(vaddr);
+    exception(acc == Access::Store ? kAdes : kAdel);
+}
+
+void Cpu::tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb) {
+    fault_regs(vaddr);
     if (modified) exception(kMod);
     else exception(acc == Access::Store ? kTlbs : kTlbl, 0, miss, xtlb);
 }
@@ -266,6 +269,8 @@ bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
 }
 
 bool Cpu::debug_translate(uint64_t vaddr, uint32_t& paddr) {
+    // xkphys (64 bits): o endereco fisico sao os 32 bits de baixo.
+    if ((vaddr >> 62) == 2 && !(vaddr & 0x07FFFFFF00000000ull)) { paddr = uint32_t(vaddr); return true; }
     const uint32_t a = uint32_t(vaddr);
     if (a >= 0x80000000u && a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
     return tlb_lookup(vaddr, Access::Load, paddr, false);
@@ -419,7 +424,7 @@ uint64_t Cpu::cop0_read(int reg) const {
 void Cpu::cop0_write(int reg, uint64_t v) {
     s.latch = v;
     switch (reg) {
-    case 0: s.index = (s.index & 0x80000000u) | uint32_t(v & 0x3F); break;
+    case 0: s.index = uint32_t(v) & 0x8000003Fu; break;  // indice e o bit de falha do TLBP
     case 2: s.entry_lo0 = v & 0x3FFFFFFF; break;
     case 3: s.entry_lo1 = v & 0x3FFFFFFF; break;
     case 4: s.context = (s.context & 0x7FFFF0ull) | (v & ~0x7FFFFFull); break;
@@ -467,6 +472,7 @@ void Cpu::cop0(uint32_t op) {
     }
     switch (op & 0x3F) {
     case 0x01: {  // TLBR
+        if ((s.index & 63) >= 32) return;  // indice fora da TLB: nada
         const TlbEntry& e = s.tlb[s.index & 31];
         s.page_mask = e.page_mask;
         s.entry_hi = e.entry_hi & ~uint64_t(e.page_mask);
@@ -475,12 +481,18 @@ void Cpu::cop0(uint32_t op) {
         return;
     }
     case 0x02: case 0x06: {  // TLBWI, TLBWR
-        TlbEntry& e = s.tlb[((op & 0x3F) == 0x02 ? s.index : s.random) & 31];
-        e.page_mask = s.page_mask;
-        e.entry_hi = s.entry_hi & ~uint64_t(s.page_mask);
+        const uint32_t idx = ((op & 0x3F) == 0x02 ? s.index : s.random) & 63;
+        if (idx >= 32) return;
+        TlbEntry& e = s.tlb[idx];
+        // A mascara guarda um bit por par (o de cima), copiado para o de
+        // baixo; o PFN tem 20 bits; G vale para a entrada so com G0 e G1.
+        uint32_t pm = s.page_mask & (0xAAAu << 13);
+        pm |= pm >> 1;
+        e.page_mask = pm;
+        e.entry_hi = s.entry_hi & ~uint64_t(pm);
         e.global = uint8_t(s.entry_lo0 & s.entry_lo1 & 1);
-        e.lo0 = uint32_t(s.entry_lo0) & ~1u;
-        e.lo1 = uint32_t(s.entry_lo1) & ~1u;
+        e.lo0 = uint32_t(s.entry_lo0) & 0x03FFFFFEu;
+        e.lo1 = uint32_t(s.entry_lo1) & 0x03FFFFFEu;
         return;
     }
     case 0x08: {  // TLBP
@@ -601,8 +613,10 @@ uint32_t Cpu::step() {
         }
     }
     const uint32_t cycles = 1 + extra_;
-    if (s.random <= s.wired || s.random == 0) s.random = 31;
-    else --s.random;
+    // Contador de 6 bits que desce e volta a 31 ao chegar em Wired; com
+    // Wired acima de 31 ele passa de 0 para 63 antes disso.
+    if (s.random == s.wired || (s.wired <= 31 && s.random < s.wired)) s.random = 31;
+    else s.random = (s.random - 1) & 63;
     tick_count(cycles);
     s.cycles += cycles;
     jctx_.pending = 0;
@@ -615,18 +629,15 @@ void Cpu::advance(uint32_t instrs, uint32_t cycles) {
     instr_ += instrs;
     uint32_t n = instrs, r = s.random;
     const uint32_t w = s.wired;
-    if (n && (r <= w || r == 0)) {
+    if (n && (r == w || (w <= 31 && r < w))) {
         r = 31;
         --n;
     }
     if (n) {
-        if (w >= 31) {
-            r = 31;
-        } else {
-            // Random desce de 31 ate Wired e volta a 31: ciclo de 32 - Wired valores.
-            const uint32_t period = 32 - w, x = (31 - r) + n;
-            r = 31 - (x < period ? x : (period & (period - 1)) == 0 ? x & (period - 1) : x % period);
-        }
+        // A partir de 31 o contador passa por 32 - Wired valores (96 - Wired
+        // com Wired acima de 31, dando a volta de 0 para 63).
+        const uint32_t period = w <= 31 ? 32 - w : 96 - w, x = ((31 - r) & 63) + n;
+        r = (31 - (x < period ? x : (period & (period - 1)) == 0 ? x & (period - 1) : x % period)) & 63;
     }
     s.random = r;
     const uint32_t total = s.count_half + cycles;
@@ -763,6 +774,9 @@ void Cpu::execute(uint32_t op) {
         } else {
             const int sh = int(3 - (addr & 3)) * 8;
             r = (w >> sh) | (sh ? (old & ~(0xFFFFFFFFu >> sh)) : 0);
+            // Sem o byte de cima da palavra (deslocamento != 3) o LWR nao
+            // estende o sinal: os 32 bits de cima do registrador ficam.
+            if (sh) { set_rd(rt, (b & 0xFFFFFFFF00000000ull) | r); return; }
         }
         set_rd(rt, sext32(r));
         return;
@@ -778,7 +792,10 @@ void Cpu::execute(uint32_t op) {
     case 0x2A: case 0x2E: {  // SWL, SWR: le e grava a palavra alinhada
         const uint64_t addr = a + simm(op);
         uint32_t pa;
-        if (!translate(addr & ~3ull, Access::Store, pa)) return;
+        // O primeiro acesso e no endereco da instrucao: uma falha grava ele
+        // (nao o alinhado) em BadVAddr. A pagina e a mesma.
+        if (!translate(addr, Access::Store, pa)) return;
+        pa &= ~3u;
         dcache_access(addr & ~3ull, pa, true);
         const uint32_t m = uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
         uint32_t w;
@@ -796,7 +813,8 @@ void Cpu::execute(uint32_t op) {
     case 0x2C: case 0x2D: {  // SDL, SDR
         const uint64_t addr = a + simm(op);
         uint32_t pa;
-        if (!translate(addr & ~7ull, Access::Store, pa)) return;
+        if (!translate(addr, Access::Store, pa)) return;  // como no SWL/SWR
+        pa &= ~7u;
         dcache_access(addr & ~7ull, pa, true);
         const uint64_t m = bus_.phys_read(pa, 8);
         uint64_t w;

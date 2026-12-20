@@ -144,6 +144,7 @@ private:
     uint32_t flush_s(uint32_t r) const;
     uint64_t flush_d(uint64_t r) const;
     void tlb_exception(uint64_t vaddr, Access acc, bool miss, bool modified, bool xtlb);
+    void fault_regs(uint64_t vaddr);
     void address_error(uint64_t vaddr, Access acc);
     // Traduz; em erro toma a excecao e devolve false.
     bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
