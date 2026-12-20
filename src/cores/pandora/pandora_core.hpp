@@ -10,6 +10,7 @@
 #include "cpu.hpp"
 #include "rdp.hpp"
 #include "rsp.hpp"
+#include "save_db.hpp"
 
 namespace playtendo::pandora {
 
@@ -44,7 +45,10 @@ struct SpRegs {
     uint32_t dir = 0;                                     // DMA em curso: 1 RDRAM->SP, 2 SP->RDRAM
     uint32_t p_mem = 0, p_dram = 0, p_len = 0, p_dir = 0;  // DMA pendente (bit 3 do status)
 };
-struct DpRegs { uint32_t start = 0, end = 0, current = 0, status = 0x80, clock = 0, pad_ = 0; };
+struct DpRegs {
+    uint32_t start = 0, end = 0, current = 0, status = 0x80;
+    uint64_t clock_at = ~0ull;  // hora (meios ciclos da CPU) do ultimo clear do DPC_CLOCK; ~0: nunca
+};
 struct RiRegs { uint32_t r[8] = {}; };
 
 struct SysState {
@@ -79,7 +83,7 @@ public:
     bool serialize(std::span<uint8_t> buffer) const override;
     bool unserialize(std::span<const uint8_t> buffer) override;
 
-    std::span<uint8_t> battery_ram() override { return {eeprom_, eeprom_kbit_ == 16 ? 2048u : eeprom_kbit_ == 4 ? 512u : 0u}; }
+    std::span<uint8_t> battery_ram() override;
     const uint32_t* get_framebuffer(uint32_t& width, uint32_t& height) const override;
     std::span<const int16_t> get_audio_samples() const override { return audio_; }
 
@@ -108,6 +112,13 @@ public:
     static void format_controller_pak(std::span<uint8_t> pak);
     struct EepromStats { uint32_t ident = 0, reads = 0, writes = 0; };
     const EepromStats& eeprom_stats() const { return eep_stats_; }
+    // Memoria de save no barramento do PI (0x08000000): SRAM ou FlashRAM. O
+    // que vai para o disco (battery_ram) vem da tabela de jogos; sem chamar,
+    // a tabela decide ao carregar a ROM.
+    void set_cart_save(CartSave kind) { cart_forced_ = int(kind); cart_kind_ = kind; }
+    CartSave cart_save() const { return cart_kind_; }
+    struct CartStats { uint32_t sram_reads = 0, sram_writes = 0, flash_cmds = 0; };
+    const CartStats& cart_stats() const { return cart_stats_; }
     const CpuState& cpu_state() const { return cpu_.s; }
     uint64_t instructions() const { return cpu_.instructions(); }
     Cic cic() const { return cic_; }
@@ -139,6 +150,8 @@ private:
     uint32_t read_word(uint32_t paddr);
     void write_word(uint32_t paddr, uint32_t value, uint32_t mask);
     uint32_t cart_word(uint32_t paddr) const;
+    void cart_save_write(uint32_t paddr, uint32_t v);
+    void cart_save_dma_write(uint32_t cart, uint32_t dram, uint32_t len);
 
     void raise(uint32_t bit) { mi_.intr |= bit; }
     void clear(uint32_t bit) { mi_.intr &= ~bit; }
@@ -188,6 +201,21 @@ private:
     // da de 4 Kbit. Celulas apagadas leem 1.
     uint8_t eeprom_[2048];
     uint8_t mempak_[4][32768];
+    // Save do cartucho no PI. Responde como SRAM ate o jogo mandar um comando
+    // da FlashRAM (escrita da CPU em 0x08010000); dai em diante e FlashRAM.
+    // A SRAM de 256 Kbit ocupa 0x08000000..0x08007FFF; a de 768 Kbit (tres
+    // bancos) troca o banco nos bits 18 e 19 do endereco. A FlashRAM tem
+    // 1 Mbit em paginas de 128 bytes.
+    struct FlashState {
+        uint8_t mode = 0;      // FlashMode
+        uint8_t is_flash = 0;  // ja recebeu um comando
+        uint8_t pad[2] = {};
+        uint32_t offset = 0;   // pagina em bytes (comandos 0x4B e 0xA5)
+        uint64_t status = 0;
+        uint8_t page[128] = {};  // buffer da pagina a gravar
+    };
+    uint8_t cart_save_[0x20000];
+    FlashState flash_;
     bool pak_on_[4] = {};
     uint32_t rdram_regs_[256] = {};
     MiRegs mi_;
@@ -206,6 +234,9 @@ private:
     Region region_hint_ = Region::NTSC;  // da plataforma, para codigo de pais desconhecido
     uint32_t rdram_size_ = 8u << 20;
     int eeprom_kbit_ = 4, eeprom_forced_ = -1;
+    CartSave cart_kind_ = CartSave::None;
+    int cart_forced_ = -1;
+    CartStats cart_stats_;
     EepromStats eep_stats_;
     bool render_ = true;
     std::vector<uint32_t> frame_;
