@@ -127,6 +127,9 @@ public:
     void movsx16_r_mi(Reg r, Reg base, Reg index) { rex(false, r, index, base); byte(0x0F); byte(0xBF); mem_idx(r, base, index); }
     void cmp8_mi_imm(Reg base, Reg index, uint8_t imm) { rex(false, 0, index, base); byte(0x80); mem_idx(7, base, index); byte(imm); }
     void cmp8_mid_imm(Reg base, Reg index, int32_t d, uint8_t imm) { rex(false, 0, index, base); byte(0x80); mem_idx_d(7, base, index, d); byte(imm); }
+    // 32 bits com [base + index + disp32].
+    void alu_r_mid(Alu op, Reg r, Reg base, Reg index, int32_t d) { rex(false, r, index, base); byte(uint8_t(op * 8 + 3)); mem_idx_d(r, base, index, d); }
+    void mov_mid_imm(Reg base, Reg index, int32_t d, uint32_t imm) { rex(false, 0, index, base); byte(0xC7); mem_idx_d(0, base, index, d); u32(imm); }
     void cmp8_m_imm(Reg base, int32_t d, uint8_t imm) { rex(false, 0, 0, base); byte(0x80); mem(7, base, d); byte(imm); }
     void mov8_m_r(Reg base, int32_t d, Reg r) { rex(false, r, 0, base, r >= 4); byte(0x88); mem(r, base, d); }
     void movzx16_r_m(Reg r, Reg base, int32_t d) { rex(false, r, 0, base); byte(0x0F); byte(0xB7); mem(r, base, d); }

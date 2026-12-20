@@ -6,7 +6,7 @@ n64/N64/Compress/DCT/FastQuantizationBlockGFX/FastQuantizationBlockGFX.N64	DB831
 n64/N64/Compress/DCT/FastQuantizationMultiBlockGFX8BIT/FastQuantizationMultiBlockGFX8BIT.N64	ED489E3E
 n64/N64/Compress/DCT/QuantizationBlockGFX/QuantizationBlockGFX.N64	3DEE4EBF
 n64/N64/Compress/HUFFMAN/HUFFMANGFX/HUFFMANGFX.N64	2B716B31
-n64/N64/Compress/HUFFMAN/HUFFMANROMGFX/HUFFMANROMGFX.N64	2B716B31
+n64/N64/Compress/HUFFMAN/HUFFMANROMGFX/HUFFMANROMGFX.N64	8801D403
 n64/N64/Compress/LZ77/LZ77GFX/LZ77GFX.N64	2B716B31
 n64/N64/Compress/LZ77/LZ77ROMGFX/LZ77ROMGFX.N64	2B716B31
 n64/N64/CPUTest/CP0/COP0Cause/COP0Cause.N64	846BE48A
@@ -86,8 +86,8 @@ n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM_large_2.N64	FFEB00
 n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM_large_4.N64	674985D0
 n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM_large_6.N64	C30424A1
 n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM.N64	A66FE36E
-n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareDisabled.n64	D5BF0EA1
-n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareRegisters.n64	56539BA5
+n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareDisabled.n64	F9B7218E
+n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareRegisters.n64	5C608351
 n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay2.n64	831D7458
 n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay.n64	831D7458
 n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscall.n64	216F1BB1

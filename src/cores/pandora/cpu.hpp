@@ -51,6 +51,11 @@ struct CpuState {
     uint8_t branch = 0;            // a instrucao anterior foi desvio: a proxima e delay slot
     uint8_t count_half = 0;        // Count anda a cada 2 ciclos
     TlbEntry tlb[32];
+    // Caches (so as etiquetas, para o tempo: os dados ficam coerentes com a
+    // RDRAM). Etiqueta = endereco fisico & ~0xFFF | 1 quando valida.
+    uint32_t itag[512] = {};   // instrucoes: 16 KB, linhas de 32 bytes
+    uint32_t dtag[512] = {};   // dados: 8 KB, linhas de 16 bytes
+    uint32_t ddirty[512] = {}; // linha de dados escrita desde que entrou
 };
 static_assert(std::has_unique_object_representations_v<CpuState>);
 
@@ -114,6 +119,8 @@ public:
         irq_mask_ = mask;
     }
 
+    // O endereco virtual (ja mapeado pela TLB) usa cache? Para o JIT.
+    bool tlb_cached(uint64_t vaddr) const;
     // Leitura virtual sem efeito colateral (ferramentas); false se nao mapeia.
     bool debug_translate(uint64_t vaddr, uint32_t& paddr);
 
@@ -142,6 +149,20 @@ private:
     bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
     bool tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise);
 
+    // Tempo da memoria (ciclos da CPU, como no ares): acerto no cache de
+    // dados +1, falha +40 e mais 40 se a linha que sai estava suja; falha no
+    // cache de instrucoes +48; leitura sem cache de registro do RCP ou da PIF
+    // +20 e do cartucho +270; RDRAM sem cache nao custa a mais.
+    static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 40, kIcacheMiss = 48;
+    static uint32_t bus_cost(uint32_t paddr) {
+        if (paddr < 0x03F00000) return 0;
+        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 20;
+        return 270;
+    }
+    void dcache_access(uint64_t vaddr, uint32_t paddr, bool write);
+    void icache_fetch(uint64_t vaddr, uint32_t paddr);
+    void cache_op(uint32_t op);
+    bool cached_ = false;  // a ultima traducao caiu em regiao com cache
     bool load(uint64_t vaddr, int size, uint64_t& out);
     bool store(uint64_t vaddr, int size, uint64_t value);
 

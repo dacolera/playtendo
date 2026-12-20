@@ -212,6 +212,7 @@ bool Cpu::tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise) {
         }
         const uint64_t frame = (uint64_t((lo >> 6) & 0xFFFFF) << 12) & ~(half - 1);
         paddr = uint32_t(frame | (vaddr & (half - 1)));
+        cached_ = ((lo >> 3) & 7) != 2;
         return true;
     }
     if (raise) tlb_exception(vaddr, acc, true, false, xtlb);
@@ -233,7 +234,7 @@ bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
             address_error(vaddr, acc);
             return false;
         }
-        if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
+        if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; cached_ = a < 0xA0000000u; return true; }
         return tlb_lookup(vaddr, acc, paddr, true);
     }
     switch (vaddr >> 62) {
@@ -244,7 +245,7 @@ bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
         if ((kernel || super) && (vaddr & 0x3FFFFFFFFFFFFFFFull) < (1ull << 40)) return tlb_lookup(vaddr, acc, paddr, true);
         break;
     case 2:  // xkphys
-        if (kernel && !(vaddr & 0x07FFFFFF00000000ull)) { paddr = uint32_t(vaddr); return true; }
+        if (kernel && !(vaddr & 0x07FFFFFF00000000ull)) { paddr = uint32_t(vaddr); cached_ = ((vaddr >> 59) & 7) != 2; return true; }
         break;
     case 3:
         if (!kernel) {
@@ -254,7 +255,7 @@ bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
         }
         if (vaddr >= 0xFFFFFFFF80000000ull) {
             const uint32_t a = uint32_t(vaddr);
-            if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; return true; }
+            if (a < 0xC0000000u) { paddr = a & 0x1FFFFFFF; cached_ = a < 0xA0000000u; return true; }
             return tlb_lookup(vaddr, acc, paddr, true);
         }
         if (vaddr < 0xC00000FF80000000ull) return tlb_lookup(vaddr, acc, paddr, true);
@@ -270,10 +271,105 @@ bool Cpu::debug_translate(uint64_t vaddr, uint32_t& paddr) {
     return tlb_lookup(vaddr, Access::Load, paddr, false);
 }
 
+bool Cpu::tlb_cached(uint64_t vaddr) const {
+    const uint8_t asid = uint8_t(s.entry_hi);
+    for (const TlbEntry& e : s.tlb) {
+        const uint64_t mask = uint64_t(e.page_mask) | 0x1FFF;
+        const uint64_t cmp = 0xC00000FFFFFFE000ull & ~mask;
+        if ((e.entry_hi & cmp) != (vaddr & cmp)) continue;
+        if (!e.global && uint8_t(e.entry_hi) != asid) continue;
+        const uint32_t lo = (vaddr & ((mask + 1) >> 1)) ? e.lo1 : e.lo0;
+        return ((lo >> 3) & 7) != 2;
+    }
+    return true;
+}
+
+// Acesso de dados: com cache conta acerto ou falha (e a linha suja que sai);
+// sem cache, o custo do barramento.
+void Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
+    if (!cached_) {
+        if (!write) extra_ += bus_cost(paddr);
+        return;
+    }
+    const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
+    if (s.dtag[idx] != tag) {
+        if (s.dtag[idx] && s.ddirty[idx]) extra_ += kDcacheMiss;
+        s.dtag[idx] = tag;
+        s.ddirty[idx] = 0;
+        extra_ += kDcacheMiss;
+    }
+    extra_ += kDcacheHit;
+    if (write) s.ddirty[idx] = 1;
+}
+
+// Busca de instrucao: falha no cache enche a linha; sem cache, o barramento.
+void Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
+    if (!cached_) {
+        extra_ += bus_cost(paddr);
+        return;
+    }
+    const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
+    if (s.itag[idx] != tag) {
+        s.itag[idx] = tag;
+        extra_ += kIcacheMiss;
+    }
+}
+
+// CACHE: operacoes sobre as etiquetas (indice pelo endereco virtual, acerto
+// pelo fisico). TagLo: PTagLo nos bits 8 a 27, estado nos bits 6 e 7.
+void Cpu::cache_op(uint32_t op) {
+    const uint64_t vaddr = s.gpr[(op >> 21) & 31] + uint64_t(int64_t(int16_t(op & 0xFFFF)));
+    uint32_t paddr;
+    if (!translate(vaddr, Access::Load, paddr)) return;
+    const uint32_t ii = (uint32_t(vaddr) >> 5) & 0x1FF, di = (uint32_t(vaddr) >> 4) & 0x1FF;
+    const uint32_t tag = (paddr & ~0xFFFu) | 1;
+    auto tag_lo = [](uint32_t t, uint32_t state) { return ((t >> 12) << 8) | (state << 6); };
+    auto from_tag_lo = [&](uint32_t valid) { return valid ? (((s.tag_lo >> 8) & 0xFFFFF) << 12) | 1 : 0u; };
+    switch ((op >> 16) & 0x1F) {
+    case 0x00: s.itag[ii] = 0; break;                                             // I: Index_Invalidate
+    case 0x04: s.tag_lo = tag_lo(s.itag[ii], s.itag[ii] ? 2 : 0); break;          // I: Index_Load_Tag
+    case 0x08: s.itag[ii] = from_tag_lo(s.tag_lo & 0x80); break;                 // I: Index_Store_Tag
+    case 0x10: if (s.itag[ii] == tag) s.itag[ii] = 0; break;                     // I: Hit_Invalidate
+    case 0x14: s.itag[ii] = tag; extra_ += kIcacheMiss; break;                   // I: Fill
+    case 0x18: if (s.itag[ii] == tag) extra_ += kIcacheMiss; break;              // I: Hit_Write_Back
+    case 0x01:                                                                    // D: Index_Write_Back_Invalidate
+        if (s.dtag[di] && s.ddirty[di]) extra_ += kDcacheMiss;
+        s.dtag[di] = 0;
+        s.ddirty[di] = 0;
+        break;
+    case 0x05: s.tag_lo = tag_lo(s.dtag[di], (s.dtag[di] ? 2 : 0) | (s.ddirty[di] ? 1 : 0)); break;  // D: Index_Load_Tag
+    case 0x09:                                                                    // D: Index_Store_Tag
+        s.dtag[di] = from_tag_lo(s.tag_lo & 0x80);
+        s.ddirty[di] = (s.tag_lo >> 6) & 1;
+        break;
+    case 0x0D:                                                                    // D: Create_Dirty_Exclusive
+        if (s.dtag[di] != tag && s.dtag[di] && s.ddirty[di]) extra_ += kDcacheMiss;
+        s.dtag[di] = tag;
+        s.ddirty[di] = 1;
+        break;
+    case 0x11: if (s.dtag[di] == tag) { s.dtag[di] = 0; s.ddirty[di] = 0; } break;  // D: Hit_Invalidate
+    case 0x15:                                                                    // D: Hit_Write_Back_Invalidate
+        if (s.dtag[di] == tag) {
+            if (s.ddirty[di]) extra_ += kDcacheMiss;
+            s.dtag[di] = 0;
+            s.ddirty[di] = 0;
+        }
+        break;
+    case 0x19:                                                                    // D: Hit_Write_Back
+        if (s.dtag[di] == tag && s.ddirty[di]) {
+            extra_ += kDcacheMiss;
+            s.ddirty[di] = 0;
+        }
+        break;
+    default: break;
+    }
+}
+
 bool Cpu::load(uint64_t vaddr, int size, uint64_t& out) {
     if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Load); return false; }
     uint32_t paddr;
     if (!translate(vaddr, Access::Load, paddr)) return false;
+    dcache_access(vaddr, paddr, false);
     out = bus_.phys_read(paddr, size);
     return true;
 }
@@ -282,6 +378,7 @@ bool Cpu::store(uint64_t vaddr, int size, uint64_t value) {
     if (vaddr & uint64_t(size - 1)) { address_error(vaddr, Access::Store); return false; }
     uint32_t paddr;
     if (!translate(vaddr, Access::Store, paddr)) return false;
+    dcache_access(vaddr, paddr, true);
     bus_.phys_write(paddr, value, size);
     return true;
 }
@@ -348,11 +445,11 @@ void Cpu::cop0_write(int reg, uint64_t v) {
 }
 
 void Cpu::tick_count(uint32_t cycles) {
-    s.count_half = uint8_t(s.count_half + cycles);
-    while (s.count_half >= 2) {
-        s.count_half = uint8_t(s.count_half - 2);
-        if (++s.count == s.compare) s.cause |= 0x8000;  // IP7
-    }
+    // Em 32 bits: uma instrucao pode passar de 255 ciclos (leitura do cartucho).
+    const uint32_t total = s.count_half + cycles, inc = total / 2;
+    s.count_half = uint8_t(total & 1);
+    if (inc && uint32_t(s.compare - s.count - 1) < inc) s.cause |= 0x8000;  // IP7
+    s.count += inc;
 }
 
 void Cpu::cop0(uint32_t op) {
@@ -483,8 +580,11 @@ uint32_t Cpu::step() {
                             pc - 0xFFFFFFFF80000000ull < 0x40000000ull;
         if (direct) {
             paddr = uint32_t(pc) & 0x1FFFFFFF;
+            cached_ = uint32_t(pc) < 0xA0000000u;
         }
         if (direct ? true : translate(s.pc, Access::Fetch, paddr)) {
+            icache_fetch(pc, paddr);
+            jctx_.pending = extra_;  // a busca ja passou: o barramento ve esse tempo
             uint32_t op;
             if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000 && !rdp_ld_[paddr >> kRdpMarkShift]) {
                 const uint8_t* m = fast_ram_ + paddr;
@@ -505,6 +605,7 @@ uint32_t Cpu::step() {
     else --s.random;
     tick_count(cycles);
     s.cycles += cycles;
+    jctx_.pending = 0;
     return cycles;
 }
 
@@ -678,6 +779,7 @@ void Cpu::execute(uint32_t op) {
         const uint64_t addr = a + simm(op);
         uint32_t pa;
         if (!translate(addr & ~3ull, Access::Store, pa)) return;
+        dcache_access(addr & ~3ull, pa, true);
         const uint32_t m = uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
         uint32_t w;
         if ((op >> 26) == 0x2A) {
@@ -695,6 +797,7 @@ void Cpu::execute(uint32_t op) {
         const uint64_t addr = a + simm(op);
         uint32_t pa;
         if (!translate(addr & ~7ull, Access::Store, pa)) return;
+        dcache_access(addr & ~7ull, pa, true);
         const uint64_t m = bus_.phys_read(pa, 8);
         uint64_t w;
         if ((op >> 26) == 0x2C) {
@@ -707,7 +810,7 @@ void Cpu::execute(uint32_t op) {
         bus_.phys_write(pa, w, 8);
         return;
     }
-    case 0x2F: return;  // CACHE: caches ainda nao emuladas
+    case 0x2F: cache_op(op); return;  // CACHE
     case 0x30: {  // LL
         const uint64_t addr = a + simm(op);
         uint32_t pa;
