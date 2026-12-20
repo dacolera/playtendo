@@ -120,7 +120,8 @@ uint32_t Rdp::rand9() {
 // ---------------------------------------------------------------- lista de comandos
 
 void Rdp::write_start(DpRegs& r, uint32_t v) {
-    r.start = v & 0xFFFFF8;
+    // Com um inicio ainda pendente (start-valid) a escrita e ignorada.
+    if (!s.start_pending) r.start = v & 0xFFFFF8;
     s.start_pending = 1;
     r.status |= 0x400;
 }
