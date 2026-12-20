@@ -51,11 +51,15 @@ struct CpuState {
     uint8_t branch = 0;            // a instrucao anterior foi desvio: a proxima e delay slot
     uint8_t count_half = 0;        // Count anda a cada 2 ciclos
     TlbEntry tlb[32];
-    // Caches (so as etiquetas, para o tempo: os dados ficam coerentes com a
-    // RDRAM). Etiqueta = endereco fisico & ~0xFFF | 1 quando valida.
+    // Caches. Etiqueta = endereco fisico & ~0xFFF, | 1 quando valida. Os dados
+    // ficam na ordem da RDRAM (big-endian), na posicao do indice virtual: a
+    // linha i ocupa [i * tamanho, (i + 1) * tamanho), ou seja, o byte do
+    // endereco va esta em va & 0x1FFF (dados) ou va & 0x3FFF (instrucoes).
     uint32_t itag[512] = {};   // instrucoes: 16 KB, linhas de 32 bytes
     uint32_t dtag[512] = {};   // dados: 8 KB, linhas de 16 bytes
     uint32_t ddirty[512] = {}; // linha de dados escrita desde que entrou
+    uint8_t idata[16384] = {};
+    uint8_t ddata[8192] = {};
 };
 static_assert(std::has_unique_object_representations_v<CpuState>);
 
@@ -160,8 +164,12 @@ private:
         if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 20;
         return 270;
     }
-    void dcache_access(uint64_t vaddr, uint32_t paddr, bool write);
-    void icache_fetch(uint64_t vaddr, uint32_t paddr);
+    uint8_t* dcache_access(uint64_t vaddr, uint32_t paddr, bool write);
+    const uint8_t* icache_fetch(uint64_t vaddr, uint32_t paddr);
+    void dline_writeback(uint32_t idx);
+    void dline_fill(uint32_t idx, uint32_t paddr);
+    void iline_fill(uint32_t idx, uint32_t paddr);
+    uint8_t debug_peek(uint64_t vaddr);
     void cache_op(uint32_t op);
     bool cached_ = false;  // a ultima traducao caiu em regiao com cache
     bool load(uint64_t vaddr, int size, uint64_t& out);
