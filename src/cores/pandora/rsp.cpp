@@ -61,12 +61,11 @@ inline int clz32(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 } // namespace
 
 Rsp::Rsp(RspBus& bus) : bus_(bus), mem_(bus.sp_mem()) {
-    // Tabelas da ROM do divisor (n64brew, "RSP reciprocal"): mantissa m em
-    // [1, 2) e o valor guardado e ceil(2^17 / f(m)) - 1 sem o bit 16.
-    for (int i = 0; i < 512; ++i) {
-        const uint64_t d = 512 + uint64_t(i);
-        rcp_rom_[i] = uint16_t(((1ull << 26) + d - 1) / d - 1 - 0x10000);
-    }
+    // Tabelas da ROM do divisor (n64brew, "RSP reciprocal"), guardadas sem o
+    // bit 16 (implicito). Reciproca: (2^34 / (512 + i) + 1) >> 8, com a
+    // entrada 0 em 0xFFFF (conferida com o n64-systemtest, todas as entradas).
+    rcp_rom_[0] = 0xFFFF;
+    for (int i = 1; i < 512; ++i) rcp_rom_[i] = uint16_t((((1ull << 34) / (512 + uint64_t(i))) + 1) >> 8);
     for (int i = 0; i < 512; ++i) {
         // Raiz inversa: metade com expoente par usa 2*m. Menor n com
         // n^2 * m' >= 2^34, onde m' = (256 + frac) / 256 * s.
@@ -442,9 +441,9 @@ namespace {
 // Reciproco e raiz inversa do divisor do RSP. Negativos ate -32767 usam o
 // valor absoluto; abaixo disso, o complemento de um.
 template <bool kSqrt>
-uint32_t divide(int32_t data, bool dp, const uint16_t* rom) {
+uint32_t divide(int32_t data, bool /*dp*/, const uint16_t* rom) {
     if (data == 0) return 0x7FFFFFFF;
-    if (!dp && data == -32768) return 0xFFFF0000;
+    if (data == -32768) return 0xFFFF0000;  // tambem com 32 bits (VRCPL/VRSQL apos VRCPH)
     const uint32_t mask = uint32_t(data >> 31);
     uint32_t in = uint32_t(data) ^ mask;
     if (data > -32768) in -= mask;
@@ -755,7 +754,9 @@ void Rsp::vector_op_core(uint32_t op, int64_t* acc) {
         // VRCP, VRCPL, VRCPH, VMOV, VRSQ, VRSQL, VRSQH: um elemento de saida (de = vs)
         const int de = vs & 7;
         for (int i = 0; i < 8; ++i) set_acc_lo(acc[i], uint16_t(t[i]));
-        const uint16_t in = uint16_t(t[de]);
+        // VMOV pega a lane de com o broadcast de e; o divisor le o elemento
+        // e & 7 de vt direto (n64-systemtest, "register and element combinations").
+        const uint16_t in = fn == 0x33 ? uint16_t(t[de]) : s.vr[vt][e & 7];
         uint16_t res;
         switch (fn) {
         case 0x32: case 0x36:  // VRCPH, VRSQH
@@ -1057,7 +1058,7 @@ void Rsp::vector_op_fn(uint32_t op) {
         alignas(16) uint16_t tv[8];
         _mm_store_si128(reinterpret_cast<__m128i*>(tv), b);
         const int de = vs & 7;
-        const uint16_t in = tv[de];
+        const uint16_t in = fn == 0x33 ? tv[de] : s.vr[vt][e & 7];  // como no caminho escalar
         uint16_t res;
         switch (fn) {
         case 0x32: case 0x36:
