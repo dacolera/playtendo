@@ -263,7 +263,16 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     // Tamanho do bloco: para antes do que nao pode ser compilado.
     uint32_t len = 0;
     bool branch_end = false, cop0_block = false;
+    // Linha valida do cache de instrucoes com conteudo diferente da RDRAM (a
+    // RDRAM mudou e o cache nao foi invalidado): a CPU executa o que esta no
+    // cache, e isso fica com o interpretador.
+    auto stale = [&](uint64_t pc, uint32_t pa) {
+        const uint32_t ii = (uint32_t(pc) >> 5) & 0x1FF;
+        if (cpu_.s.itag[ii] != ((pa & ~0xFFFu) | 1)) return false;
+        return std::memcmp(cpu_.s.idata + ii * 32, ram + (pa & ~31u), 32) != 0;
+    };
     for (uint32_t pa = paddr0; len < kMaxBlock && pa + 4 <= page_end && pa + 4 <= ram_size; pa += 4) {
+        if ((pa == paddr0 || !(pa & 31)) && stale(pc0 + 4 * len, pa)) break;
         const uint32_t op = word(pa);
         if (is_cop0(op)) {
             // COP0 so no comeco do bloco: Count e Random ficam em dia.
@@ -279,6 +288,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
         if (is_branch(op) || is_cop1_branch(op)) {
             if (pa + 8 > page_end || pa + 8 > ram_size) break;
+            if (!((pa + 4) & 31) && stale(pc0 + 4 * (len + 1), pa + 4)) break;
             const uint32_t d = word(pa + 4);
             if (is_branch(d) || is_cop0(d) || is_cop1_branch(d)) break;
             const uint64_t dpc = pc0 + 4 * (len + 1);
@@ -343,6 +353,12 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.alu_m_imm(CMP, RBX, off, tag);
         e.jcc(E, hit);
         e.mov_m_imm(RBX, off, tag);
+        // A linha entra no cache: os 32 bytes da RDRAM (o bloco saiu dela).
+        const int32_t doff = int32_t(offsetof(CpuState, idata) + (uint32_t(pc) & 0x3FE0));
+        for (int32_t k = 0; k < 32; k += 8) {
+            e.mov64_r_m(RAX, R13, int32_t(pa & ~31u) + k);
+            e.mov64_m_r(RBX, doff + k, RAX);
+        }
         e.alu_r_imm(ADD, R14, Cpu::kIcacheMiss);
         e.alu_r_imm(SUB, RBP, Cpu::kIcacheMiss);
         if (br) {
@@ -598,7 +614,16 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
         e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
         e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
+        // Acerto: o dado esta no cache, em ddata + (va & 0x1FFF); em kseg0 os
+        // bits baixos do virtual e do fisico sao os mesmos.
+        Label done;
+        e.mov_r64_r64(R9, RBX);
+        e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
+        e.alu_r_imm(AND, RCX, 0x1FFF);
+        e.jmp(done);
         e.bind(uncached);
+        e.mov_r64_r64(R9, R13);
+        e.bind(done);
     };
     auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const uint32_t kind = op >> 26;
@@ -644,10 +669,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             else if (kind == 0x3D) fpr_d_load(RAX, rt);
             else ld(RAX, rt);
             switch (size) {
-            case 1: e.mov_mi_r8(R13, RCX, RAX); break;
-            case 2: e.rol16(RAX, 8); e.mov_mi_r16(R13, RCX, RAX); break;
-            case 4: e.bswap(RAX); e.mov_mi_r(R13, RCX, RAX); break;
-            default: e.bswap64(RAX); e.mov64_mi_r(R13, RCX, RAX); break;
+            case 1: e.mov_mi_r8(R9, RCX, RAX); break;
+            case 2: e.rol16(RAX, 8); e.mov_mi_r16(R9, RCX, RAX); break;
+            case 4: e.bswap(RAX); e.mov_mi_r(R9, RCX, RAX); break;
+            default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
             }
         } else {
             e.mov_r_r(RDX, RCX);
@@ -658,22 +683,22 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
         if (is_store) {
         } else if (kind == 0x31) {
-            e.mov_r_mi(RAX, R13, RCX);
+            e.mov_r_mi(RAX, R9, RCX);
             e.bswap(RAX);
             fpr_s_store(rt, RAX);
         } else if (kind == 0x35) {
-            e.mov64_r_mi(RAX, R13, RCX);
+            e.mov64_r_mi(RAX, R9, RCX);
             e.bswap64(RAX);
             fpr_d_store(rt, RAX);
         } else if (rt != 0) {
             switch (kind) {
-            case 0x20: e.movsx8_r_mi(RAX, R13, RCX); e.movsxd(RAX, RAX); break;
-            case 0x24: e.movzx8_r_mi(RAX, R13, RCX); break;
-            case 0x21: e.movzx16_r_mi(RAX, R13, RCX); e.rol16(RAX, 8); e.movsx16_r_r(RAX, RAX); e.movsxd(RAX, RAX); break;
-            case 0x25: e.movzx16_r_mi(RAX, R13, RCX); e.rol16(RAX, 8); e.movzx16_r_r(RAX, RAX); break;
-            case 0x23: e.mov_r_mi(RAX, R13, RCX); e.bswap(RAX); e.movsxd(RAX, RAX); break;
-            case 0x27: e.mov_r_mi(RAX, R13, RCX); e.bswap(RAX); break;
-            default: e.mov64_r_mi(RAX, R13, RCX); e.bswap64(RAX); break;
+            case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
+            case 0x24: e.movzx8_r_mi(RAX, R9, RCX); break;
+            case 0x21: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movsx16_r_r(RAX, RAX); e.movsxd(RAX, RAX); break;
+            case 0x25: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movzx16_r_r(RAX, RAX); break;
+            case 0x23: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); e.movsxd(RAX, RAX); break;
+            case 0x27: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); break;
+            default: e.mov64_r_mi(RAX, R9, RCX); e.bswap64(RAX); break;
             }
             st(rt, RAX);
         }

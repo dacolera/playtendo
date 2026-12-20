@@ -289,35 +289,94 @@ bool Cpu::tlb_cached(uint64_t vaddr) const {
     return true;
 }
 
-// Acesso de dados: com cache conta acerto ou falha (e a linha suja que sai);
-// sem cache, o custo do barramento.
-void Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
+static uint64_t rd_be(const uint8_t* p, int size) {
+    uint64_t v = 0;
+    for (int k = 0; k < size; ++k) v = (v << 8) | p[k];
+    return v;
+}
+static void wr_be(uint8_t* p, uint64_t v, int size) {
+    for (int k = size - 1; k >= 0; --k, v >>= 8) p[k] = uint8_t(v);
+}
+
+// Linha de dados suja volta para a RDRAM: o endereco vem da etiqueta (bits
+// 12 e acima) e do indice (bits 4 a 11).
+void Cpu::dline_writeback(uint32_t idx) {
+    const uint32_t pa = (s.dtag[idx] & ~0xFFFu) | ((idx << 4) & 0xFF0);
+    const uint8_t* d = s.ddata + idx * 16;
+    // Caminho curto na RDRAM (as mesmas guardas do JIT): copia e descarta
+    // os blocos compilados da linha.
+    if (fast_ram_ && !slow_mem_ && pa + 16 <= fast_ram_size_ && !rdp_st_[pa >> kRdpMarkShift] && !rdp_ld_[pa >> kRdpMarkShift]) {
+        std::memcpy(const_cast<uint8_t*>(fast_ram_) + pa, d, 16);  // como as escritas do JIT
+        invalidate_ram(pa, 16);
+        return;
+    }
+    bus_.phys_write(pa, rd_be(d, 8), 8);
+    bus_.phys_write(pa + 8, rd_be(d + 8, 8), 8);
+}
+void Cpu::dline_fill(uint32_t idx, uint32_t paddr) {
+    paddr &= ~15u;
+    if (fast_ram_ && paddr + 16 <= fast_ram_size_ && !rdp_ld_[paddr >> kRdpMarkShift]) {
+        std::memcpy(s.ddata + idx * 16, fast_ram_ + paddr, 16);
+        return;
+    }
+    wr_be(s.ddata + idx * 16, bus_.phys_read(paddr, 8), 8);
+    wr_be(s.ddata + idx * 16 + 8, bus_.phys_read(paddr + 8, 8), 8);
+}
+void Cpu::iline_fill(uint32_t idx, uint32_t paddr) {
+    paddr &= ~31u;
+    if (fast_ram_ && paddr + 32 <= fast_ram_size_ && !rdp_ld_[paddr >> kRdpMarkShift]) {
+        std::memcpy(s.idata + idx * 32, fast_ram_ + paddr, 32);
+        return;
+    }
+    for (uint32_t k = 0; k < 32; k += 8) wr_be(s.idata + idx * 32 + k, bus_.phys_read(paddr + k, 8), 8);
+}
+
+// Acesso de dados: com cache conta acerto ou falha, enche a linha (a suja que
+// sai volta antes para a RDRAM) e devolve onde o dado esta no cache; sem
+// cache, o custo do barramento e nullptr (o acesso vai a RDRAM).
+uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     if (!cached_) {
         if (!write) extra_ += bus_cost(paddr);
-        return;
+        return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
-        if ((s.dtag[idx] & 1) && s.ddirty[idx]) extra_ += kDcacheMiss;
+        if ((s.dtag[idx] & 1) && s.ddirty[idx]) {
+            extra_ += kDcacheMiss;
+            dline_writeback(idx);
+        }
+        dline_fill(idx, paddr);
         s.dtag[idx] = tag;
         s.ddirty[idx] = 0;
         extra_ += kDcacheMiss;
     }
     extra_ += kDcacheHit;
     if (write) s.ddirty[idx] = 1;
+    return s.ddata + idx * 16 + (paddr & 15);
 }
 
-// Busca de instrucao: falha no cache enche a linha; sem cache, o barramento.
-void Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
+// Busca de instrucao: falha no cache enche a linha; sem cache, o barramento
+// e nullptr.
+const uint8_t* Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
     if (!cached_) {
         extra_ += bus_cost(paddr);
-        return;
+        return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.itag[idx] != tag) {
+        iline_fill(idx, paddr);
         s.itag[idx] = tag;
         extra_ += kIcacheMiss;
     }
+    return s.idata + idx * 32 + (paddr & 31);
+}
+
+// Leitura de depuracao (XLOG) de kseg0/kseg1: em kseg0, uma linha valida do
+// cache de dados que contem o endereco vale mais que a RDRAM.
+uint8_t Cpu::debug_peek(uint64_t vaddr) {
+    const uint32_t pa = uint32_t(vaddr) & 0x1FFFFFFF, idx = (uint32_t(vaddr) >> 4) & 0x1FF;
+    if (uint32_t(vaddr) < 0xA0000000u && s.dtag[idx] == ((pa & ~0xFFFu) | 1)) return s.ddata[idx * 16 + (pa & 15)];
+    return uint8_t(bus_.phys_read(pa, 1));
 }
 
 // CACHE: operacoes sobre as etiquetas (indice pelo endereco virtual, acerto
@@ -331,15 +390,35 @@ void Cpu::cache_op(uint32_t op) {
     const uint32_t tag = (paddr & ~0xFFFu) | 1;
     auto tag_lo = [](uint32_t t, uint32_t state) { return ((t >> 12) << 8) | (state << 6); };
     auto from_tag_lo = [&](uint32_t valid) { return (((s.tag_lo >> 8) & 0xFFFFF) << 12) | (valid ? 1u : 0u); };
+    // Linha de instrucoes: o JIT compila da RDRAM so quando o cache concorda
+    // com ela (ver CpuJit::compile); mudar a linha descarta os blocos dela.
+    const uint32_t iold = (s.itag[ii] & ~0xFFFu) | ((ii << 5) & 0xFE0);
+    auto ijit = [&] {
+        invalidate_ram(iold, 32);
+        invalidate_ram((s.itag[ii] & ~0xFFFu) | ((ii << 5) & 0xFE0), 32);
+    };
     switch ((op >> 16) & 0x1F) {
-    case 0x00: s.itag[ii] &= ~1u; break;                                          // I: Index_Invalidate
+    case 0x00: s.itag[ii] &= ~1u; ijit(); break;                                  // I: Index_Invalidate
     case 0x04: s.tag_lo = tag_lo(s.itag[ii], (s.itag[ii] & 1) ? 2 : 0); break;    // I: Index_Load_Tag
-    case 0x08: s.itag[ii] = from_tag_lo(s.tag_lo & 0x80); break;                 // I: Index_Store_Tag
-    case 0x10: if (s.itag[ii] == tag) s.itag[ii] &= ~1u; break;                  // I: Hit_Invalidate
-    case 0x14: s.itag[ii] = tag; extra_ += kIcacheMiss; break;                   // I: Fill
-    case 0x18: if (s.itag[ii] == tag) extra_ += kIcacheMiss; break;              // I: Hit_Write_Back
+    case 0x08: s.itag[ii] = from_tag_lo(s.tag_lo & 0x80); ijit(); break;         // I: Index_Store_Tag
+    case 0x10: if (s.itag[ii] == tag) { s.itag[ii] &= ~1u; ijit(); } break;      // I: Hit_Invalidate
+    case 0x14:                                                                    // I: Fill
+        iline_fill(ii, paddr);
+        s.itag[ii] = tag;
+        extra_ += kIcacheMiss;
+        ijit();
+        break;
+    case 0x18:                                                                    // I: Hit_Write_Back
+        if (s.itag[ii] == tag) {
+            extra_ += kIcacheMiss;
+            for (uint32_t k = 0; k < 32; k += 8) bus_.phys_write((paddr & ~31u) + k, rd_be(s.idata + ii * 32 + k, 8), 8);
+        }
+        break;
     case 0x01:                                                                    // D: Index_Write_Back_Invalidate
-        if ((s.dtag[di] & 1) && s.ddirty[di]) extra_ += kDcacheMiss;
+        if ((s.dtag[di] & 1) && s.ddirty[di]) {
+            extra_ += kDcacheMiss;
+            dline_writeback(di);
+        }
         s.dtag[di] &= ~1u;
         s.ddirty[di] = 0;
         break;
@@ -349,14 +428,20 @@ void Cpu::cache_op(uint32_t op) {
         s.ddirty[di] = (s.tag_lo >> 6) & 1;
         break;
     case 0x0D:                                                                    // D: Create_Dirty_Exclusive
-        if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) extra_ += kDcacheMiss;
+        if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) {
+            extra_ += kDcacheMiss;
+            dline_writeback(di);
+        }
         s.dtag[di] = tag;
         s.ddirty[di] = 1;
         break;
     case 0x11: if (s.dtag[di] == tag) { s.dtag[di] &= ~1u; s.ddirty[di] = 0; } break;  // D: Hit_Invalidate
     case 0x15:                                                                    // D: Hit_Write_Back_Invalidate
         if (s.dtag[di] == tag) {
-            if (s.ddirty[di]) extra_ += kDcacheMiss;
+            if (s.ddirty[di]) {
+                extra_ += kDcacheMiss;
+                dline_writeback(di);
+            }
             s.dtag[di] &= ~1u;
             s.ddirty[di] = 0;
         }
@@ -364,6 +449,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x19:                                                                    // D: Hit_Write_Back
         if (s.dtag[di] == tag && s.ddirty[di]) {
             extra_ += kDcacheMiss;
+            dline_writeback(di);
             s.ddirty[di] = 0;
         }
         break;
@@ -382,8 +468,8 @@ bool Cpu::load(uint64_t vaddr, int size, uint64_t& out) {
     uint32_t paddr;
     if (!translate(vaddr, Access::Load, paddr)) return false;
     if (reverse_endian()) paddr ^= re_xor(size);
-    dcache_access(vaddr, paddr, false);
-    out = bus_.phys_read(paddr, size);
+    const uint8_t* c = dcache_access(vaddr, paddr, false);
+    out = c ? rd_be(c, size) : bus_.phys_read(paddr, size);
     return true;
 }
 
@@ -392,8 +478,8 @@ bool Cpu::store(uint64_t vaddr, int size, uint64_t value) {
     uint32_t paddr;
     if (!translate(vaddr, Access::Store, paddr)) return false;
     if (reverse_endian()) paddr ^= re_xor(size);
-    dcache_access(vaddr, paddr, true);
-    bus_.phys_write(paddr, value, size);
+    if (uint8_t* c = dcache_access(vaddr, paddr, true)) wr_be(c, value, size);
+    else bus_.phys_write(paddr, value, size);
     return true;
 }
 
@@ -552,7 +638,7 @@ void Cpu::emux(uint32_t op) {
         for (uint64_t i = 0; i < len; ++i, ++va) {
             // So KSEG0 e KSEG1, de mapeamento direto.
             if ((va & 0xFFFFFFFFC0000000ull) != 0xFFFFFFFF80000000ull) break;
-            const char ch = char(bus_.phys_read(uint32_t(va) & 0x1FFFFFFF, 1));
+            const char ch = char(debug_peek(va));
             if (code == 0 && ch == 0) break;
             buf[n++] = ch;
             if (n == sizeof buf) { debug_log_(debug_ctx_, buf, n); n = 0; }
@@ -605,10 +691,12 @@ uint32_t Cpu::step() {
         }
         if (direct ? true : translate(s.pc, Access::Fetch, paddr)) {
             if (!direct && reverse_endian()) paddr ^= 4;
-            icache_fetch(pc, paddr);
+            const uint8_t* ic = icache_fetch(pc, paddr);
             jctx_.pending = extra_;  // a busca ja passou: o barramento ve esse tempo
             uint32_t op;
-            if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000 && !rdp_ld_[paddr >> kRdpMarkShift]) {
+            if (ic) {
+                op = (uint32_t(ic[0]) << 24) | (uint32_t(ic[1]) << 16) | (uint32_t(ic[2]) << 8) | ic[3];
+            } else if (direct && fast_ram_ && paddr + 4 <= fast_ram_size_ && paddr < 0x03F00000 && !rdp_ld_[paddr >> kRdpMarkShift]) {
                 const uint8_t* m = fast_ram_ + paddr;
                 op = (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
             } else {
@@ -830,8 +918,8 @@ void Cpu::execute(uint32_t op) {
         const bool re = reverse_endian();
         if (re) pa ^= 4;
         const uint32_t k = re ? 3 - uint32_t(addr & 3) : uint32_t(addr & 3);  // little-endian: espelhado
-        dcache_access(addr & ~3ull, pa, true);
-        const uint32_t m = uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
+        uint8_t* c = dcache_access(addr & ~3ull, pa, true);
+        const uint32_t m = c ? uint32_t(rd_be(c, 4)) : uint32_t(bus_.phys_read(pa, 4)), r32 = uint32_t(b);
         uint32_t w;
         if ((op >> 26) == 0x2A) {
             const int sh = int(k) * 8;
@@ -840,7 +928,8 @@ void Cpu::execute(uint32_t op) {
             const int sh = int(3 - k) * 8;
             w = (r32 << sh) | (sh ? (m & ((1u << sh) - 1)) : 0);
         }
-        bus_.phys_write(pa, w, 4);
+        if (c) wr_be(c, w, 4);
+        else bus_.phys_write(pa, w, 4);
         return;
     }
     case 0x2B: store(a + simm(op), 4, uint32_t(b)); return;
@@ -850,8 +939,8 @@ void Cpu::execute(uint32_t op) {
         if (!translate(addr, Access::Store, pa)) return;  // como no SWL/SWR
         pa &= ~7u;
         const uint32_t k = reverse_endian() ? 7 - uint32_t(addr & 7) : uint32_t(addr & 7);  // little-endian: espelhado
-        dcache_access(addr & ~7ull, pa, true);
-        const uint64_t m = bus_.phys_read(pa, 8);
+        uint8_t* c = dcache_access(addr & ~7ull, pa, true);
+        const uint64_t m = c ? rd_be(c, 8) : bus_.phys_read(pa, 8);
         uint64_t w;
         if ((op >> 26) == 0x2C) {
             const int sh = int(k) * 8;
@@ -860,7 +949,8 @@ void Cpu::execute(uint32_t op) {
             const int sh = int(7 - k) * 8;
             w = (b << sh) | (sh ? (m & ((1ull << sh) - 1)) : 0);
         }
-        bus_.phys_write(pa, w, 8);
+        if (c) wr_be(c, w, 8);
+        else bus_.phys_write(pa, w, 8);
         return;
     }
     case 0x2F: cache_op(op); return;  // CACHE
