@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 #include "cores/pandora/cpu_jit.hpp"
 
@@ -125,6 +126,14 @@ public:
 
     // O endereco virtual (ja mapeado pela TLB) usa cache? Para o JIT.
     bool tlb_cached(uint64_t vaddr) const;
+    // Copia da TLB para o JIT, uma entrada por pagina de 4 KB de kuseg (os
+    // primeiros 2 GB, que traduzem igual em qualquer modo e largura): fisico
+    // da pagina | 1 (valida, com cache, abaixo de 512 MB) | 2 (gravavel), ou 0
+    // quando o acesso tem de ir pelo interpretador (falha, invalida, sem cache).
+    // Refeita a cada escrita na TLB, troca de ASID e restauracao do estado.
+    static constexpr uint32_t kVtlbPages = 1u << 19;
+    const uint32_t* vtlb() const { return vtlb_.get(); }
+    void vtlb_rebuild();
     // Leitura virtual sem efeito colateral (ferramentas); false se nao mapeia.
     bool debug_translate(uint64_t vaddr, uint32_t& paddr);
 
@@ -213,6 +222,8 @@ private:
     uint64_t trace_from_ = 0, trace_count_ = 0;
     uint8_t rdp_ld_[kRdpMarks] = {};
     uint8_t rdp_st_[kRdpMarks] = {};
+    std::unique_ptr<uint32_t[]> vtlb_ = std::make_unique<uint32_t[]>(kVtlbPages);
+    std::vector<uint32_t> vtlb_used_;  // paginas com entrada, para limpar rapido
     const uint8_t* fast_ram_ = nullptr;
     uint32_t fast_ram_size_ = 0;
     const uint32_t* irq_intr_ = nullptr;

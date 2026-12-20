@@ -130,6 +130,37 @@ void Cpu::new_frame() {
 
 void Cpu::jit_flush() {
     if (jit_) jit_->flush();
+    vtlb_rebuild();
+}
+
+// Do indice 31 para o 0: com mais de uma entrada casando vale a de menor
+// indice, como em tlb_lookup (inclusive uma invalida, que manda para o
+// interpretador).
+void Cpu::vtlb_rebuild() {
+    for (uint32_t pg : vtlb_used_) vtlb_[pg] = 0;
+    vtlb_used_.clear();
+    const uint8_t asid = uint8_t(s.entry_hi);
+    for (int i = 31; i >= 0; --i) {
+        const TlbEntry& e = s.tlb[i];
+        if (!e.global && uint8_t(e.entry_hi) != asid) continue;
+        const uint64_t mask = uint64_t(e.page_mask) | 0x1FFF;
+        const uint64_t base = e.entry_hi & 0xC00000FFFFFFE000ull & ~mask;
+        if (base >= 0x80000000ull) continue;
+        const uint64_t half = (mask + 1) >> 1;
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint64_t va = base + h * half;
+            if (va >= 0x80000000ull) break;
+            const uint32_t lo = h ? e.lo1 : e.lo0;
+            const uint64_t frame = (uint64_t((lo >> 6) & 0xFFFFF) << 12) & ~(half - 1);
+            const bool ok = (lo & 2) && ((lo >> 3) & 7) != 2 && frame + half <= 0x20000000ull;
+            const uint32_t flags = ok ? 1u | ((lo & 4) ? 2u : 0u) : 0u;
+            for (uint64_t off = 0; off < half; off += 4096) {
+                const uint32_t pg = uint32_t((va + off) >> 12);
+                vtlb_[pg] = flags ? uint32_t(frame + off) | flags : 0;
+                vtlb_used_.push_back(pg);
+            }
+        }
+    }
 }
 
 void Cpu::power_on() {
@@ -150,6 +181,7 @@ void Cpu::power_on() {
     s.pc = 0xFFFFFFFFBFC00000ull;
     s.npc = s.pc + 4;
     instr_ = 0;
+    vtlb_rebuild();
 }
 
 bool Cpu::kernel_mode() const { return (s.status & 6) || ((s.status >> 3) & 3) == 0; }
@@ -527,7 +559,12 @@ void Cpu::cop0_write(int reg, uint64_t v) {
     case 6: s.wired = uint32_t(v) & 0x3F; s.random = 31; break;
     case 8: break;
     case 9: s.count = uint32_t(v); s.count_half = 0; break;
-    case 10: s.entry_hi = v & 0xC00000FFFFFFE0FFull; break;
+    case 10: {
+        const uint8_t asid = uint8_t(s.entry_hi);
+        s.entry_hi = v & 0xC00000FFFFFFE0FFull;
+        if (uint8_t(s.entry_hi) != asid) vtlb_rebuild();
+        break;
+    }
     case 11: s.compare = uint32_t(v); s.cause &= ~0x8000u; break;
     case 12: s.status = uint32_t(v) & 0xFF57FFFF; break;
     case 13: s.cause = (s.cause & ~0x300u) | (uint32_t(v) & 0x300); break;
@@ -588,6 +625,7 @@ void Cpu::cop0(uint32_t op) {
         e.global = uint8_t(s.entry_lo0 & s.entry_lo1 & 1);
         e.lo0 = uint32_t(s.entry_lo0) & 0x03FFFFFEu;
         e.lo1 = uint32_t(s.entry_lo1) & 0x03FFFFFEu;
+        vtlb_rebuild();
         return;
     }
     case 0x08: {  // TLBP

@@ -101,6 +101,8 @@ CpuJit::~CpuJit() {
         delete[] t;
         t = nullptr;
     }
+    for (uint32_t v : mused_) delete mtbl_[v];
+    delete[] mtbl_;
     if (code_) jit::exec_release(code_, code_cap_);
 }
 
@@ -130,10 +132,11 @@ void CpuJit::build_trampoline() {
     e.movsxd(RDX, RAX);
     e.cmp64_r_r(RDX, RAX);
     e.jcc(NE, fail);
+    Label mapped_disp;
     e.mov_r_r(RCX, RAX);
     e.alu_r_imm(SUB, RCX, 0x80000000u);
     e.alu_r_imm(CMP, RCX, 0x40000000u);
-    e.jcc(AE, fail);
+    e.jcc(AE, mapped_disp);
     e.mov_r_r(RDX, RAX);
     e.alu_r_imm(AND, RDX, 3);
     e.jcc(NE, fail);
@@ -150,6 +153,32 @@ void CpuJit::build_trampoline() {
     e.mov64_r_mis(R8, R8, RDX, 3);
     e.test64_r_r(R8, R8);
     e.jcc(E, fail);
+    e.alu_r_imm(AND, RCX, 0xFFC);
+    e.mov64_r_mis(R8, R8, RCX, 1);
+    e.test64_r_r(R8, R8);
+    e.jcc(E, fail);
+    e.jmp_r(R8);
+    // kuseg: pagina virtual em mtbl_ com a etiqueta igual a traducao atual.
+    e.bind(mapped_disp);
+    e.test_r_r(RAX, RAX);
+    e.jcc(S, fail);              // kseg2/kseg3
+    e.test_r_imm(RAX, 3);
+    e.jcc(NE, fail);
+    if (!mtbl_) mtbl_ = new MPage*[Cpu::kVtlbPages]();
+    e.mov_r_r(RDX, RAX);
+    e.shift_imm(SHR, RDX, 12);
+    e.mov_r64_imm(R8, uint64_t(mtbl_));
+    e.mov64_r_mis(R8, R8, RDX, 3);
+    e.test64_r_r(R8, R8);
+    e.jcc(E, fail);
+    e.mov_r_r(RCX, RDX);
+    e.shift_imm(SHL, RCX, 2);
+    e.mov_r64_imm(R9, uint64_t(reinterpret_cast<uintptr_t>(cpu_.vtlb())));
+    e.mov_r_mi(RCX, R9, RCX);
+    e.alu_r_imm(AND, RCX, ~2u);
+    e.alu_r_m(CMP, RCX, R8, kMPageTag);
+    e.jcc(NE, fail);
+    e.mov_r_r(RCX, RAX);
     e.alu_r_imm(AND, RCX, 0xFFC);
     e.mov64_r_mis(R8, R8, RCX, 1);
     e.test64_r_r(R8, R8);
@@ -182,6 +211,11 @@ void CpuJit::flush() {
     }
     std::memset(code_line_, 0, sizeof code_line_);
     mapped_.clear();
+    for (uint32_t v : mused_) {
+        delete mtbl_[v];
+        mtbl_[v] = nullptr;
+    }
+    mused_.clear();
     code_used_ = tramp_end_;
 }
 
@@ -196,14 +230,38 @@ void CpuJit::invalidate_line(uint32_t line) {
     const uint32_t from = std::max(lo - std::min(lo, 4 * kMaxBlock), page << 12);
     for (uint32_t k : {page, kPages + page})
         if (tbl_[k]) std::fill(tbl_[k] + ((from & 0xFFF) >> 2), tbl_[k] + (((hi - 1) & 0xFFF) >> 2) + 1, nullptr);
+    for (uint32_t v : mused_) {
+        MPage* m = mtbl_[v];
+        if ((m->tag >> 12) == page) std::fill(m->cell + ((from & 0xFFF) >> 2), m->cell + (((hi - 1) & 0xFFF) >> 2) + 1, nullptr);
+    }
     code_line_[line] = 0;
     ++page_gen_[page];  // blocos de codigo mapeado: a pagina inteira
     cpu_.jctx_.exit = 1;  // o bloco atual pode ter acabado de mudar
 }
 
+CpuJit::MPage* CpuJit::mpage(uint32_t vpage) {
+    if (!mtbl_) mtbl_ = new MPage*[Cpu::kVtlbPages]();
+    MPage*& m = mtbl_[vpage];
+    if (!m) {
+        m = new MPage{};
+        mused_.push_back(vpage);
+    }
+    return m;
+}
+
 const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped) {
     const uint32_t page = paddr >> 12;
-    if (mapped) {
+    const bool kuseg = mapped && pc < 0x80000000ull;
+    MPage* mp = nullptr;
+    if (kuseg) {
+        mp = mpage(uint32_t(pc >> 12));
+        const uint32_t tag = (paddr & ~0xFFFu) | (cpu_.tlb_cached(pc) ? 1u : 4u);
+        if (mp->tag != tag) {
+            std::fill(std::begin(mp->cell), std::end(mp->cell), nullptr);
+            mp->tag = tag;
+        }
+        if (const uint8_t* b = mp->cell[(pc & 0xFFF) >> 2]) return b;
+    } else if (mapped) {
         auto it = mapped_.find(pc);
         if (it != mapped_.end() && it->second.paddr == paddr && it->second.gen == page_gen_[page]) return it->second.body;
     } else {
@@ -220,7 +278,11 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped)
         body = compile(pc, paddr);
         if (!body) return nullptr;
     }
-    if (mapped) {
+    if (kuseg) {
+        mp = mpage(uint32_t(pc >> 12));  // o flush acima pode ter liberado
+        if (!mp->tag) mp->tag = (paddr & ~0xFFFu) | (cpu_.tlb_cached(pc) ? 1u : 4u);
+        mp->cell[(pc & 0xFFF) >> 2] = body;
+    } else if (mapped) {
         mapped_[pc] = Mapped{body, paddr, page_gen_[page]};
     } else {
         const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
@@ -398,6 +460,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     std::deque<Label> cold_labels;
     struct Cold { Label* slow; Label* back; uint32_t op, i; uint64_t pc; bool delay; };
     std::vector<Cold> colds;
+    // Acesso a kuseg pela copia da TLB (Cpu::vtlb), fora da linha: rcx = fisico
+    // e volta para o caminho de kseg0; sem entrada, para o lento.
+    struct MappedPath { Label* entry; Label* back; Label* slow; bool store; };
+    std::vector<MappedPath> mapped_paths;
     auto cold_label = [&]() -> Label& { return cold_labels.emplace_back(); };
     auto cold = [&](Label& slow, uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         Label& back = cold_labels.emplace_back();
@@ -603,7 +669,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov_r_r(RDX, RAX);
         e.alu_r_imm(CMP, RDX, 0xA0000000u);
         e.jcc(AE, uncached);
-        e.mov_r_r(RDX, RCX);
+        // Indice e posicao no cache pelo virtual, etiqueta pelo fisico (em
+        // kseg0 os bits baixos dos dois sao iguais; em kuseg nao).
         e.shift_imm(SHR, RDX, 2);
         e.alu_r_imm(AND, RDX, 0x7FC);
         e.mov_r_r(R8, RCX);
@@ -614,11 +681,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
         e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
         e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
-        // Acerto: o dado esta no cache, em ddata + (va & 0x1FFF); em kseg0 os
-        // bits baixos do virtual e do fisico sao os mesmos.
+        // Acerto: o dado esta no cache, em ddata + (va & 0x1FFF).
         Label done;
         e.mov_r64_r64(R9, RBX);
         e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
+        e.mov_r_r(RCX, RAX);
         e.alu_r_imm(AND, RCX, 0x1FFF);
         e.jmp(done);
         e.bind(uncached);
@@ -647,7 +714,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov_r64_r64(RCX, RAX);
         e.alu64_r_imm(SUB, RCX, int32_t(0x80000000u));
         e.alu64_r_imm(CMP, RCX, 0x40000000);
-        e.jcc(AE, slow);
+        Label& mapped = cold_label();
+        Label& translated = cold_label();
+        e.jcc(AE, mapped);
+        mapped_paths.push_back({&mapped, &translated, &slow, is_store});
+        e.bind(translated);
         if (size > 1) {
             e.test_r_imm(RAX, size - 1);
             e.jcc(NE, slow);
@@ -924,6 +995,29 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     auto chain_to = [&](uint32_t n, uint64_t next) {
         const uint64_t off = next - 0xFFFFFFFF80000000ull;
         const uint32_t pa = uint32_t(next) & 0x1FFFFFFF;
+        if (next < 0x80000000ull && !(next & 3)) {
+            // kuseg: celula da pagina virtual, valida se a etiqueta e a
+            // traducao atual (copia da TLB).
+            MPage* mp = mpage(uint32_t(next >> 12));
+            e.alu_m_imm(ADD, R15, kInstrs, n);
+            e.alu_r_imm(ADD, R14, n);
+            e.alu_r_imm(SUB, RBP, n);
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
+            e.mov_r64_imm(R9, uint64_t(reinterpret_cast<uintptr_t>(cpu_.vtlb() + (next >> 12))));
+            e.mov_r_m(RCX, R9, 0);
+            e.alu_r_imm(AND, RCX, ~2u);
+            e.mov_r64_imm(R8, uint64_t(reinterpret_cast<uintptr_t>(mp)));
+            e.alu_r_m(CMP, RCX, R8, kMPageTag);
+            Label miss;
+            e.jcc(NE, miss);
+            e.mov64_r_m(R8, R8, int32_t(((next & 0xFFF) >> 2) * 8));
+            e.test64_r_r(R8, R8);
+            e.jcc(E, miss);
+            e.jmp_r(R8);
+            e.bind(miss);
+            e.jmp_to(dispatch_);
+            return;
+        }
         if (off >= 0x40000000ull || (next & 3) || pa > ram_size - 4) {
             e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
             chain(n);
@@ -1105,6 +1199,24 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov64_m_r(RBX, kPc, RAX);
         e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
         chain_to(len, next);
+    }
+    for (const MappedPath& m : mapped_paths) {
+        e.bind(*m.entry);
+        e.mov_r64_r64(RDX, RAX);
+        e.shift64_imm(SHR, RDX, 31);
+        e.jcc(NE, *m.slow);           // fora dos primeiros 2 GB
+        e.mov_r_r(RDX, RAX);
+        e.shift_imm(SHR, RDX, 10);
+        e.alu_r_imm(AND, RDX, ~3u);   // (va >> 12) * 4
+        e.mov_r64_imm(R8, uint64_t(reinterpret_cast<uintptr_t>(cpu_.vtlb())));
+        e.mov_r_mi(RDX, R8, RDX);
+        e.test_r_imm(RDX, m.store ? 2 : 1);
+        e.jcc(E, *m.slow);
+        e.alu_r_imm(AND, RDX, ~0xFFFu);
+        e.mov_r_r(RCX, RAX);
+        e.alu_r_imm(AND, RCX, 0xFFF);
+        e.alu_r_r(OR, RCX, RDX);
+        e.jmp(*m.back);
     }
     for (const Cold& c : colds) {
         e.bind(*c.slow);
