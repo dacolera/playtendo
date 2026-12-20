@@ -298,7 +298,7 @@ void Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
-        if (s.dtag[idx] && s.ddirty[idx]) extra_ += kDcacheMiss;
+        if ((s.dtag[idx] & 1) && s.ddirty[idx]) extra_ += kDcacheMiss;
         s.dtag[idx] = tag;
         s.ddirty[idx] = 0;
         extra_ += kDcacheMiss;
@@ -322,6 +322,7 @@ void Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
 
 // CACHE: operacoes sobre as etiquetas (indice pelo endereco virtual, acerto
 // pelo fisico). TagLo: PTagLo nos bits 8 a 27, estado nos bits 6 e 7.
+// Invalidar limpa so o bit de validade: o PFN continua na etiqueta.
 void Cpu::cache_op(uint32_t op) {
     const uint64_t vaddr = s.gpr[(op >> 21) & 31] + uint64_t(int64_t(int16_t(op & 0xFFFF)));
     uint32_t paddr;
@@ -329,34 +330,34 @@ void Cpu::cache_op(uint32_t op) {
     const uint32_t ii = (uint32_t(vaddr) >> 5) & 0x1FF, di = (uint32_t(vaddr) >> 4) & 0x1FF;
     const uint32_t tag = (paddr & ~0xFFFu) | 1;
     auto tag_lo = [](uint32_t t, uint32_t state) { return ((t >> 12) << 8) | (state << 6); };
-    auto from_tag_lo = [&](uint32_t valid) { return valid ? (((s.tag_lo >> 8) & 0xFFFFF) << 12) | 1 : 0u; };
+    auto from_tag_lo = [&](uint32_t valid) { return (((s.tag_lo >> 8) & 0xFFFFF) << 12) | (valid ? 1u : 0u); };
     switch ((op >> 16) & 0x1F) {
-    case 0x00: s.itag[ii] = 0; break;                                             // I: Index_Invalidate
-    case 0x04: s.tag_lo = tag_lo(s.itag[ii], s.itag[ii] ? 2 : 0); break;          // I: Index_Load_Tag
+    case 0x00: s.itag[ii] &= ~1u; break;                                          // I: Index_Invalidate
+    case 0x04: s.tag_lo = tag_lo(s.itag[ii], (s.itag[ii] & 1) ? 2 : 0); break;    // I: Index_Load_Tag
     case 0x08: s.itag[ii] = from_tag_lo(s.tag_lo & 0x80); break;                 // I: Index_Store_Tag
-    case 0x10: if (s.itag[ii] == tag) s.itag[ii] = 0; break;                     // I: Hit_Invalidate
+    case 0x10: if (s.itag[ii] == tag) s.itag[ii] &= ~1u; break;                  // I: Hit_Invalidate
     case 0x14: s.itag[ii] = tag; extra_ += kIcacheMiss; break;                   // I: Fill
     case 0x18: if (s.itag[ii] == tag) extra_ += kIcacheMiss; break;              // I: Hit_Write_Back
     case 0x01:                                                                    // D: Index_Write_Back_Invalidate
-        if (s.dtag[di] && s.ddirty[di]) extra_ += kDcacheMiss;
-        s.dtag[di] = 0;
+        if ((s.dtag[di] & 1) && s.ddirty[di]) extra_ += kDcacheMiss;
+        s.dtag[di] &= ~1u;
         s.ddirty[di] = 0;
         break;
-    case 0x05: s.tag_lo = tag_lo(s.dtag[di], (s.dtag[di] ? 2 : 0) | (s.ddirty[di] ? 1 : 0)); break;  // D: Index_Load_Tag
+    case 0x05: s.tag_lo = tag_lo(s.dtag[di], ((s.dtag[di] & 1) ? 2 : 0) | (s.ddirty[di] ? 1 : 0)); break;  // D: Index_Load_Tag
     case 0x09:                                                                    // D: Index_Store_Tag
         s.dtag[di] = from_tag_lo(s.tag_lo & 0x80);
         s.ddirty[di] = (s.tag_lo >> 6) & 1;
         break;
     case 0x0D:                                                                    // D: Create_Dirty_Exclusive
-        if (s.dtag[di] != tag && s.dtag[di] && s.ddirty[di]) extra_ += kDcacheMiss;
+        if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) extra_ += kDcacheMiss;
         s.dtag[di] = tag;
         s.ddirty[di] = 1;
         break;
-    case 0x11: if (s.dtag[di] == tag) { s.dtag[di] = 0; s.ddirty[di] = 0; } break;  // D: Hit_Invalidate
+    case 0x11: if (s.dtag[di] == tag) { s.dtag[di] &= ~1u; s.ddirty[di] = 0; } break;  // D: Hit_Invalidate
     case 0x15:                                                                    // D: Hit_Write_Back_Invalidate
         if (s.dtag[di] == tag) {
             if (s.ddirty[di]) extra_ += kDcacheMiss;
-            s.dtag[di] = 0;
+            s.dtag[di] &= ~1u;
             s.ddirty[di] = 0;
         }
         break;
