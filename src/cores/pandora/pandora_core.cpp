@@ -382,30 +382,39 @@ void PandoraCore::render_field() {
     const uint32_t type = vi_.ctrl & 3;
     const uint32_t h_start = (vi_.h_video >> 16) & 0x3FF, h_end = vi_.h_video & 0x3FF;
     const uint32_t v_start = (vi_.v_video >> 16) & 0x3FF, v_end = vi_.v_video & 0x3FF;
-    uint32_t w = h_end > h_start ? h_end - h_start : 0;
-    uint32_t h = v_end > v_start ? (v_end - v_start) / 2 : 0;
-    w = std::min<uint32_t>(w, 640);
-    h = std::min<uint32_t>(h, 288);
+    const uint32_t w = h_end > h_start ? h_end - h_start : 0;   // janela, em pixels da tela
+    const uint32_t h = v_end > v_start ? (v_end - v_start) / 2 : 0;  // e em linhas
     const bool interlaced = vi_.ctrl & 0x40;
+    // A imagem e a area visivel inteira da TV: 640 pixels que comecam 108
+    // ciclos de pixel depois do sincronismo horizontal (128 no PAL,
+    // reconhecido por mais de 550 meias linhas) e 240 linhas a partir da meia
+    // linha 34 (288 a partir da 44 no PAL), o dobro no entrelacado. A janela
+    // do VI entra na posicao dela e o resto fica preto.
+    const bool pal = (vi_.v_sync & 0x3FF) > 550;
+    const uint32_t scr_w = 640, scr_h = (pal ? 288u : 240u) * (interlaced ? 2u : 1u);
+    if (frame_w_ != scr_w || frame_h_ != scr_h || frame_.size() != size_t(scr_w) * scr_h) {
+        frame_w_ = scr_w;
+        frame_h_ = scr_h;
+        frame_.assign(size_t(scr_w) * scr_h, 0);
+    }
     if (type < 2 || w == 0 || h == 0) {
-        frame_w_ = 320;
-        frame_h_ = 240;
-        frame_.assign(size_t(frame_w_) * frame_h_, 0);
+        std::fill(frame_.begin(), frame_.end(), 0u);
         return;
     }
-    const uint32_t out_h = interlaced ? h * 2 : h;
-    // Area visivel: comeca 108 ciclos de pixel depois do sincronismo (128 no
-    // PAL, reconhecido por mais de 550 meias linhas) e tem 640 pixels. Guarda
-    // do VI: uma janela que comeca dentro dela perde os 8 primeiros pixels e
-    // uma que nao passa do fim (terminar junto com ela conta) perde os 7 ultimos.
-    const bool pal = (vi_.v_sync & 0x3FF) > 550;
     const int32_t vis_start = int32_t(h_start) - (pal ? 128 : 108);
+    const int32_t vis_line = (int32_t(v_start) - (pal ? 44 : 34)) / 2;
+    // Guarda do VI: uma janela que comeca dentro da area visivel perde os 8
+    // primeiros pixels e uma que nao passa do fim (terminar junto conta) perde
+    // os 7 ultimos.
     const uint32_t blank_l = vis_start >= 0 ? 8 : 0;
-    const uint32_t blank_r = vis_start + int32_t(h_end - h_start) <= 640 ? 7 : 0;
-    if (frame_w_ != w || frame_h_ != out_h || frame_.size() != size_t(w) * out_h) {
-        frame_w_ = w;
-        frame_h_ = out_h;
-        frame_.assign(size_t(w) * out_h, 0);
+    const uint32_t blank_r = vis_start + int32_t(w) <= 640 ? 7 : 0;
+    // Linhas da tela fora da janela ficam pretas.
+    {
+        const int32_t lines = int32_t(scr_h >> (interlaced ? 1 : 0));
+        const int32_t top = std::clamp(vis_line, 0, lines), bot = std::clamp(vis_line + int32_t(h), 0, lines);
+        const uint32_t k = interlaced ? 2 : 1;
+        std::fill(frame_.begin(), frame_.begin() + size_t(top) * k * scr_w, 0u);
+        std::fill(frame_.begin() + size_t(bot) * k * scr_w, frame_.end(), 0u);
     }
     const uint32_t fb_w = vi_.width & 0xFFF;
     const uint32_t origin = vi_.origin & 0xFFFFFF;
@@ -548,11 +557,24 @@ void PandoraCore::render_field() {
             y = uint32_t(yi);
             row = interlaced ? y * 2 + own_par : y;
         }
+        // Linha da tela: a da janela deslocada pela posicao dela.
+        const int64_t srow = int64_t(row) + int64_t(vis_line) * (interlaced ? 2 : 1);
+        if (srow < 0 || srow >= int64_t(scr_h)) return;
+        uint32_t* const scr = &frame_[size_t(srow) * scr_w];
+        thread_local std::vector<uint32_t> win;
+        win.assign(w, 0u);
+        uint32_t* const out = win.data();
+        // Copia a parte visivel da janela para a linha da tela.
+        auto put = [&] {
+            for (int32_t sx = 0; sx < int32_t(scr_w); ++sx) {
+                const int32_t x = sx - vis_start;
+                scr[sx] = x >= 0 && x < int32_t(w) ? out[x] : 0u;
+            }
+        };
         const int64_t pos = int64_t(y_off) + int64_t(y) * ys;
         const uint32_t fy = uint32_t(pos >> 10);
-        uint32_t* out = &frame_[size_t(row) * w];
         if (!filters || fy >= src_rows) {
-            std::fill(out, out + w, 0u);
+            put();
             return;
         }
         // Linha de origem filtrada e com o divot (mediana com os vizinhos
@@ -622,6 +644,7 @@ void PandoraCore::render_field() {
         // Pixels cortados pela guarda do VI saem pretos.
         for (uint32_t x = 0; x < blank_l && x < w; ++x) out[x] = 0;
         for (uint32_t x = w > blank_r ? w - blank_r : 0; x < w; ++x) out[x] = 0;
+        put();
     });
 }
 
