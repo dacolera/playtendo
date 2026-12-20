@@ -1522,13 +1522,23 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
         }
         return;
     }
+    const uint32_t sh = size == 2 ? 8 * (2 - (a & 2)) : 8 * (3 - (a & 3));
+    if ((a >= 0x03F00000 && a < 0x05000000) || a >= 0x1FC00000) {
+        // Barramento de 32 bits do RCP e do PIF (registradores, SPMEM, PIF RAM):
+        // nao ha mascara de bytes. Escritas de 1 e 2 bytes gravam a palavra
+        // inteira com o registrador deslocado para a faixa (zeros abaixo);
+        // 8 bytes gravam so a metade alta no endereco. Regras do n64-systemtest
+        // (spmem e pifram, escritas parciais).
+        if (size == 8) write_word(a, uint32_t(v >> 32), 0xFFFFFFFF);
+        else write_word(a & ~3u, size == 4 ? uint32_t(v) : uint32_t(v) << sh, 0xFFFFFFFF);
+        return;
+    }
     if (size == 8) {
         write_word(a, uint32_t(v >> 32), 0xFFFFFFFF);
         write_word(a + 4, uint32_t(v), 0xFFFFFFFF);
         return;
     }
     if (size == 4) { write_word(a, uint32_t(v), 0xFFFFFFFF); return; }
-    const uint32_t sh = size == 2 ? 8 * (2 - (a & 2)) : 8 * (3 - (a & 3));
     const uint32_t m = (size == 2 ? 0xFFFFu : 0xFFu) << sh;
     write_word(a & ~3u, uint32_t(v) << sh, m);
 }
