@@ -69,7 +69,7 @@ public:
     ~PandoraCore() override;
 
     void set_firmware(Firmware id, std::span<const uint8_t> data) override;
-    void set_region(Region region) override { region_ = region; }
+    void set_region(Region region) override { region_hint_ = region == Region::PAL ? Region::PAL : Region::NTSC; }
     bool load_rom(std::span<const uint8_t> rom_data) override;
     void reset(bool hard_reset) override;
     AvInfo av_info() const override;
@@ -203,6 +203,7 @@ private:
     Cic cic_ = Cic::Unknown;
     uint8_t cic_seed_ = 0x3F;
     Region region_ = Region::NTSC;
+    Region region_hint_ = Region::NTSC;  // da plataforma, para codigo de pais desconhecido
     uint32_t rdram_size_ = 8u << 20;
     int eeprom_kbit_ = 4, eeprom_forced_ = -1;
     EepromStats eep_stats_;

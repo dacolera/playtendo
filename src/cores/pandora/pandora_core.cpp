@@ -88,6 +88,20 @@ bool PandoraCore::load_rom(std::span<const uint8_t> data) {
             std::swap(rom_[i + 1], rom_[i + 2]);
         }
     }
+    // Regiao pelo codigo de pais do header (byte 0x3E): os cartuchos europeus
+    // (e os de paises PAL) rodam como PAL, os americanos, japoneses e asiaticos
+    // como NTSC; codigo desconhecido segue a dica da plataforma. Jogos PAL
+    // conferem o tipo de TV que o IPL3 publica e ficam com a tela apagada
+    // quando ele diz NTSC.
+    switch (rom_[0x3E]) {
+    case 'D': case 'F': case 'H': case 'I': case 'L': case 'P': case 'S': case 'U': case 'W': case 'X': case 'Y':
+        region_ = Region::PAL;
+        break;
+    case 'A': case 'B': case 'C': case 'E': case 'G': case 'J': case 'K': case 'N': case '7':
+        region_ = Region::NTSC;
+        break;
+    default: region_ = region_hint_; break;
+    }
     cic_ = Cic::C6102;
     const uint32_t h1 = be32(&rom_[0x10]), h2 = be32(&rom_[0x14]);
     for (Cic c : {Cic::C6102, Cic::C6105, Cic::C6103, Cic::C6106}) {
