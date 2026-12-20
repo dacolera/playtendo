@@ -20,7 +20,17 @@
 // direito = botoes C, LB/RB = L/R, gatilhos = Z, Start = Start.
 // Teclado: setas = analogico, Enter = Start, Z = A, X = B, A = Z, Q/W = L/R,
 // I/K/J/L = botoes C, T/F/G/H = direcional, F11 = tela cheia, Esc = sair.
+// F12 grava os proximos 120 quadros exibidos (PNG) e os registradores do VI
+// de cada um em ~/.local/share/playtendo/dumps/<nome>-<hora>/, para analisar
+// um defeito visual quadro a quadro.
+//
+// Cadencia fixa: com vsync, cada quadro do jogo fica na tela o mesmo numero
+// de refreshes (2 numa tela de 120 Hz, 1 numa de 60 Hz). Ritmo irregular faz
+// a interpolacao de movimento das TVs tremular bordas e textos. O audio se
+// ajusta a esse ritmo com uma reamostragem leve (ate 0,5%) que mantem a fila
+// perto de 1/10 s.
 #include <dlfcn.h>
+#include <ctime>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -35,6 +45,7 @@
 #include <string>
 #include <vector>
 
+#include "common/png.hpp"
 #include "cores/pandora/pandora_core.hpp"
 
 using namespace playtendo;
@@ -43,6 +54,7 @@ namespace {
 
 // Pedacos da ABI do SDL2 usados aqui.
 struct SdlRect { int x, y, w, h; };
+struct SdlDisplayMode { uint32_t format; int w, h, refresh_rate; void* driverdata; };
 struct SdlAudioSpec { int freq; uint16_t format; uint8_t channels, silence; uint16_t samples, padding; uint32_t size; void* cb; void* ud; };
 constexpr uint32_t kInitVideo = 0x20, kInitAudio = 0x10, kInitController = 0x2000, kInitEvents = 0x4000;
 constexpr uint32_t kEvQuit = 0x100, kEvKeyDown = 0x300, kEvPadAdded = 0x653, kEvPadRemoved = 0x654;
@@ -87,6 +99,7 @@ struct Sdl {
     X(SDL_QueueAudio, int, uint32_t, const void*, uint32_t)                                 \
     X(SDL_GetQueuedAudioSize, uint32_t, uint32_t)                                           \
     X(SDL_PauseAudioDevice, void, uint32_t, int)                                            \
+    X(SDL_GetWindowDisplayMode, int, void*, SdlDisplayMode*)                                \
     X(SDL_Delay, void, uint32_t)
     SDL_LIST(SDL_FN)
 #undef SDL_FN
@@ -257,6 +270,13 @@ int main(int argc, char** argv) {
     const uint32_t dev = sdl.SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (dev) sdl.SDL_PauseAudioDevice(dev, 0);
     else std::fprintf(stderr, "sem audio: %s\n", sdl.SDL_GetError());
+    // Quantos refreshes cada quadro do jogo ocupa.
+    SdlDisplayMode mode{};
+    int repeats = 1;
+    if (sdl.SDL_GetWindowDisplayMode(win, &mode) == 0 && mode.refresh_rate > 0)
+        repeats = std::max(1, (mode.refresh_rate + 30) / 60);
+    std::fprintf(stderr, "tela %d Hz, %d refresh(es) por quadro\n", mode.refresh_rate, repeats);
+    std::vector<int16_t> resampled;
 
     void* pad = nullptr;
     auto open_pad = [&] {
@@ -270,6 +290,9 @@ int main(int argc, char** argv) {
     uint32_t tw = 0, th = 0;
     uint8_t ev[64];
     uint64_t frame = 0;
+    const std::string dumps = std::string(home ? home : ".") + "/.local/share/playtendo/dumps";
+    std::string dump_dir;
+    int dump_left = 0;
     for (;;) {
         bool quit = false;
         while (sdl.SDL_PollEvent(ev)) {
@@ -280,6 +303,15 @@ int main(int argc, char** argv) {
                 int32_t sc;
                 std::memcpy(&sc, ev + 16, 4);
                 if (sc == 68) { fullscreen = !fullscreen; sdl.SDL_SetWindowFullscreen(win, fullscreen ? kWinFullDesktop : 0); }
+                if (sc == 69 && !dump_left) {
+                    char stamp[32];
+                    const std::time_t now = std::time(nullptr);
+                    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&now));
+                    dump_dir = dumps + "/" + stem_of(rom_path) + "-" + stamp;
+                    make_dirs(dump_dir);
+                    dump_left = 120;
+                    std::fprintf(stderr, "gravando 120 quadros em %s\n", dump_dir.c_str());
+                }
             } else if (type == kEvPadAdded) open_pad();
             else if (type == kEvPadRemoved && pad && !sdl.SDL_GameControllerGetAttached(pad)) {
                 sdl.SDL_GameControllerClose(pad);
@@ -317,9 +349,21 @@ int main(int argc, char** argv) {
         core.run_frame(in, true);
         const auto a = core.get_audio_samples();
         if (dev && !a.empty()) {
-            // O audio dita o ritmo: com mais de 1/8 s na fila, espera esvaziar.
-            while (sdl.SDL_GetQueuedAudioSize(dev) > 48000 * 4 / 8) sdl.SDL_Delay(1);
-            sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
+            // A fila tende a 1/10 s: acima disso o trecho encolhe um pouco,
+            // abaixo estica. Com mais de 1/4 s (tela rapida demais), espera.
+            const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / (48000.0 * 4);
+            const double ratio = 1.0 + std::clamp((0.1 - fill) * 0.05, -0.005, 0.005);
+            const size_t in_n = a.size() / 2, out_n = std::max<size_t>(1, size_t(double(in_n) * ratio + 0.5));
+            resampled.resize(out_n * 2);
+            for (size_t i = 0; i < out_n; ++i) {
+                const double pos = double(i) * double(in_n - 1) / double(out_n > 1 ? out_n - 1 : 1);
+                const size_t j = std::min(size_t(pos), in_n - 1), k = std::min(j + 1, in_n - 1);
+                const double f = pos - double(j);
+                for (int c = 0; c < 2; ++c)
+                    resampled[i * 2 + c] = int16_t(double(a[j * 2 + c]) * (1.0 - f) + double(a[k * 2 + c]) * f);
+            }
+            while (sdl.SDL_GetQueuedAudioSize(dev) > 48000 * 4 / 4) sdl.SDL_Delay(1);
+            sdl.SDL_QueueAudio(dev, resampled.data(), uint32_t(resampled.size() * sizeof(int16_t)));
         }
         uint32_t fw = 0, fh = 0;
         const uint32_t* fb = core.get_framebuffer(fw, fh);
@@ -332,10 +376,24 @@ int main(int argc, char** argv) {
                 th = fh;
             }
             sdl.SDL_UpdateTexture(tex, nullptr, fb, int(fw * 4));
+            if (dump_left > 0) {
+                char name[32];
+                std::snprintf(name, sizeof name, "/%06llu.png", static_cast<unsigned long long>(frame));
+                playtendo::tools::write_png(dump_dir + name, fb, fw, fh);
+                const auto& v = core.vi();
+                if (FILE* vf = std::fopen((dump_dir + "/vi.txt").c_str(), "a")) {
+                    std::fprintf(vf, "%llu ctrl=%08X origin=%06X width=%u h_video=%08X v_video=%08X xs=%08X ys=%08X field=%u size=%ux%u\n",
+                                 static_cast<unsigned long long>(frame), v.ctrl, v.origin, v.width, v.h_video, v.v_video, v.x_scale, v.y_scale, v.field, fw, fh);
+                    std::fclose(vf);
+                }
+                if (--dump_left == 0) std::fprintf(stderr, "gravacao pronta: %s\n", dump_dir.c_str());
+            }
         }
-        sdl.SDL_RenderClear(ren);
-        if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
-        sdl.SDL_RenderPresent(ren);
+        for (int rep = 0; rep < repeats; ++rep) {
+            sdl.SDL_RenderClear(ren);
+            if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
+            sdl.SDL_RenderPresent(ren);
+        }
         if (++frame % 300 == 0) save();
     }
     save();
