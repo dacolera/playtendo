@@ -49,7 +49,8 @@ struct SysState {
     uint64_t pi_done = ~0ull, si_done = ~0ull, ai_done = ~0ull;
     uint64_t pi_io_until = 0;     // fim do IO ocupado da escrita da CPU no cartucho
     uint64_t audio_accum = 0;     // fracao para reamostrar o AI em 48 kHz
-    uint32_t frame_done = 0, rsp_debt = 0;  // rsp_debt: ciclos da CPU x2 ainda nao gastos pelo RSP
+    uint32_t frame_done = 0;
+    int32_t rsp_debt = 0;  // ciclos da CPU x2 ainda nao gastos pelo RSP (negativo: ele passou na frente)
     uint32_t ai_pend = 0, ai_wait = 0;      // ciclos ainda nao entregues ao AI e ate o proximo evento dele
 };
 

@@ -10,6 +10,8 @@
 #include <memory>
 #include <vector>
 
+#include "cores/pandora/rsp.hpp"
+
 namespace playtendo::pandora {
 
 class Rsp;
@@ -23,9 +25,10 @@ public:
     RspJit& operator=(const RspJit&) = delete;
 
     bool available() const { return code_ != nullptr; }
-    // Executa a partir de s.pc ate max_steps instrucoes; devolve quantas rodou
-    // (0 quando o ponto atual precisa do interpretador).
-    uint32_t run(uint32_t max_steps);
+    // Executa emissoes a partir de s.pc enquanto sobrar limite (em ciclos do
+    // RSP); devolve os ciclos gastos (0 quando o ponto atual precisa do
+    // interpretador). Cada bloco vale para um estado de entrada do pipeline.
+    uint32_t run(uint32_t max_cycles);
     // A IMEM mudou em [offset, offset + size) (bytes, relativos a IMEM).
     void invalidate(uint32_t offset, uint32_t size);
     void flush();
@@ -33,6 +36,7 @@ public:
 private:
     using BlockFn = uint32_t (*)(RspState* s, Rsp* rsp, uint8_t* mem, uint32_t budget);
     struct Block {
+        RspPipe entry;             // estado do pipeline para o qual foi compilado (primeiro campo)
         BlockFn fn = nullptr;      // nullptr: o ponto e interpretado
         const uint8_t* body = nullptr;  // entrada depois do prologo, para o encadeamento
         uint32_t pc = 0, len = 0;  // len em instrucoes (inclui o delay slot)

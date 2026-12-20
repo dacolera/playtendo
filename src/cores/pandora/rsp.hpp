@@ -24,6 +24,34 @@ public:
     virtual void rsp_break() = 0;  // BREAK: para o RSP e talvez gere interrupcao
 };
 
+// Pipeline do RSP, so para o tempo: o que as tres ultimas emissoes ainda vao
+// escrever (GPRs que nao tem atalho, como o resultado de loads e MFC, e
+// registros vetoriais), quais delas eram loads e se a proxima emissao tem
+// que ser simples. Base: n64brew ("RSP pipeline") e o comportamento do ares.
+struct RspPipe {
+    uint32_t r[3] = {};   // [0] = emissao anterior; [2] fica sempre zero
+    uint32_t v[3] = {};
+    uint8_t load = 0;     // bit k (k < 2): a emissao k era load
+    uint8_t single = 0;   // a emissao anterior tinha desvio: a proxima sai sozinha
+    uint8_t pad_[6] = {};
+    bool operator==(const RspPipe&) const = default;
+};
+static_assert(sizeof(RspPipe) == 32);
+
+// O que uma instrucao le e escreve, para as paradas e a emissao dupla.
+struct RspOpInfo {
+    enum : uint32_t { kLoad = 1, kStore = 2, kBranch = 4, kVector = 8, kVnopGroup = 16, kBypass = 32 };
+    uint32_t flags = 0;
+    uint32_t vfake = 0;  // campos que a emissao dupla le por engano (VNOP depois de MTC2/LTV)
+    uint32_t r_use = 0, r_def = 0, v_use = 0, v_def = 0, vc_use = 0, vc_def = 0;
+};
+RspOpInfo rsp_op_info(uint32_t op);
+bool rsp_can_pair(const RspOpInfo& a, const RspOpInfo& b);
+// Fecha uma emissao (1 ou 2 instrucoes) e devolve os ciclos dela, paradas incluidas.
+uint32_t rsp_pipe_issue(RspPipe& p, const RspOpInfo* ops, int n);
+// Delay slot de desvio tomado: um ciclo a mais; destino com pc & 4 sai sozinho.
+uint32_t rsp_pipe_taken(RspPipe& p, uint32_t target);
+
 struct RspState {
     uint32_t gpr[32] = {};
     uint16_t vr[32][8] = {};       // elemento 0 = bytes 0-1 (big-endian)
@@ -33,9 +61,10 @@ struct RspState {
     uint16_t vco = 0, vcc = 0;     // bit i = elemento i; alto (8-15) = segunda flag
     uint16_t divin = 0, divout = 0;
     uint8_t vce = 0, dph = 0;      // dph: VRCPH/VRSQH deixou a metade alta pronta
-    uint8_t branch = 0, pad_ = 0;
+    uint8_t branch = 0, taken = 0;  // proxima instrucao e delay slot; o desvio foi tomado
     uint32_t pc = 0, npc = 4;
     uint32_t pad2_ = 0;
+    RspPipe pipe;
 };
 static_assert(std::has_unique_object_representations_v<RspState>);
 
@@ -45,15 +74,18 @@ public:
     ~Rsp();
 
     void power_on();
-    // Executa uma instrucao. O chamador so chama quando o RSP nao esta parado.
-    void step();
-    void set_pc(uint32_t pc) { s.pc = pc & 0xFFC; s.npc = (s.pc + 4) & 0xFFC; s.branch = 0; }
+    // Executa uma emissao (uma instrucao, ou duas quando uma escalar e uma
+    // vetorial saem juntas) e devolve os ciclos gastos. O chamador so chama
+    // quando o RSP nao esta parado.
+    uint32_t step();
+    void set_pc(uint32_t pc) { s.pc = pc & 0xFFC; s.npc = (s.pc + 4) & 0xFFC; s.branch = 0; s.taken = 0; }
 
     void set_trace(std::FILE* out) { trace_ = out; }
 
-    // Recompilador: executa ate max_steps instrucoes em codigo nativo e
-    // devolve quantas rodou (0: o chamador usa step()). Desligado com trace.
-    uint32_t run_jit(uint32_t max_steps);
+    // Recompilador: executa emissoes em codigo nativo enquanto sobrar limite
+    // (em ciclos; a ultima pode passar) e devolve os ciclos gastos (0: o
+    // chamador usa step()). Desligado com trace.
+    uint32_t run_jit(uint32_t max_cycles);
     void set_jit_enabled(bool on) { jit_on_ = on; }
     // Avisar sempre que a IMEM for escrita por fora (DMA, CPU, save state).
     void invalidate_imem(uint32_t offset, uint32_t size);
@@ -66,6 +98,8 @@ private:
     friend struct RspTestAccess;
 
     void execute(uint32_t op);
+    void exec_one(uint32_t op);
+    uint32_t imem_word(uint32_t pc) const;
     void cop2(uint32_t op);
     void vector_op(uint32_t op);
     // Uma variante por funcao (0 a 63), para o JIT chamar direto.

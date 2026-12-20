@@ -91,9 +91,9 @@ void Rsp::power_on() {
     if (jit_) jit_->flush();
 }
 
-uint32_t Rsp::run_jit(uint32_t max_steps) {
+uint32_t Rsp::run_jit(uint32_t max_cycles) {
     if (!jit_on_ || trace_ || s.branch || !jit_ || !jit_->available()) return 0;
-    return jit_->run(max_steps);
+    return jit_->run(max_cycles);
 }
 
 void Rsp::invalidate_imem(uint32_t offset, uint32_t size) {
@@ -118,18 +118,205 @@ void Rsp::set_vbyte(int r, int i, uint8_t v) {
 
 void Rsp::branch(bool taken, uint32_t target) {
     s.branch = 1;
+    s.taken = taken;
     if (taken) s.npc = target & 0xFFC;
 }
 
-void Rsp::step() {
-    const uint32_t a = 0x1000 + (s.pc & 0xFFC);
-    const uint32_t op = (uint32_t(mem_[a]) << 24) | (uint32_t(mem_[a + 1]) << 16) | (uint32_t(mem_[a + 2]) << 8) | mem_[a + 3];
+// ---------------------------------------------------------------- pipeline
+
+RspOpInfo rsp_op_info(uint32_t op) {
+    RspOpInfo o;
+    const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
+    const uint32_t vd = (op >> 6) & 31, vs = rd, vt = rt;
+    auto use = [&](uint32_t g) { o.r_use |= 1u << g; };
+    auto def = [&](uint32_t g, bool bypass) {
+        o.r_def |= 1u << g;
+        if (bypass) o.flags |= RspOpInfo::kBypass;
+    };
+    auto alu = [&](uint32_t d, bool two) { def(d, true); use(rs); if (two) use(rt); };
+    constexpr uint32_t kVco = 1, kVcc = 2, kVce = 4;
+    switch (op >> 26) {
+    case 0x00:
+        switch (op & 0x3F) {
+        case 0x00: case 0x02: case 0x03: def(rd, true); use(rt); break;          // SLL, SRL, SRA
+        case 0x04: case 0x06: case 0x07: def(rd, true); use(rt); use(rs); break; // SLLV, SRLV, SRAV
+        case 0x08: use(rs); o.flags |= RspOpInfo::kBranch; break;                // JR
+        case 0x09: def(rd, true); use(rs); o.flags |= RspOpInfo::kBranch; break; // JALR
+        case 0x0D: o.flags |= RspOpInfo::kBranch; break;                         // BREAK
+        case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+        case 0x2A: case 0x2B: alu(rd, true); break;
+        default: break;
+        }
+        break;
+    case 0x01:
+        if ((rt & 0xF) <= 1 && (rt & 0xE) == 0) {  // BLTZ, BGEZ, BLTZAL, BGEZAL
+            if (rt & 0x10) def(31, true);
+            use(rs);
+            o.flags |= RspOpInfo::kBranch;
+        }
+        break;
+    case 0x02: o.flags |= RspOpInfo::kBranch; break;
+    case 0x03: def(31, true); o.flags |= RspOpInfo::kBranch; break;
+    case 0x04: case 0x05: use(rs); use(rt); o.flags |= RspOpInfo::kBranch; break;
+    case 0x06: case 0x07: use(rs); o.flags |= RspOpInfo::kBranch; break;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: alu(rt, false); break;
+    case 0x0F: def(rt, true); break;  // LUI
+    case 0x10:  // COP0: MFC0 e MTC0 passam pelo estagio de memoria
+        if (rs == 0) { def(rt, false); o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore; }
+        else if (rs == 4) { use(rt); o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore; }
+        break;
+    case 0x12:
+        if (rs & 0x10) {  // operacao vetorial
+            o.flags |= RspOpInfo::kVector;
+            const uint32_t fn = op & 0x3F;
+            auto std3 = [&] { o.v_def |= 1u << vd; o.v_use |= (1u << vs) | (1u << vt); };
+            if (fn <= 0x01 || (fn >= 0x03 && fn <= 0x09) || (fn >= 0x0C && fn <= 0x0F) || (fn >= 0x28 && fn <= 0x2D)) {
+                std3();
+            } else if (fn == 0x02 || fn == 0x0A) {  // VRNDP, VRNDN
+                o.v_def |= 1u << vd;
+                o.v_use |= 1u << vt;
+            } else if (fn == 0x0B || fn == 0x1D) {  // VMACQ, VSAR
+                o.v_def |= 1u << vd;
+            } else if (fn == 0x10 || fn == 0x11 || fn == 0x13 || fn == 0x14 || fn == 0x15) {  // VADD, VSUB, VABS, VADDC, VSUBC
+                std3();
+                o.vc_use |= kVco; o.vc_def |= kVco;
+            } else if (fn >= 0x20 && fn <= 0x23) {  // VLT, VEQ, VNE, VGE
+                std3();
+                o.vc_use |= kVco | kVcc; o.vc_def |= kVco | kVcc;
+            } else if (fn >= 0x24 && fn <= 0x26) {  // VCL, VCH, VCR
+                std3();
+                o.vc_use |= kVco | kVcc | kVce; o.vc_def |= kVco | kVcc | kVce;
+            } else if (fn == 0x27) {  // VMRG
+                std3();
+                o.vc_use |= kVco | kVcc; o.vc_def |= kVco | kVcc;
+            } else if (fn >= 0x30 && fn <= 0x36) {  // VRCP*, VMOV, VRSQ*
+                o.v_def |= 1u << vd;
+                o.v_use |= 1u << vt;
+                o.vfake |= 1u << vs;
+            } else if (fn == 0x37) {  // VNOP
+                o.vfake |= 1u << vd;
+                o.flags |= RspOpInfo::kVnopGroup;
+            }
+        } else {
+            switch (rs) {
+            case 0x00: def(rt, false); o.v_use |= 1u << vs; o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore; break;  // MFC2
+            case 0x02: def(rt, false); o.vc_use |= 1u << (rd & 3); o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore; break;  // CFC2
+            case 0x04: use(rt); o.v_def |= 1u << vs; o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore | RspOpInfo::kVnopGroup; break;  // MTC2
+            case 0x06: use(rt); o.vc_def |= 1u << (rd & 3); o.flags |= RspOpInfo::kLoad | RspOpInfo::kStore; break;  // CTC2
+            default: break;
+            }
+        }
+        break;
+    case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27:
+        def(rt, false); use(rs); o.flags |= RspOpInfo::kLoad;
+        break;
+    case 0x28: case 0x29: case 0x2B:
+        use(rt); use(rs); o.flags |= RspOpInfo::kStore;
+        break;
+    case 0x32:  // LWC2
+        if (rd <= 0x09) { o.v_def |= 1u << vt; use(rs); o.flags |= RspOpInfo::kLoad; }
+        else if (rd == 0x0B) { o.v_def |= 0xFFu << (vt & ~7u); use(rs); o.flags |= RspOpInfo::kLoad | RspOpInfo::kVnopGroup; }  // LTV
+        break;
+    case 0x3A:  // SWC2
+        if (rd <= 0x0A) { o.v_use |= 1u << vt; use(rs); o.flags |= RspOpInfo::kStore; }
+        else if (rd == 0x0B) { o.v_use |= 0xFFu << (vt & ~7u); use(rs); o.flags |= RspOpInfo::kStore; }  // STV
+        break;
+    default: break;
+    }
+    return o;
+}
+
+// Uma escalar e uma vetorial saem juntas se a segunda nao depender do que a
+// primeira escreve nos registros vetoriais ou de controle. VNOP so ve o
+// falso conflito quando vem depois de MTC2 ou LTV.
+bool rsp_can_pair(const RspOpInfo& a, const RspOpInfo& b) {
+    if (((a.flags ^ b.flags) & RspOpInfo::kVector) == 0) return false;
+    if (a.v_def & (b.v_use | b.v_def)) return false;
+    if (a.vc_def & (b.vc_use | b.vc_def)) return false;
+    const bool fake_counts = (a.flags & RspOpInfo::kVnopGroup) || !(b.flags & RspOpInfo::kVnopGroup);
+    return !(fake_counts && (a.v_def & b.vfake));
+}
+
+namespace {
+// GPR e load so importam ate duas emissoes atras: a terceira posicao fica
+// zerada (menos estados diferentes para o recompilador).
+void pipe_shift(RspPipe& p, uint32_t r, uint32_t v, bool load) {
+    p.r[1] = p.r[0]; p.r[0] = r;
+    p.v[2] = p.v[1]; p.v[1] = p.v[0]; p.v[0] = v;
+    p.load = uint8_t(((p.load << 1) | (load ? 1 : 0)) & 3);
+}
+} // namespace
+
+// Paradas antes da emissao: GPR escrito por load/MFC na emissao anterior
+// (2 ciclos) ou na de antes (1); registro vetorial escrito ate 3 emissoes
+// antes (3, 2 ou 1); store com um load duas emissoes antes. Cada parada
+// empurra uma bolha no pipeline, entao a conferencia seguinte ja a ve.
+uint32_t rsp_pipe_issue(RspPipe& p, const RspOpInfo* ops, int n) {
+    uint32_t rr = 0, rw = 0, vr = 0, vw = 0;
+    bool ld = false, st = false, br = false;
+    for (int k = 0; k < n; ++k) {
+        const RspOpInfo& o = ops[k];
+        rr |= o.r_use;
+        if (!(o.flags & RspOpInfo::kBypass)) rw |= o.r_def & ~1u;
+        vr |= o.v_use;
+        vw |= o.v_def;
+        ld |= (o.flags & RspOpInfo::kLoad) != 0;
+        st |= (o.flags & RspOpInfo::kStore) != 0;
+        br |= (o.flags & RspOpInfo::kBranch) != 0;
+    }
+    uint32_t c = 0;
+    auto stall = [&](uint32_t k) { for (uint32_t i = 0; i < k; ++i) { pipe_shift(p, 0, 0, false); ++c; } };
+    if (rr & p.r[0]) stall(2);
+    else if (rr & p.r[1]) stall(1);
+    if (vr & p.v[0]) stall(3);
+    else if (vr & p.v[1]) stall(2);
+    else if (vr & p.v[2]) stall(1);
+    if (st) while (p.load & 2) stall(1);
+    p.single = br;
+    pipe_shift(p, rw, vw, ld);
+    return c + 1;
+}
+
+uint32_t rsp_pipe_taken(RspPipe& p, uint32_t target) {
+    pipe_shift(p, 0, 0, false);
+    if (target & 4) p.single = 1;
+    return 1;
+}
+
+void Rsp::exec_one(uint32_t op) {
     if (trace_) std::fprintf(trace_, "RSP %03X %08X\n", s.pc, op);
     s.branch = 0;
+    s.taken = 0;
     s.pc = s.npc;
     s.npc = (s.npc + 4) & 0xFFC;
     execute(op);
     s.gpr[0] = 0;
+}
+
+uint32_t Rsp::imem_word(uint32_t pc) const {
+    const uint32_t a = 0x1000 + (pc & 0xFFC);
+    return (uint32_t(mem_[a]) << 24) | (uint32_t(mem_[a + 1]) << 16) | (uint32_t(mem_[a + 2]) << 8) | mem_[a + 3];
+}
+
+uint32_t Rsp::step() {
+    const bool delay_taken = s.branch && s.taken;
+    RspOpInfo info[2];
+    const uint32_t op0 = imem_word(s.pc);
+    info[0] = rsp_op_info(op0);
+    exec_one(op0);
+    int n = 1;
+    if (!s.pipe.single && !(info[0].flags & RspOpInfo::kBranch)) {
+        // A segunda e a palavra seguinte (op0 nao e desvio nem delay slot).
+        const uint32_t op1 = imem_word(s.pc);
+        info[1] = rsp_op_info(op1);
+        if (rsp_can_pair(info[0], info[1])) {
+            exec_one(op1);
+            n = 2;
+        }
+    }
+    uint32_t c = rsp_pipe_issue(s.pipe, info, n);
+    if (delay_taken) c += rsp_pipe_taken(s.pipe, s.pc);
+    return c;
 }
 
 void Rsp::execute(uint32_t op) {

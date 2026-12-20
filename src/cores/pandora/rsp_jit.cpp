@@ -89,6 +89,7 @@ uint32_t RspJit::imem_word(uint32_t pc) const {
 }
 
 bool RspJit::matches(const Block& b) const {
+    if (!(b.entry == rsp_.s.pipe)) return false;
     const uint32_t n = b.len ? b.len : 1;
     for (uint32_t i = 0; i < n + 2 && b.pc + 4 * i < 0x1000; ++i)
         if (words_[b.words_at + i] != imem_word(b.pc + 4 * i)) return false;
@@ -106,37 +107,67 @@ RspJit::Block* RspJit::lookup(uint32_t pc) {
     return active_[pc >> 2] = b;
 }
 
-uint32_t RspJit::run(uint32_t max_steps) {
+uint32_t RspJit::run(uint32_t max_cycles) {
     if (!code_) return 0;
     const uint32_t pc = rsp_.s.pc & 0xFFC;
     Block* b = active_[pc >> 2];
-    if (!b) b = lookup(pc);
+    if (!b || !(b->entry == rsp_.s.pipe)) b = lookup(pc);
     if (!b || !b->fn) return 0;
-    return b->fn(&rsp_.s, &rsp_, rsp_.mem_, max_steps);
+    return b->fn(&rsp_.s, &rsp_, rsp_.mem_, max_cycles);
 }
 
 RspJit::Block* RspJit::compile(uint32_t start) {
-    // Decide o tamanho do bloco.
-    uint32_t len = 0;
+    // Divide o trecho em emissoes, como o interpretador faria a partir do
+    // estado atual do pipeline: o custo de cada uma fica fixo no bloco, so o
+    // ciclo do desvio tomado e decidido na hora.
+    struct Group {
+        uint32_t i0, n, cost, before;  // primeira instrucao, tamanho, ciclos, ciclos antes dela
+        RspPipe pipe;                   // estado antes dela
+    };
+    std::vector<Group> groups;
+    RspPipe p = rsp_.s.pipe;
+    const RspPipe entry = p;
+    uint32_t len = 0, total = 0;
     bool branch_end = false, stop_end = false;
-    for (uint32_t pc = start; len < kMaxBlock; pc += 4) {
-        const uint32_t op = imem_word(pc);
-        if (is_branch(op)) {
+    auto add = [&](uint32_t i0, uint32_t n) {
+        RspOpInfo info[2];
+        for (uint32_t k = 0; k < n; ++k) info[k] = rsp_op_info(imem_word(start + 4 * (i0 + k)));
+        Group g{i0, n, 0, total, p};
+        g.cost = rsp_pipe_issue(p, info, int(n));
+        total += g.cost;
+        groups.push_back(g);
+        len = i0 + n;
+    };
+    for (uint32_t pc = start; len < kMaxBlock; pc = start + 4 * len) {
+        const uint32_t op0 = imem_word(pc);
+        if (is_branch(op0)) {
             // Desvio no ultimo endereco ou com desvio no delay slot: interpretador.
             if (pc + 4 >= 0x1000 || is_branch(imem_word(pc + 4))) break;
-            len += 2;
+            add(len, 1);
+            add(len, 1);
             branch_end = true;
             break;
         }
-        ++len;
-        if (ends_block(op)) {
+        uint32_t n = 1;
+        if (!p.single && pc + 4 < 0x1000 && rsp_can_pair(rsp_op_info(op0), rsp_op_info(imem_word(pc + 4)))) n = 2;
+        const uint32_t op1 = n == 2 ? imem_word(pc + 4) : 0;
+        if (n == 2 && is_branch(op1)) {
+            if (pc + 8 >= 0x1000 || is_branch(imem_word(pc + 8))) break;
+            add(len, 2);
+            add(len, 1);
+            branch_end = true;
+            break;
+        }
+        add(len, n);
+        if (ends_block(op0) || (n == 2 && ends_block(op1))) {
             stop_end = true;
             break;
         }
-        if (pc + 4 >= 0x1000) break;
+        if (start + 4 * len >= 0x1000) break;
     }
 
     auto blk = std::make_unique<Block>();
+    blk->entry = entry;
     blk->pc = start;
     blk->len = len;
     blk->words_at = uint32_t(words_.size());
@@ -164,8 +195,6 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     const size_t body_off = e.size();
 
     Label epilogue;
-    std::vector<Label> exits(len);
-    std::vector<bool> exit_used(len, false);
 
     auto load = [&](Reg r, int g) {
         if (g == 0) e.alu_r_r(XOR, r, r);
@@ -391,24 +420,37 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         }
     };
 
-    // Fim do bloco com eax = proximo pc: segue direto para o bloco ativo
-    // desse pc, descontando do limite as instrucoes deste. Blocos que podem
-    // parar o RSP ou trocar a IMEM (BREAK, MTC0) sempre voltam ao C++.
+    // Estado do pipeline no fim do bloco (ou numa saida).
+    constexpr int32_t kPipe = int32_t(offsetof(RspState, pipe));
+    auto write_pipe = [&](const RspPipe& q) {
+        uint32_t w[8];
+        std::memcpy(w, &q, sizeof w);
+        for (int k = 0; k < 8; ++k) e.mov_m_imm(RBX, kPipe + 4 * k, w[k]);
+    };
+    // Fim do bloco com eax = proximo pc e o estado ja gravado: desconta do
+    // limite os ciclos deste bloco (ecx) e segue direto para o bloco ativo
+    // desse pc se ele foi compilado para o mesmo estado do pipeline. Blocos
+    // que podem parar o RSP ou trocar a IMEM (BREAK, MTC0) voltam ao C++.
     auto chain = [&]() {
         if (stop_end) {
-            e.mov_r_imm(RAX, len);
+            e.mov_r_r(RAX, RCX);
             e.jmp(epilogue);
             return;
         }
         Label to_c;
-        e.alu_r_imm(SUB, RBP, len);
-        e.alu_m_imm(ADD, RSP, 0, len);
+        e.alu_r_r(SUB, RBP, RCX);
+        e.alu_m_r(ADD, RSP, 0, RCX);
         e.mov_r64_imm(RCX, uint64_t(reinterpret_cast<uintptr_t>(&active_[0])));
         e.mov64_r_mis(RCX, RCX, RAX, 1);  // active_[pc >> 2]: pc * 2 bytes
-        e.test_r_r(RCX, RCX);
+        e.test64_r_r(RCX, RCX);
         e.jcc(E, to_c);
+        for (int k = 0; k < 4; ++k) {
+            e.mov64_r_m(RDX, RBX, kPipe + 8 * k);
+            e.alu64_r_m(CMP, RDX, RCX, int32_t(offsetof(Block, entry)) + 8 * k);
+            e.jcc(NE, to_c);
+        }
         e.mov64_r_m(RCX, RCX, int32_t(offsetof(Block, body)));
-        e.test_r_r(RCX, RCX);
+        e.test64_r_r(RCX, RCX);
         e.jcc(E, to_c);
         e.jmp_r(RCX);
         e.bind(to_c);
@@ -416,23 +458,28 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         e.jmp(epilogue);
     };
 
-    uint32_t pc = start;
-    for (uint32_t i = 0; i < len; ++i, pc += 4) {
-        const uint32_t op = imem_word(pc);
-        const bool br = is_branch(op);
-        // Limite de instrucoes: sai antes desta se nao couber (o par desvio +
-        // delay slot conta 2 e nunca e partido aqui).
-        e.alu_r_imm(CMP, RBP, br ? i + 2 : i + 1);
-        e.jcc(B, exits[i]);
-        exit_used[i] = true;
+    std::vector<Label> gexits(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const Group& grp = groups[g];
+        const uint32_t pc = start + 4 * grp.i0;
+        const uint32_t op0 = imem_word(pc);
+        const uint32_t last_op = imem_word(pc + 4 * (grp.n - 1));
+        const bool br = is_branch(last_op);
+        // Limite: a emissao comeca se sobra ciclo; o desvio so entra se o
+        // delay slot tambem couber (o par nunca e partido aqui).
+        e.alu_r_imm(CMP, RBP, br ? grp.before + grp.cost : grp.before);
+        e.jcc(LE, gexits[g]);  // com sinal: a emissao anterior pode ter passado do limite
         if (!br) {
-            emit_plain(op);
+            for (uint32_t k = 0; k < grp.n; ++k) emit_plain(imem_word(pc + 4 * k));
             continue;
         }
+        if (grp.n == 2) emit_plain(op0);
+        const uint32_t bpc = pc + 4 * (grp.n - 1);
+        const uint32_t op = last_op;
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
         const uint32_t imm = uint32_t(int32_t(int16_t(op & 0xFFFF)));
-        const uint32_t link = (pc + 8) & 0xFFC;
-        uint32_t target = (pc + 4 + (imm << 2)) & 0xFFC;
+        const uint32_t link = (bpc + 8) & 0xFFC;
+        uint32_t target = (bpc + 4 + (imm << 2)) & 0xFFC;
         bool reg_target = false;
         // Condicao em r14d (0/1) com os registros de antes do delay slot.
         auto cond = [&](Cond c, bool vs_rt) {
@@ -465,14 +512,40 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         case 0x07: cond(G, false); break;
         default: break;
         }
-        // Delay slot.
-        ++i;
-        pc += 4;
-        emit_plain(imem_word(pc));
-        e.mov_r_imm(RAX, (pc + 4) & 0xFFC);
-        if (!reg_target) e.mov_r_imm(RCX, target);
+        // Delay slot: a emissao seguinte, sempre sozinha.
+        ++g;
+        const uint32_t dpc = bpc + 4;
+        emit_plain(imem_word(dpc));
+        // Estado e custo: nao tomado como esta; tomado com um ciclo a mais e,
+        // se o destino tem pc & 4, a proxima emissao sozinha.
+        const RspPipe p_nt = p;
+        RspPipe p_t0 = p, p_t1 = p;
+        rsp_pipe_taken(p_t0, 0);
+        rsp_pipe_taken(p_t1, 4);
+        Label taken, done;
+        e.mov_r_imm(RAX, (dpc + 4) & 0xFFC);
         e.test_r_r(R14, R14);
-        e.cmov(NE, RAX, reg_target ? R15 : RCX);
+        e.jcc(NE, taken);
+        write_pipe(p_nt);
+        e.mov_r_imm(RCX, total);
+        e.jmp(done);
+        e.bind(taken);
+        if (reg_target) e.mov_r_r(RAX, R15);
+        else e.mov_r_imm(RAX, target);
+        if (reg_target) {
+            Label four;
+            e.test_r_imm(RAX, 4);
+            e.jcc(NE, four);
+            write_pipe(p_t0);
+            e.mov_r_imm(RCX, total + 1);
+            e.jmp(done);
+            e.bind(four);
+            write_pipe(p_t1);
+        } else {
+            write_pipe((target & 4) ? p_t1 : p_t0);
+        }
+        e.mov_r_imm(RCX, total + 1);
+        e.bind(done);
         e.mov_m_r(RBX, kPc, RAX);
         e.mov_r_r(RDX, RAX);
         e.alu_r_imm(ADD, RDX, 4);
@@ -481,20 +554,23 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         chain();
     }
     if (!branch_end) {
-        const uint32_t next = pc & 0xFFC;
+        const uint32_t next = (start + 4 * len) & 0xFFC;
+        write_pipe(p);
         e.mov_m_imm(RBX, kPc, next);
         e.mov_m_imm(RBX, kNpc, (next + 4) & 0xFFC);
         e.mov_r_imm(RAX, next);
+        e.mov_r_imm(RCX, total);
         chain();
     }
-    // Saidas por limite: param antes da instrucao i.
-    for (uint32_t i = 0; i < len; ++i) {
-        if (!exit_used[i]) continue;
-        e.bind(exits[i]);
-        const uint32_t at = (start + 4 * i) & 0xFFC;
+    // Saidas por limite: param antes da emissao g, com o estado de antes dela.
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (!gexits[g].pending()) continue;
+        e.bind(gexits[g]);
+        const uint32_t at = (start + 4 * groups[g].i0) & 0xFFC;
+        write_pipe(groups[g].pipe);
         e.mov_m_imm(RBX, kPc, at);
         e.mov_m_imm(RBX, kNpc, (at + 4) & 0xFFC);
-        e.mov_r_imm(RAX, i);
+        e.mov_r_imm(RAX, groups[g].before);
         e.jmp(epilogue);
     }
     e.bind(epilogue);
