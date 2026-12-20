@@ -1,6 +1,6 @@
 #pragma once
-// Recompilador da VR4300 para x86-64. Traduz trechos de codigo em kseg0 e
-// kseg1 (RDRAM) em blocos nativos. Cada bloco recebe um limite de ciclos e
+// Recompilador da VR4300 para x86-64. Traduz trechos de codigo na RDRAM (kseg0,
+// kseg1 e enderecos mapeados pela TLB) em blocos nativos. Cada bloco recebe um limite de ciclos e
 // para exatamente onde o interpretador pararia; ALU inteira, desvios e
 // loads/stores na RDRAM sao nativos, o resto chama o interpretador para
 // aquela instrucao. Excecoes, acessos fora da RDRAM e escritas em paginas
@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace playtendo::pandora {
 
@@ -70,12 +71,26 @@ private:
     const uint8_t** tbl_[2 * kPages] = {};
     // Codigo em enderecos mapeados pela TLB: por endereco virtual, valido
     // enquanto a traducao e a versao da pagina fisica forem as mesmas.
+    // So kseg2/kseg3 (raro); kuseg usa mtbl_.
     struct Mapped {
         const uint8_t* body;
         uint32_t paddr, gen;
     };
     std::unordered_map<uint64_t, Mapped> mapped_;
     uint32_t page_gen_[kPages] = {};
+    // Codigo em kuseg: por pagina virtual, 1024 entradas e a etiqueta da
+    // traducao para a qual foram compiladas, no formato de Cpu::vtlb sem o bit
+    // de gravavel (fisico | 1 com cache, fisico | 4 sem). O encadeamento e o
+    // despacho comparam com a copia da TLB, entao uma pagina remapeada (ou
+    // sem cache) nunca segue para um bloco velho.
+    struct MPage {
+        const uint8_t* cell[1024];
+        uint32_t tag;
+    };
+    static constexpr int32_t kMPageTag = int32_t(offsetof(MPage, tag));
+    MPage* mpage(uint32_t vpage);  // aloca se preciso
+    MPage** mtbl_ = nullptr;       // [Cpu::kVtlbPages]
+    std::vector<uint32_t> mused_;  // paginas virtuais alocadas
     bool csr_ok_ = false;  // jctx.host_csr lido neste quadro
 };
 
