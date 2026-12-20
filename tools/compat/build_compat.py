@@ -12,7 +12,8 @@ Uso:
       --nes-report RUN/report.tsv --snes-identical N --snes-total M \\
       --accuracycoin TOTAL:vega=N,mesen2=N,... \\
       --pandora biblioteca=SWEEP_DIR --pandora emuelec=SWEEP_DIR \\
-      --n64-captures IGUAIS:TOLERANCIA:TOTAL --n64-systemtest PASSAM:TOTAL
+      --n64-captures IGUAIS:TOLERANCIA:TOTAL[:ARES_IGUAIS:ARES_TOLERANCIA]
+      --n64-systemtest PASSAM:TOTAL[:ARES_PASSAM]
 
 So os cores com varredura informada sao regravados.
 """
@@ -131,8 +132,8 @@ def main():
     ap.add_argument("--snes-total", type=int)
     ap.add_argument("--accuracycoin")
     ap.add_argument("--pandora", action="append", default=[])
-    ap.add_argument("--n64-captures", help="IGUAIS:TOLERANCIA:TOTAL das capturas de console do PeterLemon")
-    ap.add_argument("--n64-systemtest", help="PASSAM:TOTAL do n64-systemtest")
+    ap.add_argument("--n64-captures", help="IGUAIS:TOLERANCIA:TOTAL[:ARES_IGUAIS:ARES_TOLERANCIA] das capturas de console do PeterLemon")
+    ap.add_argument("--n64-systemtest", help="PASSAM:TOTAL[:ARES_PASSAM] do n64-systemtest")
     ap.add_argument("--commit", default="")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -166,11 +167,15 @@ def main():
         elif core == "atlas" and a.snes_identical is not None:
             data["tests"]["snes_suite"] = {"same": a.snes_identical, "total": a.snes_total}
         if core == "pandora" and a.n64_captures:
-            same, near, total = (int(v) for v in a.n64_captures.split(":"))
-            data["tests"]["n64_captures"] = {"same": same, "near": near, "total": total}
+            v = [int(x) for x in a.n64_captures.split(":")]
+            data["tests"]["n64_captures"] = {"same": v[0], "near": v[1], "total": v[2]}
+            if len(v) == 5:
+                data["tests"]["n64_captures"]["by"] = {"pandora": [v[0], v[1]], "ares": [v[3], v[4]]}
         if core == "pandora" and a.n64_systemtest:
-            passed, total = (int(v) for v in a.n64_systemtest.split(":"))
-            data["tests"]["n64_systemtest"] = {"passed": passed, "total": total}
+            v = [int(x) for x in a.n64_systemtest.split(":")]
+            data["tests"]["n64_systemtest"] = {"passed": v[0], "total": v[1]}
+            if len(v) == 3:
+                data["tests"]["n64_systemtest"]["by"] = {"pandora": v[0], "ares": v[2]}
         with open(os.path.join(a.out, core + ".json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
         print(core, len(games), data["summary"])

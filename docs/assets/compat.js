@@ -14,7 +14,7 @@ const STATUS = {
 };
 const ORDER = ["ok", "frozen", "black", "jam", "crash", "unsupported", "copro", "nofw"];
 const EMU = { vega: "Vega", atlas: "Atlas", pandora: "Pandora", mesen2: "Mesen2", mesen: "Mesen (libretro)", nestopia: "Nestopia UE",
-  fceumm: "FCEUmm", bsnes: "bsnes", snes9x: "Snes9x", "mesen-s": "Mesen-S" };
+  fceumm: "FCEUmm", bsnes: "bsnes", snes9x: "Snes9x", "mesen-s": "Mesen-S", ares: "ares" };
 const SOURCE = { biblioteca: "Biblioteca", emuelec: "Coleção extra", fds: "Disk System" };
 
 const el = (tag, attrs = {}, ...kids) => {
@@ -88,15 +88,27 @@ function renderSummary(d, root) {
   }
   if (t.n64_captures) {
     const s = t.n64_captures;
-    cards.append(el("div", { class: "card" }, el("h3", {}, "Testes de hardware do N64"),
-      el("div", { class: "big" }, `${fmt(s.same + s.near)} / ${fmt(s.total)}`),
-      el("div", { class: "sub" }, `telas iguais à captura do console nas ROMs de teste do PeterLemon: ${fmt(s.same)} idênticas pixel a pixel e ${fmt(s.near)} com diferenças mínimas de cor ou posição (até 12 níveis por canal, a até 3 pixels)`)));
+    const card = el("div", { class: "card" }, el("h3", {}, "Testes de hardware do N64"));
+    if (s.by) {
+      card.append(el("div", { class: "sub" }, `${fmt(s.total)} ROMs de teste do PeterLemon: framebuffer igual à captura de um console de verdade, pixel a pixel ou com diferenças mínimas de cor ou posição (até 12 níveis por canal, a até 3 pixels)`),
+        vsTable(Object.entries(s.by).sort((a, b) => (b[1][0] + b[1][1]) - (a[1][0] + a[1][1]))
+          .map(([k, [same, near]]) => [EMU[k] || k, `${fmt(same + near)} / ${fmt(s.total)} (${fmt(same)} idênticas)`, k === "pandora"])));
+    } else {
+      card.append(el("div", { class: "big" }, `${fmt(s.same + s.near)} / ${fmt(s.total)}`),
+        el("div", { class: "sub" }, `telas iguais à captura do console nas ROMs de teste do PeterLemon: ${fmt(s.same)} idênticas pixel a pixel e ${fmt(s.near)} com diferenças mínimas de cor ou posição (até 12 níveis por canal, a até 3 pixels)`));
+    }
+    cards.append(card);
   }
   if (t.n64_systemtest) {
     const s = t.n64_systemtest;
-    cards.append(el("div", { class: "card" }, el("h3", {}, "n64-systemtest"),
-      el("div", { class: "big" }, pct(s.passed, s.total)),
-      el("div", { class: "sub" }, `${fmt(s.passed)} de ${fmt(s.total)} verificações de CPU, FPU, TLB, RSP, RDP e periféricos passam`)));
+    const card = el("div", { class: "card" }, el("h3", {}, "n64-systemtest"));
+    if (s.by) {
+      card.append(el("div", { class: "sub" }, `${fmt(s.total)} verificações de CPU, FPU, TLB, cache, RSP, RDP e periféricos, quantas cada emulador passa`), ranked(s.by, s.total, "pandora"));
+    } else {
+      card.append(el("div", { class: "big" }, pct(s.passed, s.total)),
+        el("div", { class: "sub" }, `${fmt(s.passed)} de ${fmt(s.total)} verificações de CPU, FPU, TLB, RSP, RDP e periféricos passam`));
+    }
+    cards.append(card);
   }
   root.append(cards);
 }
