@@ -11,6 +11,8 @@
 //   --emux       mostra o texto das extensoes de emulador (XLOG) do homebrew
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
+//   --wav ARQ    grava o audio (48 kHz, estereo, 16 bits)
+//   --save ARQ   carrega a EEPROM/SRAM do cartucho (como o player)
 //   --hash       imprime o CRC32 da imagem do VI no fim
 //   --time       imprime o tempo de CPU da thread da emulacao e o de relogio,
 //                fps e o tempo de cada quadro (media, p50, p99, maximo)
@@ -66,7 +68,8 @@ int main(int argc, char** argv) {
     std::string frametimes_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false;
     int rdp_threads = -1;
-    std::string png, fb_path, pif_path, dump_dir;
+    std::string png, fb_path, pif_path, dump_dir, wav_path, save_path;
+    std::vector<int16_t> wav;
     uint64_t dump_from = 0, dump_to = 0;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
@@ -101,6 +104,8 @@ int main(int argc, char** argv) {
         else if (a == "--pak") pak = true;
         else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
         else if (a == "--no-rsp-jit") rsp_jit = false;
+        else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
+        else if (a == "--save" && i + 1 < argc) save_path = argv[++i];
         else if (a == "--no-cpu-jit") cpu_jit = false;
         else if (a == "--emux") emux = true;
         else if (a == "--rdp-threads" && i + 1 < argc) rdp_threads = int(std::strtol(argv[++i], nullptr, 10));
@@ -125,6 +130,14 @@ int main(int argc, char** argv) {
     if (rdp_threads >= 0) core.set_rdp_threads(unsigned(rdp_threads));
     if (eeprom >= 0) core.set_eeprom_kbit(eeprom);
     if (pak) core.set_controller_pak(0, true);
+    if (!save_path.empty()) {
+        if (FILE* f = std::fopen(save_path.c_str(), "rb")) {
+            auto e = core.battery_ram();
+            const size_t n = std::fread(e.data(), 1, e.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "save: %zu de %zu bytes\n", n, e.size());
+        }
+    }
     if (!pif_path.empty()) {
         std::ifstream pf(pif_path, std::ios::binary);
         const std::vector<uint8_t> pif((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
@@ -188,6 +201,10 @@ int main(int argc, char** argv) {
         }
         if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
         core.run_frame(in, true);
+        if (!wav_path.empty()) {
+            const auto a = core.get_audio_samples();
+            wav.insert(wav.end(), a.begin(), a.end());
+        }
         if (!dump_dir.empty() && i >= dump_from && i <= dump_to) {
             uint32_t w = 0, h = 0;
             if (const uint32_t* px = core.get_framebuffer(w, h)) {
@@ -279,6 +296,19 @@ int main(int argc, char** argv) {
         uint32_t w = 0, h = 0;
         const uint32_t* px = core.get_framebuffer(w, h);
         if (px) playtendo::tools::write_png(png, px, w, h);
+    }
+    if (!wav_path.empty()) {
+        // WAV PCM 16 bits estereo a 48 kHz (a saida do core).
+        if (FILE* f = std::fopen(wav_path.c_str(), "wb")) {
+            const uint32_t data = uint32_t(wav.size() * 2);
+            auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+            auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+            std::fwrite("RIFF", 1, 4, f); u32(36 + data); std::fwrite("WAVEfmt ", 1, 8, f);
+            u32(16); u16(1); u16(2); u32(48000); u32(48000 * 4); u16(4); u16(16);
+            std::fwrite("data", 1, 4, f); u32(data);
+            std::fwrite(wav.data(), 2, wav.size(), f);
+            std::fclose(f);
+        }
     }
     if (!fb_path.empty() && fb_w && fb_h) {
         const auto& v = core.vi();
