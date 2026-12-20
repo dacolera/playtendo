@@ -418,6 +418,13 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     auto fpr_s_store = [&](int r, Reg src) {
         fr_split(r, [&] { e.mov_m_r(RBX, fpr_off(r), src); }, [&] { e.mov_m_r(RBX, fpr_off(r & ~1) + 4, src); });
     };
+    // Operacoes aritmeticas (ver Cpu::src_s/dst_s): com FR = 0 a origem fs le
+    // o par (ignora o bit baixo); ft e fd sao o registro do indice, e o
+    // destino tem os 32 bits de cima zerados (src chega estendido com zeros).
+    auto arith_s_load = [&](Reg dst, int r) {
+        fr_split(r, [&] { e.mov_r_m(dst, RBX, fpr_off(r)); }, [&] { e.mov_r_m(dst, RBX, fpr_off(r & ~1)); });
+    };
+    auto arith_s_store = [&](int r, Reg src) { e.mov64_m_r(RBX, fpr_off(r), src); };
     auto fpr_d_load = [&](Reg dst, int r) {
         fr_split(r, [&] { e.mov64_r_m(dst, RBX, fpr_off(r)); }, [&] { e.mov64_r_m(dst, RBX, fpr_off(r & ~1)); });
     };
@@ -482,7 +489,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov_m_r(RBX, kFcr31, RDX);
         };
         if (fmt == 0x14) {  // CVT.S.W: so o inexato e possivel
-            fpr_s_load(RAX, fs);
+            arith_s_load(RAX, fs);
             e.mov_m_r(RSP, kCsrSlot + 4, RAX);
             with_round([&] {
                 e.mov_r_m(RAX, RSP, kCsrSlot + 4);
@@ -492,16 +499,16 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.alu_r_imm(AND, RCX, 1);
             check_inexact();
             e.movd_r_x(RAX, 0);
-            fpr_s_store(fd, RAX);
-        } else if (fn == 6) {  // MOV.S: copia sem conferir nada
-            fpr_s_load(RAX, fs);
-            fpr_s_store(fd, RAX);
+            arith_s_store(fd, RAX);
+        } else if (fn == 6) {  // MOV.S: copia os 64 bits (de fs, o par com FR = 0)
+            fr_split(fs, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs)); }, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs & ~1)); });
+            e.mov64_m_r(RBX, fpr_off(fd), RAX);
         } else if (fn >= 0x30) {  // C.cond.S sem NaN: causa 0, so o bit C muda
             const uint32_t c = fn & 15;
-            fpr_s_load(RAX, fs);
+            arith_s_load(RAX, fs);
             bad_in(RAX, false, false);
             e.movd_x_r(0, RAX);
-            fpr_s_load(RAX, ft);
+            e.mov_r_m(RAX, RBX, fpr_off(ft));  // ft: indice cru
             bad_in(RAX, false, false);
             e.movd_x_r(1, RAX);
             e.mov_r_m(RDX, RBX, kFcr31);
@@ -515,7 +522,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             }
             e.mov_m_r(RBX, kFcr31, RDX);
         } else if (fn == 0x0D) {  // TRUNC.W.S com |x| < 2^31
-            fpr_s_load(RAX, fs);
+            arith_s_load(RAX, fs);
             bad_in(RAX, true, true);
             e.alu_r_imm(CMP, RCX, 0x4F000000);
             e.jcc(AE, slow);
@@ -528,12 +535,12 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov_m_r(RSP, kCsrSlot + 4, RAX);
             check_inexact();
             e.mov_r_m(RAX, RSP, kCsrSlot + 4);
-            fpr_s_store(fd, RAX);
+            arith_s_store(fd, RAX);
         } else {  // ADD.S, SUB.S, MUL.S
-            fpr_s_load(RAX, fs);
+            arith_s_load(RAX, fs);
             bad_in(RAX, false, true);
             e.movd_x_r(0, RAX);
-            fpr_s_load(RAX, ft);
+            e.mov_r_m(RAX, RBX, fpr_off(ft));  // ft: indice cru
             bad_in(RAX, false, true);
             e.movd_x_r(1, RAX);
             with_round([&] { e.sse_ss(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 0, 1); });
@@ -551,7 +558,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.shift_imm(SHR, RCX, 5);
             e.alu_r_imm(AND, RCX, 1);
             check_inexact();
-            fpr_s_store(fd, RAX);
+            arith_s_store(fd, RAX);
             // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na multiplicacao.
             const uint32_t extra = fn == 2 ? 4 : 2;
             e.alu_r_imm(ADD, R14, extra);

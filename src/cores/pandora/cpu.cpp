@@ -1138,6 +1138,12 @@ void Cpu::set_fpr_s(int r, uint32_t v) {
     }
 }
 uint64_t Cpu::fpr_d(int r) const { return (s.status & 0x04000000) ? s.fpr[r] : s.fpr[r & ~1]; }
+// Operacoes aritmeticas: com FR = 0 a origem fs ignora o bit baixo do indice
+// (le o par); ft e fd usam o registro fisico do indice, e um resultado de 32
+// bits zera os 32 de cima (n64-systemtest, "half mode").
+uint32_t Cpu::src_s(int r) const { return uint32_t((s.status & 0x04000000) ? s.fpr[r] : s.fpr[r & ~1]); }
+void Cpu::dst_s(int r, uint32_t v) { s.fpr[r] = v; }
+void Cpu::dst_d(int r, uint64_t v) { s.fpr[r] = v; }
 void Cpu::set_fpr_d(int r, uint64_t v) {
     if (s.status & 0x04000000) s.fpr[r] = v;
     else s.fpr[r & ~1] = v;
@@ -1209,7 +1215,7 @@ void Cpu::cop1(uint32_t op) {
 
 void Cpu::fpu_op_s(uint32_t op) {
     const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
-    const uint32_t a = fpr_s(fs), b = fpr_s(ft);
+    const uint32_t a = src_s(fs), b = uint32_t(s.fpr[ft]);  // ft: indice cru
     const uint32_t fn = op & 0x3F;
     if (fn >= 0x30) {  // C.cond.S
         const uint32_t c = fn & 15;
@@ -1233,7 +1239,7 @@ void Cpu::fpu_op_s(uint32_t op) {
         const int c = std::max(in_class_s(x), two ? in_class_s(y) : 0);
         if (c == 2) { fpu_check(kFpE); return false; }
         if (c == 1) {
-            if (!fpu_check(kFpV)) set_fpr_s(fd, kNanS);
+            if (!fpu_check(kFpV)) dst_s(fd, kNanS);
             return false;
         }
         return true;
@@ -1247,7 +1253,7 @@ void Cpu::fpu_op_s(uint32_t op) {
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
-        set_fpr_s(fd, r);
+        dst_s(fd, r);
     };
     float rf = 0;
     uint32_t cause = 0;
@@ -1285,15 +1291,15 @@ void Cpu::fpu_op_s(uint32_t op) {
     case 0x05:  // ABS.S
         if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
-        set_fpr_s(fd, a & 0x7FFFFFFF);
+        dst_s(fd, a & 0x7FFFFFFF);
         return;
-    case 0x06:  // MOV.S
-        set_fpr_s(fd, a);
+    case 0x06:  // MOV.S: igual ao MOV.D, copia os 64 bits
+        dst_d(fd, fpr_d(fs));
         return;
     case 0x07:  // NEG.S
         if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
-        set_fpr_s(fd, a ^ 0x80000000u);
+        dst_s(fd, a ^ 0x80000000u);
         return;
     case 0x08: case 0x09: case 0x0A: case 0x0B:  // ROUND/TRUNC/CEIL/FLOOR.L.S
     case 0x0C: case 0x0D: case 0x0E: case 0x0F:  // ROUND/TRUNC/CEIL/FLOOR.W.S
@@ -1309,18 +1315,18 @@ void Cpu::fpu_op_s(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (double(r) >= lim || double(r) < -lim || (is_long && double(r) == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
-        if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
-        else set_fpr_s(fd, uint32_t(int32_t(r)));
+        if (is_long) dst_d(fd, uint64_t(int64_t(r)));
+        else dst_s(fd, uint32_t(int32_t(r)));
         return;
     }
     case 0x21: {  // CVT.D.S
         if (in_class_s(a) == 2) { fpu_check(kFpE); return; }
         if (in_class_s(a) == 1) {
-            if (!fpu_check(kFpV)) set_fpr_d(fd, kNanD);
+            if (!fpu_check(kFpV)) dst_d(fd, kNanD);
             return;
         }
         if (fpu_check(0)) return;
-        set_fpr_d(fd, bits_d(double(as_f(a))));
+        dst_d(fd, bits_d(double(as_f(a))));
         return;
     }
     default:
@@ -1331,7 +1337,7 @@ void Cpu::fpu_op_s(uint32_t op) {
 
 void Cpu::fpu_op_d(uint32_t op) {
     const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
-    const uint64_t a = fpr_d(fs), b = fpr_d(ft);
+    const uint64_t a = fpr_d(fs), b = s.fpr[ft];  // ft: indice cru
     const uint32_t fn = op & 0x3F;
     if (fn >= 0x30) {  // C.cond.D
         const uint32_t c = fn & 15;
@@ -1353,7 +1359,7 @@ void Cpu::fpu_op_d(uint32_t op) {
         const int c = std::max(in_class_d(x), two ? in_class_d(y) : 0);
         if (c == 2) { fpu_check(kFpE); return false; }
         if (c == 1) {
-            if (!fpu_check(kFpV)) set_fpr_d(fd, kNanD);
+            if (!fpu_check(kFpV)) dst_d(fd, kNanD);
             return false;
         }
         return true;
@@ -1367,7 +1373,7 @@ void Cpu::fpu_op_d(uint32_t op) {
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
-        set_fpr_d(fd, r);
+        dst_d(fd, r);
     };
     double rd = 0;
     uint32_t cause = 0;
@@ -1405,15 +1411,15 @@ void Cpu::fpu_op_d(uint32_t op) {
     case 0x05:
         if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
-        set_fpr_d(fd, a & 0x7FFFFFFFFFFFFFFFull);
+        dst_d(fd, a & 0x7FFFFFFFFFFFFFFFull);
         return;
     case 0x06:
-        set_fpr_d(fd, a);
+        dst_d(fd, a);
         return;
     case 0x07:
         if (!inputs_ok(a, 0, false)) return;
         if (fpu_check(0)) return;
-        set_fpr_d(fd, a ^ 0x8000000000000000ull);
+        dst_d(fd, a ^ 0x8000000000000000ull);
         return;
     case 0x08: case 0x09: case 0x0A: case 0x0B:
     case 0x0C: case 0x0D: case 0x0E: case 0x0F:
@@ -1428,14 +1434,14 @@ void Cpu::fpu_op_d(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (r >= lim || r < -lim || (is_long && r == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
-        if (is_long) set_fpr_d(fd, uint64_t(int64_t(r)));
-        else set_fpr_s(fd, uint32_t(int32_t(r)));
+        if (is_long) dst_d(fd, uint64_t(int64_t(r)));
+        else dst_s(fd, uint32_t(int32_t(r)));
         return;
     }
     case 0x20: {  // CVT.S.D
         if (in_class_d(a) == 2) { fpu_check(kFpE); return; }
         if (in_class_d(a) == 1) {
-            if (!fpu_check(kFpV)) set_fpr_s(fd, kNanS);
+            if (!fpu_check(kFpV)) dst_s(fd, kNanS);
             return;
         }
         float rf = 0;
@@ -1447,7 +1453,7 @@ void Cpu::fpu_op_d(uint32_t op) {
             cause |= kFpU | kFpI;
         }
         if (fpu_check(cause)) return;
-        set_fpr_s(fd, r);
+        dst_s(fd, r);
         return;
     }
     default:
@@ -1459,19 +1465,19 @@ void Cpu::fpu_op_d(uint32_t op) {
 void Cpu::fpu_op_int(uint32_t op, bool is_long) {
     const int fs = rd_of(op), fd = sa_of(op);
     const uint32_t fn = op & 0x3F;
-    const int64_t v = is_long ? int64_t(fpr_d(fs)) : int64_t(int32_t(fpr_s(fs)));
+    const int64_t v = is_long ? int64_t(fpr_d(fs)) : int64_t(int32_t(src_s(fs)));
     // Inteiros de 64 bits alem de 2^55 nao cabem no conversor: excecao.
     if (is_long && (v >= (1ll << 55) || v < -(1ll << 55))) { fpu_check(kFpE); return; }
     if (fn == 0x20) {  // CVT.S.W/L
         float rf = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
         if (fpu_check(cause & (kFpI | kFpO))) return;
-        set_fpr_s(fd, bits_f(rf));
+        dst_s(fd, bits_f(rf));
     } else if (fn == 0x21) {  // CVT.D.W/L
         double rd = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rd = double(x); });
         if (fpu_check(cause & kFpI)) return;
-        set_fpr_d(fd, bits_d(rd));
+        dst_d(fd, bits_d(rd));
     } else {
         fpu_check(kFpE);
     }

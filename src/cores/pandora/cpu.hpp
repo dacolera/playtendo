@@ -189,6 +189,9 @@ private:
     void set_fpr_s(int r, uint32_t v);
     uint64_t fpr_d(int r) const;
     void set_fpr_d(int r, uint64_t v);
+    uint32_t src_s(int r) const;
+    void dst_s(int r, uint32_t v);
+    void dst_d(int r, uint64_t v);
     bool fpu_check(uint32_t cause_bits);  // grava causa e flags; true se a excecao deve ser tomada
     void fpu_op_s(uint32_t op);
     void fpu_op_d(uint32_t op);
