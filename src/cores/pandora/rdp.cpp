@@ -263,6 +263,11 @@ void Rdp::load_tile(const uint64_t w) {
             }
             case 2: {
                 const uint32_t src = s.ti_addr + (uint32_t(y) * s.ti_width + uint32_t(x)) * 2;
+                if (t.format == 1) {  // YUV: U ou V na metade baixa, Y na alta, um byte por texel
+                    s.tmem[((row + i) ^ swap) & 0x7FF] = rd8(src);
+                    s.tmem[(((row + i) ^ swap) & 0x7FF) | 0x800] = rd8(src + 1);
+                    break;
+                }
                 const uint32_t dst = (row + i * 2) ^ swap;
                 s.tmem[dst & 0xFFF] = rd8(src);
                 s.tmem[(dst + 1) & 0xFFF] = rd8(src + 1);
@@ -296,7 +301,13 @@ void Rdp::load_block(const uint64_t w) {
     for (uint32_t i = 0; i < words; ++i, src += 8) {
         const uint32_t swap = ((tcount >> 11) & 1) ? 4 : 0;
         tcount += dxt;
-        if (s.ti_size == 3) {
+        if (s.ti_size == 2 && t.format == 1) {  // YUV: bytes pares na metade baixa, impares na alta
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t d = ((base + i * 4 + k) ^ swap) & 0x7FF;
+                s.tmem[d] = rd8(src + k * 2);
+                s.tmem[d | 0x800] = rd8(src + k * 2 + 1);
+            }
+        } else if (s.ti_size == 3) {
             const uint32_t dst = base + i * 4;
             for (uint32_t k = 0; k < 2; ++k) {
                 const uint32_t d = ((dst + k * 2) ^ swap) & 0x7FF;
@@ -746,6 +757,99 @@ Rdp::Color Rdp::sample(uint32_t tile, int32_t s105, int32_t t105) {
     return (this->*table[size * 9 + f * 3 + tlut])(tl, s105, t105);
 }
 
+// Filtro de textura com o conversor de cor (SET_CONVERT K0 a K3), usado
+// quando o modo desliga o filtro de um ciclo (bi_lerp), liga convert_one ou
+// o tile e YUV. Devolve os canais com 9 bits.
+//  - YUV 16: Y vem da metade alta da TMEM, um byte por texel; o par UV vem
+//    da metade baixa, um por dois texels, e no filtro o UV usa meia
+//    resolucao em s (fracao propria e o par seguinte, dois texels adiante).
+//  - Sem filtro: o texel (ou o mais proximo dos dois cantos do triangulo do
+//    filtro) passa pelo conversor: R = Y + K0*V, G = Y + K1*U + K2*V,
+//    B = Y + K3*U, A = Y, com K = 2*K + 1 em 9 bits com sinal.
+//  - convert_one no segundo ciclo: a entrada do conversor e a saida do
+//    primeiro ciclo; com filtro ela da os pesos (R e G) e a base (B).
+//  - mid_texel: no centro exato entre os quatro texels, a media deles.
+// Regras das capturas YUV do PeterLemon, com o comportamento do
+// angrylion-rdp-plus como guia.
+Rdp::Color Rdp::sample_conv(uint32_t tile, int32_t s105, int32_t t105, int cycle, const Color& prev) {
+    const RdpTile& tl = s.tile[tile & 7];
+    const uint64_t om = s.other_modes;
+    const bool bilerp = (om >> (cycle ? 42 : 43)) & 1;
+    const bool convert = cycle && ((om >> 41) & 1);
+    const bool filt = ((om >> 45) & 1) || ((om >> 47) & 1);
+    const bool yuv = tl.format == 1;
+    const bool yuv16 = yuv && tl.size == 2;
+    auto kk = [&](int i) { return sext(s.k[i], 9) * 2 + 1; };
+    auto conv = [&](const Color& base, const Color& uv) {
+        return Color{(base.b + ((kk(0) * uv.g + 0x80) >> 8)) & 0x1FF, (base.b + ((kk(1) * uv.r + kk(2) * uv.g + 0x80) >> 8)) & 0x1FF,
+                     (base.b + ((kk(3) * uv.r + 0x80) >> 8)) & 0x1FF, base.b & 0x1FF};
+    };
+    const Color pv{sext(uint32_t(prev.r), 9), sext(uint32_t(prev.g), 9), sext(uint32_t(prev.b), 9), sext(uint32_t(prev.a), 9)};
+    int32_t fs, ft;
+    const int32_t x = tex_coord(tl, s105, false, &fs);
+    const int32_t y = tex_coord(tl, t105, true, &ft);
+    const int32_t x0 = wrap(tl, x, false), x1 = wrap(tl, x + 1, false);
+    const int32_t y0 = wrap(tl, y, true), y1 = wrap(tl, y + 1, true);
+    // Texel na coordenada ja recortada; uvx escolhe o par UV no YUV 16.
+    auto fetch = [&](int32_t wx, int32_t wy, int32_t uvx) -> Color {
+        if (yuv16) {
+            const uint32_t base = tl.tmem * 8 + uint32_t(wy) * tl.line * 8;
+            const int32_t yv = s.tmem[(((base + uint32_t(wx)) ^ ((wy & 1) ? 4 : 0)) & 0x7FF) | 0x800];
+            const uint32_t h = (((base + uint32_t(uvx)) >> 1) ^ ((wy & 1) ? 2 : 0)) & 0x3FF;
+            return {int32_t(s.tmem[h * 2]) - 0x80, int32_t(s.tmem[h * 2 + 1]) - 0x80, yv, yv};
+        }
+        return texel(tile, wx, wy);  // as coordenadas ja recortadas nao mudam com o wrap
+    };
+    const int32_t sd = x1 - x0;
+    if (filt) {
+        const int32_t upper = (fs + ft) & 0x20;
+        const int32_t fsrg = yuv ? ((fs >> 1) | ((x & 1) << 4)) : fs;
+        const int32_t upperrg = yuv ? ((fsrg + ft) & 0x20) : upper;
+        Color t0, t1, t2, t3;
+        if (convert && !bilerp) {
+            t0 = t3 = pv;
+        } else {
+            t0 = fetch(x0, y0, x0);
+            t1 = fetch(x1, y0, x1 + sd);
+            t2 = fetch(x0, y1, x0);
+            t3 = fetch(x1, y1, x1 + sd);
+        }
+        Color c;
+        if (bilerp) {
+            const bool mid = (om >> 44) & 1;
+            const bool center = mid && fs == 0x10 && ft == 0x10, centerrg = mid && fsrg == 0x10 && ft == 0x10;
+            // Um canal pelo triangulo do filtro: pesos (wa, wb) sobre t3 ou t0,
+            // ou a media dos quatro no centro; com convert os pesos vem do
+            // primeiro ciclo (8 bits de fracao) e a base e o B dele.
+            auto ch = [&](int32_t Color::*m, bool up, int32_t fr, bool ctr) -> int32_t {
+                if (!convert) {
+                    if (ctr) return t3.*m + ((((t1.*m + t2.*m) << 6) - (t3.*m << 7) + ((~(t3.*m) + t0.*m) << 6) + 0xC0) >> 8);
+                    if (up) return t3.*m + (((0x20 - fr) * (t2.*m - t3.*m) + (0x20 - ft) * (t1.*m - t3.*m) + 0x10) >> 5);
+                    return t0.*m + ((fr * (t1.*m - t0.*m) + ft * (t2.*m - t0.*m) + 0x10) >> 5);
+                }
+                if (ctr) return pv.b + ((pv.r * (t2.*m - t3.*m) + pv.g * (t1.*m - t3.*m) + ((~(t3.*m) + t0.*m) << 6) + 0xC0) >> 8);
+                if (up) return pv.b + ((pv.r * (t2.*m - t3.*m) + pv.g * (t1.*m - t3.*m) + 0x80) >> 8);
+                return pv.b + ((pv.r * (t1.*m - t0.*m) + pv.g * (t2.*m - t0.*m) + 0x80) >> 8);
+            };
+            c.r = ch(&Color::r, upperrg, fsrg, centerrg);
+            c.g = ch(&Color::g, upperrg, fsrg, centerrg);
+            c.b = ch(&Color::b, upper, fs, center);
+            c.a = ch(&Color::a, upper, fs, center);
+        } else {
+            const Color& base = upper ? t3 : t0;
+            c = conv(base, upperrg ? t3 : t0);
+        }
+        return {c.r & 0x1FF, c.g & 0x1FF, c.b & 0x1FF, c.a & 0x1FF};
+    }
+    // Amostra pontual.
+    if (bilerp) {
+        if (convert) return {pv.b & 0x1FF, pv.b & 0x1FF, pv.b & 0x1FF, pv.b & 0x1FF};
+        const Color t0 = fetch(x0, y0, x0);
+        return {t0.r & 0x1FF, t0.g & 0x1FF, t0.b & 0x1FF, t0.a & 0x1FF};
+    }
+    return conv(convert ? pv : fetch(x0, y0, x0), convert ? pv : fetch(x0, y0, x0));
+}
+
 // ---------------------------------------------------------------- pixels
 
 void Rdp::fill_pixel(int x, int y) {
@@ -876,6 +980,7 @@ void Rdp::prepare_plan() {
         m.m2a[cyc] = uint8_t(cyc ? bits(om, 20, 2) : bits(om, 22, 2));
         m.m2b[cyc] = uint8_t(cyc ? bits(om, 16, 2) : bits(om, 18, 2));
     }
+    m.tex_conv = ((om >> 41) & 7) != 6;  // bi_lerp0, bi_lerp1 ligados e convert_one desligado: filtro comum
     m.aa = (om >> 3) & 1;
     m.cvg_x_alpha = (om >> 12) & 1;
     m.alpha_cvg_sel = (om >> 13) & 1;
@@ -916,8 +1021,16 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     std::memcpy(ic, md.ic, sizeof ic);
     std::memcpy(id, md.id, sizeof id);
     if constexpr (Tex) {
-        const Color t0 = sample(tile, p.s, p.t);
-        const Color t1 = two ? sample(p.tile1, p.s, p.t) : t0;
+        Color t0, t1;
+        if (md.tex_conv || s.tile[tile & 7].format == 1 || (two && s.tile[p.tile1 & 7].format == 1)) {
+            const Color r0 = sample_conv(tile, p.s, p.t, 0, Color{});
+            const Color r1 = two ? sample_conv(p.tile1, p.s, p.t, 1, r0) : r0;
+            t0 = {ext9a(uint32_t(r0.r)), ext9a(uint32_t(r0.g)), ext9a(uint32_t(r0.b)), ext9a(uint32_t(r0.a))};
+            t1 = {ext9a(uint32_t(r1.r)), ext9a(uint32_t(r1.g)), ext9a(uint32_t(r1.b)), ext9a(uint32_t(r1.a))};
+        } else {
+            t0 = sample(tile, p.s, p.t);
+            t1 = two ? sample(p.tile1, p.s, p.t) : t0;
+        }
         if (p.lod_frac >= 0) sl[kLod] = p.lod_frac;
         sl[kTex0] = t0.r; sl[kTex0 + 1] = t0.g; sl[kTex0 + 2] = t0.b; sl[kTex0 + 3] = t0.a;
         sl[kTex1] = t1.r; sl[kTex1 + 1] = t1.g; sl[kTex1 + 2] = t1.b; sl[kTex1 + 3] = t1.a;
@@ -1367,8 +1480,10 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     // Na 3 o valor anda o deslocamento da aresta nessas 3 subscanlines vezes a
     // derivada em x. O angrylion-rdp-plus faz esse desvio com 3/4 de (DxDe -
     // DxDy), o que da o mesmo com derivadas coerentes; mas os testes de
-    // triangulo do PeterLemon mandam DxDy zerado e as capturas de console so
-    // batem com o desvio geometrico (no modo copia, so medindo na 0). O valor da
+    // triangulo do PeterLemon mandam DxDy zerado e, na cor, as capturas de
+    // console so batem com o desvio geometrico; em s, t e w batem com os 3/4 de
+    // (DE - DY) (os triangulos texturizados e YUV do PeterLemon; o parallel-rdp
+    // faz igual). No modo copia mede-se so na 0. O valor da
     // aresta perde os 9 bits baixos, a fracao de x usa 8 bits e o resultado
     // perde os 10 bits baixos.
     const bool edge_off = ((uint32_t(dxh) >> 31) != 0) == lft && cycle != 2;
@@ -1376,7 +1491,14 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     const int32_t dxh_w = int32_t(uint32_t(sext(uint32_t(dxh), 30) >> 2) & ~1u);
     int32_t adiff[8] = {}, adx[8] = {};
     for (int k = 0; k < 8; ++k) {
-        if (edge_off) adiff[k] = int32_t((int64_t(ddx[k]) * (3 * int64_t(dxh_w))) >> 16);
+        if (edge_off) {
+            if (k >= 4 && k <= 6) {  // s, t, w: 3/4 da diferenca entre DE e DY (sem os 9 bits baixos)
+                const int32_t eh = int32_t(uint32_t(dde[k]) & ~0x1FFu), yh = int32_t(uint32_t(ddy[k]) & ~0x1FFu);
+                adiff[k] = eh - (eh >> 2) - yh + (yh >> 2);
+            } else {
+                adiff[k] = int32_t((int64_t(ddx[k]) * (3 * int64_t(dxh_w))) >> 16);
+            }
+        }
         adx[k] = cycle == 2 ? 0 : int32_t(uint32_t(ddx[k] >> 8) & ~1u);
     }
     t.dzpix = dzpix;

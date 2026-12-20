@@ -142,6 +142,7 @@ private:
         Color blend, fog;
         uint32_t ci_addr, ci_width, zi_addr, prim_z, prim_dz;
         uint8_t m1a[2], m1b[2], m2a[2], m2b[2];  // entradas do blender por ciclo
+        bool tex_conv;  // filtro de textura com o conversor (sample_conv)
         bool aa, cvg_x_alpha, alpha_cvg_sel, alpha_cmp, alpha_rand, z_prim, zcmp, zupd, image_read, color_on_cvg, force;
         uint8_t zmode, cvg_dest, dither, alpha_dither;
     };
@@ -244,6 +245,7 @@ private:
 
     Color texel(uint32_t tile, int32_t s, int32_t t, bool* alpha_bit = nullptr);
     Color sample(uint32_t tile, int32_t s105, int32_t t105);
+    Color sample_conv(uint32_t tile, int32_t s105, int32_t t105, int cycle, const Color& prev);
     // Amostra especializada pelo formato do tile: Size = tamanho do texel,
     // F = variante do formato, Tl = TLUT (0 nao, 1 RGBA16, 2 IA16).
     template <uint32_t Size, uint32_t F, uint32_t Tl>
