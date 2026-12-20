@@ -276,6 +276,8 @@ int main(int argc, char** argv) {
     {
         const auto& e = core.eeprom_stats();
         std::printf("EEPROM kbit=%d ident=%u reads=%u writes=%u\n", core.eeprom_kbit(), e.ident, e.reads, e.writes);
+        const auto& c = core.cart_stats();
+        std::printf("CARTSAVE sram_reads=%u sram_writes=%u flash_cmds=%u\n", c.sram_reads, c.sram_writes, c.flash_cmds);
     }
     if (regs) {
         const auto& s = core.cpu_state();

@@ -10,6 +10,11 @@ namespace playtendo::pandora {
 namespace {
 
 // Bits do MI_INTR.
+enum : uint8_t { kFlashIdle, kFlashErase, kFlashWrite, kFlashRead, kFlashStatus };
+
+// Posicao do endereco do PI na SRAM: 32 KiB por banco, banco nos bits 18 e 19.
+uint32_t sram_offset(uint32_t a) { return ((a >> 18) & 3) * 0x8000 + (a & 0x7FFF); }
+
 constexpr uint32_t kIntSp = 1, kIntSi = 2, kIntAi = 4, kIntVi = 8, kIntPi = 16, kIntDp = 32;
 
 // Relogios (Hz): CPU 93,75 MHz; RCP 62,5 MHz; VI NTSC 48,681812 MHz.
@@ -63,6 +68,7 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 
 PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
     std::memset(eeprom_, 0xFF, sizeof eeprom_);
+    std::memset(cart_save_, 0xFF, sizeof cart_save_);
     std::memset(mempak_, 0, sizeof mempak_);
     // Threads auxiliares para os pixels do RDP sem passar do que a maquina
     // tem: com 8 ou mais, 5 (a emulacao, a thread do RDP e as 5 deixam folga
@@ -118,6 +124,7 @@ bool PandoraCore::load_rom(std::span<const uint8_t> data) {
     default: cic_seed_ = 0x3F; break;
     }
     eeprom_kbit_ = eeprom_forced_ >= 0 ? eeprom_forced_ : eeprom_kbit_for(&rom_[0x3B]);
+    cart_kind_ = cart_forced_ >= 0 ? CartSave(cart_forced_) : cart_save_for(&rom_[0x3B]);
     reset(true);
     return true;
 }
@@ -130,6 +137,9 @@ void PandoraCore::power_on() {
     std::memset(spmem_, 0, sizeof spmem_);
     std::memset(pif_ram_, 0, sizeof pif_ram_);
     joy_frame_ = false;
+    flash_ = FlashState{};
+    flash_.is_flash = cart_kind_ == CartSave::Flash;
+    cart_stats_ = CartStats{};
     std::memset(rdram_regs_, 0, sizeof rdram_regs_);
     mi_ = MiRegs{};
     vi_ = ViRegs{};
@@ -793,6 +803,7 @@ void PandoraCore::pi_dma(bool to_rdram) {
         // de cada bloco o endereco da RDRAM sobe para o multiplo de 8.
         // Comportamento medido pelo n64-systemtest (cart_memory).
         rdp_touch(dram, len + 128, true);
+        if (cart0 >= 0x08000000 && cart0 < 0x10000000 && !flash_.is_flash) ++cart_stats_.sram_reads;
         int32_t left = int32_t(len);
         int32_t max_blk = 128;
         bool first = true;
@@ -822,7 +833,8 @@ void PandoraCore::pi_dma(bool to_rdram) {
         pi_.dram_addr = dram & 0xFFFFFF;
         pi_.cart_addr = cart;
     } else {
-        // RDRAM -> cartucho: SRAM e Flash ainda nao existem; os dados se perdem.
+        // RDRAM -> cartucho: so a SRAM e o buffer de pagina da FlashRAM guardam.
+        if (cart0 >= 0x08000000 && cart0 < 0x10000000) cart_save_dma_write(cart0, dram0, len);
         pi_.dram_addr = (dram0 + len + 7) & 0xFFFFF8;
         pi_.cart_addr = (cart0 + len + 1) & ~1u;
     }
@@ -1162,10 +1174,81 @@ void PandoraCore::joybus_run() {
 
 // ---------------------------------------------------------------- barramento
 
+std::span<uint8_t> PandoraCore::battery_ram() {
+    switch (cart_kind_) {
+    case CartSave::Sram: return {cart_save_, 0x8000};
+    case CartSave::Flash: return {cart_save_, sizeof cart_save_};
+    default: return {eeprom_, eeprom_kbit_ == 16 ? 2048u : eeprom_kbit_ == 4 ? 512u : 0u};
+    }
+}
+
+// Escrita da CPU no save do PI. Na SRAM grava a palavra. Na FlashRAM, a
+// palavra em 0x08000000 e o status (somente leitura) e as outras sao o
+// registrador de comando: o byte alto e o comando e os 16 bits baixos, o
+// argumento (numero da pagina de 128 bytes). Comandos e valores de status
+// do chip Macronix (silicon id 00C2 001D), conferidos com a ares.
+void PandoraCore::cart_save_write(uint32_t a, uint32_t v) {
+    if (!flash_.is_flash && a == 0x08010000) flash_.is_flash = 1;
+    if (!flash_.is_flash) {
+        const uint32_t o = sram_offset(a);
+        for (int i = 0; i < 4; ++i) cart_save_[o + uint32_t(i)] = uint8_t(v >> (24 - 8 * i));
+        ++cart_stats_.sram_writes;
+        return;
+    }
+    if ((a & 0x1FFFC) == 0) return;
+    ++cart_stats_.flash_cmds;
+    const uint32_t page = (v & 0x3FF) * 128;
+    switch (v >> 24) {
+    case 0x4B: flash_.offset = page; break;  // pagina a apagar
+    case 0x78:  // apagar
+        flash_.mode = kFlashErase;
+        flash_.status = 0x1111800800C2001Dull;
+        break;
+    case 0xA5:  // pagina a gravar
+        flash_.offset = page;
+        flash_.status = 0x1111800400C2001Dull;
+        break;
+    case 0xB4: flash_.mode = kFlashWrite; break;  // DMA enche o buffer da pagina
+    case 0xD2:  // executa o apagamento ou a gravacao pendente
+        if (flash_.mode == kFlashErase) std::memset(&cart_save_[flash_.offset], 0xFF, 128);
+        if (flash_.mode == kFlashWrite) std::memcpy(&cart_save_[flash_.offset], flash_.page, 128);
+        break;
+    case 0xE1:  // status
+        flash_.mode = kFlashStatus;
+        flash_.status = 0x1111800100C2001Dull;
+        break;
+    case 0xF0:  // leitura
+        flash_.mode = kFlashRead;
+        flash_.status = 0x11118004F000001Dull;
+        break;
+    default: break;
+    }
+}
+
+// DMA da RDRAM para o save do PI: grava na SRAM ou enche o buffer da pagina
+// da FlashRAM (no modo de gravacao; nos outros a FlashRAM ignora).
+void PandoraCore::cart_save_dma_write(uint32_t cart, uint32_t dram, uint32_t len) {
+    rdp_touch(dram, len, false);
+    auto byte = [&](uint32_t i) { return dram + i < rdram_.size() ? rdram_[dram + i] : uint8_t(0); };
+    if (flash_.is_flash) {
+        if (flash_.mode == kFlashWrite)
+            for (uint32_t i = 0; i < len; ++i) flash_.page[(cart + i) & 127] = byte(i);
+        return;
+    }
+    for (uint32_t i = 0; i < len; ++i) cart_save_[sram_offset(cart + i)] = byte(i);
+    ++cart_stats_.sram_writes;
+}
+
 uint32_t PandoraCore::cart_word(uint32_t a) const {
     if (a >= 0x10000000 && a < 0x1FC00000) {
         const uint32_t off = a - 0x10000000;
         if (off + 4 <= rom_.size()) return be32(&rom_[off]);
+    }
+    if (a >= 0x08000000 && a < 0x10000000) {
+        if (!flash_.is_flash) return be32(&cart_save_[sram_offset(a)]);
+        // FlashRAM: no modo de leitura, os dados; nos outros, o status (64 bits).
+        if (flash_.mode == kFlashRead) return be32(&cart_save_[a & 0x1FFFC]);
+        return uint32_t(a & 4 ? flash_.status : flash_.status >> 32);
     }
     // Endereco sem nada no PI: o barramento devolve a metade baixa do endereco.
     return ((a & 0xFFFF) << 16) | (a & 0xFFFF);
@@ -1220,7 +1303,15 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         case 0x04: return dp_.end;
         case 0x08: return dp_.current;
         case 0x0C: return dp_.status;
-        case 0x10: return dp_.clock;
+        // DPC_CLOCK: ciclos do RCP (2/3 do relogio da CPU) desde o ultimo
+        // clear, em 24 bits. Antes do primeiro clear le 0: a captura de
+        // console do RDPTest (PeterLemon), que nunca zera, mostra 0 depois de
+        // uma lista inteira. Ja os jogos da Acclaim (All-Star Baseball 99,
+        // WWF, NBA Jam, ECW) zeram os contadores, medem a carga do RDP e
+        // dividem pelo DPC_CLOCK: com 0 caem na tela de erro (0/0).
+        case 0x10: return dp_.clock_at == ~0ull ? 0 : uint32_t((io_time() - dp_.clock_at) / 3) & 0xFFFFFF;
+        // DPC_BUFBUSY, DPC_PIPEBUSY e DPC_TMEM contam ciclos em que o RDP
+        // esteve ocupado. Aqui cada lista termina na hora: ficam em 0.
         default: return 0;
         }
     }
@@ -1366,7 +1457,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
             if (v & 0x008) st |= 0x002u;
             if (v & 0x010) st &= ~0x004u;  // flush
             if (v & 0x020) st |= 0x004u;
-            if (v & 0x200) dp_.clock = 0;
+            if (v & 0x200) dp_.clock_at = io_time();
             // Descongelado com lista pendente: o RDP retoma de onde parou.
             if (was_frozen && !(st & 0x002u) && dp_.current < dp_.end && rdp_.write_end(dp_, dp_.end)) raise(kIntDp);
             break;
@@ -1522,6 +1613,11 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
         cpu_.invalidate_ram(row, 0x800);
         return;
     }
+    if (a >= 0x08000000 && a < 0x10000000) {
+        const uint32_t sh = size == 1 ? 8 * (3 - (a & 3)) : size == 2 ? 8 * (2 - (a & 2)) : 0;
+        cart_save_write(a & ~3u, size == 8 ? uint32_t(v >> 32) : uint32_t(v << sh));
+        return;
+    }
     if (a >= 0x10000000 && a < 0x1FC00000) {
         // Escrita na ROM do cartucho: nada muda, mas o valor fica no barramento
         // do PI (IO ocupado) e a proxima leitura do cartucho o devolve. Com o
@@ -1560,7 +1656,7 @@ void PandoraCore::phys_write(uint32_t a, uint64_t v, int size) {
 // ---------------------------------------------------------------- estado
 
 size_t PandoraCore::state_size() const {
-    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof joy_frame_ + sizeof eeprom_ + sizeof mempak_ + sizeof pak_on_ + sizeof rdram_regs_ + sizeof mi_ +
+    return sizeof(CpuState) + sizeof(RspState) + sizeof(RdpState) + rdram_.size() + rdp_.hidden_packed_size() + sizeof spmem_ + sizeof pif_ram_ + sizeof joy_frame_ + sizeof eeprom_ + sizeof mempak_ + sizeof cart_save_ + sizeof flash_ + sizeof pak_on_ + sizeof rdram_regs_ + sizeof mi_ +
            sizeof vi_ + sizeof ai_ + sizeof pi_ + sizeof si_ + sizeof sp_ + sizeof dp_ + sizeof ri_ + sizeof sys_;
 }
 
@@ -1580,6 +1676,8 @@ bool PandoraCore::serialize(std::span<uint8_t> buf) const {
     put(&joy_frame_, sizeof joy_frame_);
     put(eeprom_, sizeof eeprom_);
     put(mempak_, sizeof mempak_);
+    put(cart_save_, sizeof cart_save_);
+    put(&flash_, sizeof flash_);
     put(pak_on_, sizeof pak_on_);
     put(rdram_regs_, sizeof rdram_regs_);
     put(&mi_, sizeof mi_); put(&vi_, sizeof vi_); put(&ai_, sizeof ai_); put(&pi_, sizeof pi_);
@@ -1607,6 +1705,8 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     get(&joy_frame_, sizeof joy_frame_);
     get(eeprom_, sizeof eeprom_);
     get(mempak_, sizeof mempak_);
+    get(cart_save_, sizeof cart_save_);
+    get(&flash_, sizeof flash_);
     get(pak_on_, sizeof pak_on_);
     get(rdram_regs_, sizeof rdram_regs_);
     get(&mi_, sizeof mi_); get(&vi_, sizeof vi_); get(&ai_, sizeof ai_); get(&pi_, sizeof pi_);

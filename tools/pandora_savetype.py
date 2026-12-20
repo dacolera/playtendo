@@ -8,8 +8,9 @@ com a de 16 Kbit e anota com qual delas o jogo passa a ler a EEPROM.
 
     tools/pandora_savetype.py --out DIR [--jobs N] [--frames N] PASTA...
 
-Saida: DIR/savetype.tsv (codigo, kbit, leituras com 4 e com 16, arquivo) e
-DIR/save_db.inc com as linhas para src/cores/pandora/save_db.cpp. Como o
+Saida: DIR/savetype.tsv (codigo, kbit, leituras com 4 e com 16, arquivo),
+DIR/save_db.inc com as linhas da EEPROM para src/cores/pandora/save_db.cpp
+e DIR/cart_db.inc com as do save no PI (SRAM e FlashRAM). Como o
 padrao do core e 4 Kbit, so entram na tabela os jogos que precisam da de 16
 ou que, lendo com as duas, gravam e leem mais com ela.
 Aceita .z64/.n64/.v64 soltos ou dentro de .zip.
@@ -54,7 +55,10 @@ def run(pandora, rom, kbit, frames):
     except subprocess.TimeoutExpired:
         return None
     m = re.search(r'EEPROM kbit=\d+ ident=(\d+) reads=(\d+) writes=(\d+)', o)
-    return tuple(int(x) for x in m.groups()) if m else None
+    c = re.search(r'CARTSAVE sram_reads=(\d+) sram_writes=(\d+) flash_cmds=(\d+)', o)
+    if not m or not c:
+        return None
+    return tuple(int(x) for x in m.groups() + c.groups())
 
 
 def measure(job):
@@ -79,6 +83,12 @@ def measure(job):
         os.remove(rom)
     if not r4 or not r16:
         return code, '?', r4, r16, os.path.basename(path)
+    # Save no PI: quem manda comandos para a FlashRAM usa FlashRAM; quem grava
+    # na SRAM, ou so a le sem ler a EEPROM, usa SRAM.
+    if r4[5] or r16[5]:
+        return code, 'flash', r4, r16, os.path.basename(path)
+    if r4[4] or r16[4] or ((r4[3] or r16[3]) and not r4[1] and not r16[1]):
+        return code, 'sram', r4, r16, os.path.basename(path)
     if r16[1] and not r4[1]:
         kbit = '16'
     elif r4[1] and not r16[1]:
@@ -123,7 +133,7 @@ def main():
             print('%-5s %-11s 4:%s 16:%s %s' % (code, kbit, r4, r16, name), flush=True)
             # Mesmo codigo em mais de um arquivo (revisoes, traducoes): fica a
             # medicao conclusiva.
-            if code not in res or res[code][0] not in ('4', '16'):
+            if code not in res or res[code][0] not in ('4', '16', 'sram', 'flash'):
                 res[code] = (kbit, r4, r16, name)
     with open(os.path.join(a.out, 'savetype.tsv'), 'w') as f:
         f.write('codigo\tkbit\tleituras4\tleituras16\tarquivo\n')
@@ -134,9 +144,12 @@ def main():
         for code in sorted(res):
             if res[code][0] == '16':
                 f.write('    {"%s", 16},\n' % code)
-    n16 = sum(1 for v in res.values() if v[0] == '16')
-    n4 = sum(1 for v in res.values() if v[0] == '4')
-    print('codigos %d: 4 Kbit %d, 16 Kbit %d' % (len(res), n4, n16))
+    with open(os.path.join(a.out, 'cart_db.inc'), 'w') as f:
+        for code in sorted(res):
+            if res[code][0] in ('sram', 'flash'):
+                f.write('    {"%s", CartSave::%s},\n' % (code, res[code][0].capitalize()))
+    n = {k: sum(1 for v in res.values() if v[0] == k) for k in ('4', '16', 'sram', 'flash')}
+    print('codigos %d: 4 Kbit %d, 16 Kbit %d, SRAM %d, FlashRAM %d' % (len(res), n['4'], n['16'], n['sram'], n['flash']))
 
 
 if __name__ == '__main__':
