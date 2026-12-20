@@ -249,8 +249,8 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         sys_.now += c;
         // O RSP fica para tras e alcanca a CPU em lotes: quando a janela enche
         // ou antes de a CPU tocar em algo que ele enxerga (ver phys_read/phys_write).
-        sys_.rsp_debt += c * 2;
-        if (sys_.rsp_debt >= kRspWindow * 2) rsp_catch_up();
+        sys_.rsp_debt += int32_t(c * 2);
+        if (sys_.rsp_debt >= int32_t(kRspWindow * 2)) rsp_catch_up();
         ai_tick(c);
         if (sys_.now >= sys_.next_line) {
             sys_.next_line += vi_line_cycles();
@@ -287,7 +287,8 @@ uint32_t PandoraCore::cycles_to_event(uint64_t limit) const {
     // andar por uma escrita da CPU, que antes o poe em dia (phys_write).
     if (!(sp_.status & 1)) {
         const uint32_t window = kRspWindow * 2;
-        const uint64_t rsp = sys_.rsp_debt >= window ? 1 : (window - sys_.rsp_debt + 1) / 2;
+        const int64_t debt = sys_.rsp_debt;
+        const uint64_t rsp = debt >= int64_t(window) ? 1 : uint64_t(int64_t(window) - debt + 1) / 2;
         if (rsp < b) b = rsp;
     }
     const uint64_t ai = sys_.ai_wait ? sys_.ai_wait : 1;
@@ -304,7 +305,7 @@ void PandoraCore::sync_cpu() {
     const uint32_t d = done - batch_synced_;
     if (d) {
         sys_.now += d;
-        sys_.rsp_debt += d * 2;
+        sys_.rsp_debt += int32_t(d * 2);
         ai_tick(d);
         batch_synced_ = done;
     }
@@ -314,28 +315,33 @@ void PandoraCore::sync_cpu() {
 // ---------------------------------------------------------------- RSP
 
 // O RSP anda a 62,5 MHz: 2 ciclos para cada 3 da CPU, uma instrucao por ciclo.
+// Cada emissao comeca se sobra pelo menos um ciclo do RSP na divida e gasta
+// os ciclos dela inteiros (paradas incluidas): a divida pode ficar negativa.
+// Parado, o resto que nao forma um ciclo se perde.
 void PandoraCore::rsp_catch_up() {
+    auto halted = [&] {
+        if (sys_.rsp_debt > 0) sys_.rsp_debt %= 3;
+    };
     if (sp_.status & 1) {
-        sys_.rsp_debt %= 3;
+        halted();
         return;
     }
     while (sys_.rsp_debt >= 3) {
         if (!(sp_.status & 0x20)) {
-            const uint32_t n = rsp_.run_jit(sys_.rsp_debt / 3);
+            const uint32_t n = rsp_.run_jit(uint32_t(sys_.rsp_debt / 3));
             if (n) {
-                sys_.rsp_debt -= n * 3;
+                sys_.rsp_debt -= int32_t(n * 3);
                 if (sp_.status & 1) {
-                    sys_.rsp_debt %= 3;
+                    halted();
                     break;
                 }
                 continue;
             }
         }
-        sys_.rsp_debt -= 3;
-        rsp_.step();
-        if (sp_.status & 0x20) sp_.status |= 1;  // passo a passo: para depois de uma instrucao
+        sys_.rsp_debt -= int32_t(rsp_.step() * 3);
+        if (sp_.status & 0x20) sp_.status |= 1;  // passo a passo: para depois de uma emissao
         if (sp_.status & 1) {
-            sys_.rsp_debt %= 3;
+            halted();
             break;
         }
     }

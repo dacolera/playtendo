@@ -1645,12 +1645,22 @@ bool Rdp::parallel_ok(int y0, int y1) const {
 }
 
 void Rdp::for_rows(int rows, const std::function<void(int)>& fn) {
-    // Com trabalho na fila o pool e da thread do RDP: as linhas ficam aqui.
-    if (!pool_ || rows < 8 || done_.load(std::memory_order_acquire) != submitted_) {
+    if (!pool_ || rows < 8) {
         for (int y = 0; y < rows; ++y) fn(y);
         return;
     }
-    std::atomic<int> next{0};
+    // Com trabalho na fila o pool e da thread do RDP: as linhas comecam aqui,
+    // e o que sobrar quando a fila esvaziar e dividido entre todas as threads.
+    int y0 = 0;
+    while (y0 < rows && done_.load(std::memory_order_acquire) != submitted_) {
+        const int y1 = std::min(rows, y0 + 4);
+        for (; y0 < y1; ++y0) fn(y0);
+    }
+    if (rows - y0 < 8) {
+        for (; y0 < rows; ++y0) fn(y0);
+        return;
+    }
+    std::atomic<int> next{y0};
     pool_->run([&](unsigned) {
         for (int y; (y = next.fetch_add(1, std::memory_order_relaxed)) < rows;) fn(y);
     });
