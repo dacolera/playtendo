@@ -702,17 +702,40 @@ void PandoraCore::ai_run(uint64_t cycles) {
     // Amostras de saida em 48 kHz: pega a amostra do AI no instante certo.
     const double vi_hz = region_ == Region::PAL ? kViHzPal : kViHzNtsc;
     const double dac_hz = vi_hz / double((ai_.dacrate & 0x3FFF) + 1);
+    const bool running = (ai_.control & 1) && ai_.cur_left && (ai_.dacrate & 0x3FFF);
+    const uint64_t cyc_per_sample = uint64_t(kCpuHz / dac_hz);
     sys_.audio_accum += cycles * kAudioRate;
     const uint64_t per_out = uint64_t(kCpuHz);
+    if (sys_.audio_accum >= per_out && !running) {
+        // DAC parado segura a ultima amostra: o historico tambem.
+        for (int i = 0; i < 3; ++i) { ai_.hist_l[i] = ai_.last_l; ai_.hist_r[i] = ai_.last_r; }
+    }
+    // Saida em 48 kHz reconstruida das amostras do DAC por interpolacao
+    // cubica (Catmull-Rom) entre as duas do meio das quatro ultimas, na
+    // posicao do instante de saida (atraso de duas amostras do DAC). Segurar
+    // cada amostra ate a proxima deixa copias do espectro acima da metade da
+    // taxa do DAC, agudos que nao existem no som.
+    auto cubic = [](int y0, int y1, int y2, int y3, double t) {
+        const double a = 0.5 * (-y0 + 3 * y1 - 3 * y2 + y3), b = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3, c = 0.5 * (y2 - y0);
+        const double v = ((a * t + b) * t + c) * t + y1;
+        return int16_t(std::clamp(v, -32768.0, 32767.0));
+    };
     while (sys_.audio_accum >= per_out) {
         sys_.audio_accum -= per_out;
-        audio_.push_back(ai_.last_l);
-        audio_.push_back(ai_.last_r);
+        double t = 1.0;
+        if (running && cyc_per_sample) {
+            // Instante desta saida dentro do trecho e, dali, quanto falta
+            // para a proxima amostra do DAC (ai_done conta do inicio do trecho).
+            const uint64_t at = cycles - std::min<uint64_t>(cycles, sys_.audio_accum / kAudioRate);
+            const uint64_t left = sys_.ai_done > at ? std::min<uint64_t>(sys_.ai_done - at, cyc_per_sample) : 0;
+            t = 1.0 - double(left) / double(cyc_per_sample);
+        }
+        audio_.push_back(cubic(ai_.hist_l[0], ai_.hist_l[1], ai_.hist_l[2], ai_.last_l, t));
+        audio_.push_back(cubic(ai_.hist_r[0], ai_.hist_r[1], ai_.hist_r[2], ai_.last_r, t));
     }
-    if (!(ai_.control & 1) || ai_.cur_left == 0 || (ai_.dacrate & 0x3FFF) == 0) return;
+    if (!running) return;
     // Consome amostras do buffer no ritmo do DAC (ciclos da CPU por amostra).
     // ai_done: ciclos ate a proxima amostra do DAC.
-    const uint64_t cyc_per_sample = uint64_t(kCpuHz / dac_hz);
     if (sys_.ai_done > cyc_per_sample) sys_.ai_done = cyc_per_sample;
     uint64_t budget = cycles;
     while (budget && ai_.cur_left) {
@@ -724,6 +747,8 @@ void PandoraCore::ai_run(uint64_t cycles) {
         sys_.ai_done = cyc_per_sample;
         const uint32_t a = ai_.cur_addr & (uint32_t(rdram_.size()) - 1);
         rdp_touch(a, 4, false);
+        ai_.hist_l[0] = ai_.hist_l[1]; ai_.hist_l[1] = ai_.hist_l[2]; ai_.hist_l[2] = ai_.last_l;
+        ai_.hist_r[0] = ai_.hist_r[1]; ai_.hist_r[1] = ai_.hist_r[2]; ai_.hist_r[2] = ai_.last_r;
         if (a + 4 <= rdram_.size()) {
             ai_.last_l = int16_t((rdram_[a] << 8) | rdram_[a + 1]);
             ai_.last_r = int16_t((rdram_[a + 2] << 8) | rdram_[a + 3]);
