@@ -35,7 +35,8 @@ template <class T> static T vk_init(VkStructureType type) {
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool)          \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                \
     X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch)   \
-    X(vkCmdPipelineBarrier) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus)
+    X(vkCmdPipelineBarrier) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCmdCopyBuffer)
 
 struct VkCompute::Fns {
 #define PT_DECL(n) PFN_##n n = nullptr;
@@ -126,6 +127,7 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
         p2.pNext = &hp;
         f.vkGetPhysicalDeviceProperties2(phys, &p2);
         c->name_ = p2.properties.deviceName;
+        c->ts_period_ = double(p2.properties.limits.timestampPeriod);
         c->import_align_ = size_t(hp.minImportedHostPointerAlignment);
     }
 
@@ -141,6 +143,7 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
         if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) fam = int(i);
     if (fam < 0) return fail("sem fila de compute");
     c->family_ = uint32_t(fam);
+    const bool ts = qf[fam].timestampValidBits != 0 && c->ts_period_ > 0;
 
     const float prio = 1.0f;
     auto qci = vk_init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
@@ -190,6 +193,14 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
     VkFence fence = VK_NULL_HANDLE;
     if (f.vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) return fail("vkCreateFence falhou");
     c->fence_ = U(fence);
+    // Dois carimbos de tempo por envio (inicio e fim): o tempo da GPU sai em gpu_seconds().
+    if (ts) {
+        auto qpi = vk_init<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = 2;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        if (f.vkCreateQueryPool(dev, &qpi, nullptr, &qp) == VK_SUCCESS) c->query_ = U(qp);
+    }
     return c;
 }
 
@@ -200,6 +211,7 @@ VkCompute::~VkCompute() {
         VkDevice dev = H<VkDevice>(device_);
         f.vkDeviceWaitIdle(dev);
         if (fence_) f.vkDestroyFence(dev, H<VkFence>(fence_), nullptr);
+        if (query_) f.vkDestroyQueryPool(dev, H<VkQueryPool>(query_), nullptr);
         if (pool_) f.vkDestroyCommandPool(dev, H<VkCommandPool>(pool_), nullptr);
         f.vkDestroyDevice(dev, nullptr);
     }
@@ -228,7 +240,7 @@ bool VkCompute::import_host(void* ptr, size_t size, Buffer& out) {
     auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     bci.pNext = &ebi;
     bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkBuffer buf = VK_NULL_HANDLE;
     if (f.vkCreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
     VkMemoryRequirements req;
@@ -252,7 +264,7 @@ bool VkCompute::import_host(void* ptr, size_t size, Buffer& out) {
     return true;
 }
 
-bool VkCompute::alloc_host(size_t size, Buffer& out) {
+bool VkCompute::alloc_host(size_t size, Buffer& out, bool readback) {
     Fns& f = *f_;
     VkDevice dev = H<VkDevice>(device_);
     auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
@@ -262,11 +274,12 @@ bool VkCompute::alloc_host(size_t size, Buffer& out) {
     if (f.vkCreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
     VkMemoryRequirements req;
     f.vkGetBufferMemoryRequirements(dev, buf, &req);
-    // Memoria do sistema (cacheada quando houver), nao a da placa vista pela
-    // BAR: a CPU escreve as listas a cada envio e le o COMBINED de volta.
+    // Entrada (a CPU so escreve, em sequencia): memoria da placa vista pela
+    // BAR, que o shader le sem atravessar o PCIe. Leitura de volta pela CPU:
+    // memoria do sistema cacheada, porque ler a BAR da CPU e muito lento.
     const uint32_t hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t type = memory_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (type == ~0u) type = memory_type(req.memoryTypeBits, hv, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t type = readback ? memory_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                             : memory_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type == ~0u) type = memory_type(req.memoryTypeBits, hv);
     auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     mai.allocationSize = req.size;
@@ -281,6 +294,56 @@ bool VkCompute::alloc_host(size_t size, Buffer& out) {
     f.vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &map);
     out = Buffer{U(buf), U(mem), map, size};
     return true;
+}
+
+bool VkCompute::alloc_device(size_t size, Buffer& out) {
+    Fns& f = *f_;
+    VkDevice dev = H<VkDevice>(device_);
+    auto bci = vk_init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (f.vkCreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    f.vkGetBufferMemoryRequirements(dev, buf, &req);
+    const uint32_t type = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (type == ~0u || f.vkAllocateMemory(dev, &mai, nullptr, &mem) != VK_SUCCESS) {
+        f.vkDestroyBuffer(dev, buf, nullptr);
+        return false;
+    }
+    f.vkBindBufferMemory(dev, buf, mem, 0);
+    out = Buffer{U(buf), U(mem), nullptr, size};
+    return true;
+}
+
+void VkCompute::copy(const Buffer& src, const Buffer& dst, const std::vector<Region>& regions) {
+    if (regions.empty()) return;
+    begin();
+    std::vector<VkBufferCopy> r(regions.size());
+    for (size_t i = 0; i < regions.size(); ++i) r[i] = VkBufferCopy{regions[i].src, regions[i].dst, regions[i].size};
+    f_->vkCmdCopyBuffer(H<VkCommandBuffer>(cmd_), H<VkBuffer>(src.buf), H<VkBuffer>(dst.buf), uint32_t(r.size()), r.data());
+}
+
+void VkCompute::barrier_transfer_compute(bool to_compute) {
+    if (!recording_) return;
+    auto mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    VkPipelineStageFlags src, dst;
+    if (to_compute) {
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        src = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    } else {
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    f_->vkCmdPipelineBarrier(H<VkCommandBuffer>(cmd_), src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void VkCompute::release(Buffer& b) {
@@ -379,6 +442,10 @@ void VkCompute::begin() {
     auto bi = vk_init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     f_->vkBeginCommandBuffer(cmd, &bi);
+    if (query_) {
+        f_->vkCmdResetQueryPool(cmd, H<VkQueryPool>(query_), 0, 2);
+        f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, H<VkQueryPool>(query_), 0);
+    }
     recording_ = true;
 }
 
@@ -405,12 +472,13 @@ void VkCompute::barrier() {
 void VkCompute::submit() {
     if (!recording_) return;
     VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_);
-    // As escritas dos shaders ficam visiveis para o host depois da fence.
+    // As escritas dos shaders e das copias ficam visiveis para o host depois da fence.
     auto mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    f_->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
+    f_->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (query_) f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, H<VkQueryPool>(query_), 1);
     f_->vkEndCommandBuffer(cmd);
     recording_ = false;
     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -433,6 +501,12 @@ void VkCompute::wait() {
     f_->vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     f_->vkResetFences(dev, 1, &fence);
     pending_ = false;
+    if (query_) {
+        uint64_t t[2] = {0, 0};
+        if (f_->vkGetQueryPoolResults(dev, H<VkQueryPool>(query_), 0, 2, sizeof t, t, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
+            gpu_ns_ += double(t[1] - t[0]) * ts_period_;
+    }
 }
 
 } // namespace playtendo::gfx

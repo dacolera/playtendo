@@ -7,6 +7,7 @@
 #include <climits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gfx_vulkan/vk_compute.hpp"
@@ -72,6 +73,7 @@ public:
     static std::unique_ptr<RdpGpu> create(std::string* err);
     ~RdpGpu();
     const std::string& device_name() const { return vk_->device_name(); }
+    double gpu_seconds() const { return vk_->gpu_seconds(); }
 
     // A GPU passa a enxergar a RDRAM e os bits ocultos (memoria alinhada por
     // PageAlloc, `*_bytes` ja arredondados).
@@ -105,9 +107,14 @@ private:
         uint32_t first_item;
         uint32_t key[4];
         uint32_t zi = 0;
-        bool zuse = false;  // algum estado de 1 ou 2 ciclos (grava Z)
-        int ymin = INT32_MAX, ymax = INT32_MIN;
+        bool zuse = false;  // algum estado de 1 ou 2 ciclos com Z ligado (le ou grava Z)
+        bool c12 = false, c34 = false;  // algum estado de 1 ou 2 ciclos / de copia ou preenchimento
+        int ymin = INT32_MAX, ymax = INT32_MIN, xmax = INT32_MIN;
     };
+    // Faixas de RDRAM (enderecos de 24 bits, [lo, hi)) que o trecho le e grava:
+    // cor e Z nas linhas usadas.
+    using Range = std::pair<uint64_t, uint64_t>;
+    static int seg_ranges(const Segment& sg, Range (&out)[4]);  // devolve quantas
     static bool seg_writes(const Segment& sg, uint64_t lo, uint64_t hi);
     uint32_t tmem_version();
     std::vector<Segment> inflight_segs_;
@@ -115,7 +122,14 @@ private:
     uint32_t ntmem_ = 0;
     void upload_and_dispatch();
     std::unique_ptr<gfx::VkCompute> vk_;
-    gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, states_buf_, items_buf_, rows_buf_, tmem_buf_, comb_buf_;
+    // RDRAM e bits ocultos: os do host (importados) e uma copia na memoria da
+    // placa, onde o shader trabalha. Cada lote copia para la as faixas dos
+    // seus trechos e as copia de volta no fim: pixel a pixel pelo PCIe era
+    // ordens de grandeza mais lento.
+    gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, rdram_dev_, hidden_dev_;
+    gfx::VkCompute::Buffer states_buf_, items_buf_, rows_buf_, tmem_buf_, comb_buf_;
+    std::vector<Range> ranges_;
+    std::vector<gfx::VkCompute::Region> regions_;
     const uint8_t* tmem_ = nullptr;
     int32_t* comb_ = nullptr;
     uint32_t inflight_items_ = 0;  // itens do lote enviado (a GPU grava um COMBINED por item)

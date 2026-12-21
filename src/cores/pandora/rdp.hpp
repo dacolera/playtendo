@@ -69,7 +69,12 @@ public:
     }
     // RDP em Vulkan compute (docs/pandora_rdp_gpu.md). false, com o motivo em
     // info, se nao ha GPU adequada; com true, info traz o nome da GPU.
-    bool set_gpu(bool on, std::string* info = nullptr);
+    // background: o dispositivo (uns 0,2 s) e criado numa thread e o RDP segue
+    // no software ate ele ficar pronto; o resultado e o mesmo nos dois, entao
+    // a troca no meio da lista nao muda nada. Devolve true e o motivo de uma
+    // falha fica em gpu_error().
+    bool set_gpu(bool on, std::string* info = nullptr, bool background = false);
+    const std::string& gpu_error() const { return gpu_err_; }
     bool gpu_on() const { return gpu_ != nullptr; }
     const RdpGpu* gpu() const { return gpu_.get(); }
     // Bits ocultos da RDRAM (o 9o bit de cada byte): 2 por pixel de 16 bits,
@@ -310,6 +315,14 @@ private:
     std::vector<uint8_t, PageAlloc<uint8_t>> hidden_;
     size_t rdram_bytes_ = 0;
     std::unique_ptr<RdpGpu> gpu_;
+    // Criacao em segundo plano (set_gpu com background): a thread deixa o
+    // dispositivo em gpu_next_ e liga gpu_ready_; quem executa comandos adota.
+    std::thread gpu_init_;
+    std::unique_ptr<RdpGpu> gpu_next_;
+    std::atomic<bool> gpu_ready_{false};
+    std::string gpu_err_, gpu_next_err_;
+    void adopt_gpu();
+    void stop_gpu_init();
     size_t deferred_done_ = 0;  // palavras executadas cujo trabalho na GPU ainda nao acabou (async_loop)
     bool use_gpu() const { return gpu_ && !hook_; }
     bool gpu_takes(const uint64_t* w, uint32_t op) const;  // o comando pode seguir com trabalho na GPU

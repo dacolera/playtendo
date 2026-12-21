@@ -47,14 +47,14 @@ const uint kTri = 0u, kRect = 1u;
 const int T_FORMAT = 0, T_SIZE = 1, T_LINE = 2, T_TMEM = 3, T_PALETTE = 4, T_CT = 5, T_MT = 6, T_MASK_T = 7,
           T_SHIFT_T = 8, T_CS = 9, T_MS = 10, T_MASK_S = 11, T_SHIFT_S = 12, T_SL = 13, T_TL = 14, T_SH = 15, T_TH = 16;
 
-layout(std430, binding = 0) buffer Rdram { uint8_t rdram[]; };
-layout(std430, binding = 1) buffer Hidden { uint8_t hidden[]; };
-layout(std430, binding = 2) readonly buffer States { State st[]; };
-layout(std430, binding = 3) readonly buffer Items { Item it[]; };
-layout(std430, binding = 4) readonly buffer Rows { uint rows[]; };
-layout(std430, binding = 5) readonly buffer Tmem { uint8_t tmem[]; };
+layout(std430, binding = 0) restrict buffer Rdram { uint8_t rdram[]; };
+layout(std430, binding = 1) restrict buffer Hidden { uint8_t hidden[]; };
+layout(std430, binding = 2) restrict readonly buffer States { State st[]; };
+layout(std430, binding = 3) restrict readonly buffer Items { Item it[]; };
+layout(std430, binding = 4) restrict readonly buffer Rows { uint rows[]; };
+layout(std430, binding = 5) restrict readonly buffer Tmem { uint8_t tmem[]; };
 // COMBINED do ultimo pixel de 1 ou 2 ciclos de cada item (-1: nenhum).
-layout(std430, binding = 6) writeonly buffer CombOut { ivec4 comb_out[]; };
+layout(std430, binding = 6) restrict writeonly buffer CombOut { ivec4 comb_out[]; };
 
 layout(push_constant) uniform Push {
     uint row_base;   // inicio desta faixa em rows: nrows pares (inicio, quantos), depois os indices

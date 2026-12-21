@@ -100,7 +100,8 @@ public:
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     // RDP em Vulkan compute; false (motivo em info) sem GPU adequada.
-    bool set_rdp_gpu(bool on, std::string* info = nullptr) { return rdp_.set_gpu(on, info); }
+    bool set_rdp_gpu(bool on, std::string* info = nullptr, bool background = false) { return rdp_.set_gpu(on, info, background); }
+    const std::string& rdp_gpu_error() const { return rdp_.gpu_error(); }
     const RdpGpu* rdp_gpu() const { return rdp_.gpu(); }
     // EEPROM do cartucho: 0 (nenhuma), 4 ou 16 Kbit. Sem chamar, vem da tabela
     // de jogos (save_db) ao carregar a ROM.

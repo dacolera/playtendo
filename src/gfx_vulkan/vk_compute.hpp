@@ -38,7 +38,9 @@ public:
     // A GPU passa a ler e gravar `ptr` direto (alinhado a import_alignment()).
     bool import_host(void* ptr, size_t size, Buffer& out);
     // Buffer do host mapeado e coerente, para listas que a CPU monta.
-    bool alloc_host(size_t size, Buffer& out);
+    bool alloc_host(size_t size, Buffer& out, bool readback = false);
+    // Buffer so da GPU (memoria da placa), para copias que o shader usa de perto.
+    bool alloc_device(size_t size, Buffer& out);
     void release(Buffer& b);
 
     // Pipeline com `buffers` storage buffers nos bindings 0.. e `push` bytes
@@ -54,16 +56,23 @@ public:
     void begin();
     void dispatch(const Pipeline& p, const void* push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     void barrier();   // escritas dos shaders visiveis para os proximos despachos
+    struct Region { uint64_t src, dst, size; };
+    void copy(const Buffer& src, const Buffer& dst, const std::vector<Region>& regions);  // regioes de dst sem sobreposicao
+    // Copias visiveis para os despachos seguintes (true) ou escritas dos despachos para as copias seguintes (false).
+    void barrier_transfer_compute(bool to_compute);
     void submit();
     void wait();
     bool busy() const { return pending_; }
+    // Tempo somado de execucao na GPU dos envios ja esperados (0 sem carimbos de tempo).
+    double gpu_seconds() const { return gpu_ns_ * 1e-9; }
 
 private:
     VkCompute() = default;
     struct Fns;
     std::unique_ptr<Fns> f_;
     void* lib_ = nullptr;
-    uint64_t instance_ = 0, phys_ = 0, device_ = 0, queue_ = 0, pool_ = 0, cmd_ = 0, fence_ = 0;
+    uint64_t instance_ = 0, phys_ = 0, device_ = 0, queue_ = 0, pool_ = 0, cmd_ = 0, fence_ = 0, query_ = 0;
+    double ts_period_ = 0, gpu_ns_ = 0;
     uint32_t family_ = 0;
     size_t import_align_ = 4096;
     bool recording_ = false, pending_ = false;

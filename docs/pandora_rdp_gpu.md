@@ -127,6 +127,37 @@ GPU leva dezenas de microssegundos por lote); o proximo passo e encurtar o
 shader (sem o vetor local de 56 entradas e sem copiar o registro de estado
 inteiro por item).
 
+Etapa 6 (medida antes de otimizar):
+- Carimbos de tempo por envio (vkCmdWriteTimestamp): o RDPGPU do
+  pandora_run mostra o tempo de execucao na GPU (gpu=). Com --rdp-threads 0
+  os lotes ficam deterministicos (variacao abaixo de 0,5%), bom para comparar
+  versoes do shader.
+- Mexidas no shader medidas e descartadas: ler o registro de estado direto do
+  buffer em vez da copia, selecionar as entradas do combinador sem o vetor de
+  56, TMEM em memoria compartilhada e grupos de 128 a 512 threads ficaram
+  iguais ou piores no RTX 4090. Ficou so o restrict nos buffers (neutro).
+- O gargalo real era a RDRAM: o shader lia e gravava byte a byte a memoria do
+  host pelo PCIe. Agora ha uma copia da RDRAM e dos bits ocultos na memoria da
+  placa; cada lote copia para la (vkCmdCopyBuffer) as linhas com itens de cada
+  trecho (cor com a largura em bytes de cada modo usado e Z so com Z ligado),
+  roda e copia as mesmas linhas de volta. So linhas com itens: sao as que o
+  Rdp marca como escritas (a CPU espera para mexer nelas); copiar as linhas
+  entre duas primitivas, ou o Z desligado, apagava escritas da CPU feitas
+  durante o lote (Perfect Dark e GoldenEye).
+- A marcacao do Rdp para imagens de 4 e 8 bits agora comeca a faixa com 1
+  byte por pixel (copia e preenchimento), como RdpGpu::seg_ranges.
+- As listas (estados, itens, linhas, TMEM) vao para a memoria da placa vista
+  pela BAR; so o COMBINED, que a CPU le de volta, fica na memoria do sistema.
+- O dispositivo Vulkan (uns 0,2 s) e criado numa thread (set_gpu com
+  background, usado pelo pandora_run); o RDP segue no software ate ele ficar
+  pronto e adota a GPU entre dois comandos.
+
+Resultado (900 quadros, software contra --rdp-gpu): Resident Evil 2 1,71 s
+contra 1,54 s (antes 3,9 s com a GPU: 2,46 s de GPU caiu para 0,09 s);
+Pokemon Snap 5,89 contra 3,71; F-Zero X 2,27 contra 1,12; World Driver 1,23
+contra 0,94; Perfect Dark 2,08 contra 1,79; os outros empatam (a CPU
+emulada e o limite neles).
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os

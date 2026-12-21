@@ -186,6 +186,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
 
 bool Rdp::execute(const uint64_t* w, uint32_t op) {
     const uint64_t w0 = w[0];
+    if (gpu_ready_.load(std::memory_order_acquire)) [[unlikely]] adopt_gpu();
     if (gpu_ && gpu_->pending() && !gpu_takes(w, op)) gpu_->finish();
     if (trace_) std::fprintf(trace_, "RDP %02X %016llX\n", op, static_cast<unsigned long long>(w0));
     switch (op) {
@@ -2049,7 +2050,10 @@ void Rdp::for_rows(int rows, const std::function<void(int)>& fn) {
 
 // ---------------------------------------------------------------- modo assincrono
 
-Rdp::~Rdp() { set_async(false, nullptr, nullptr, 0); }
+Rdp::~Rdp() {
+    set_async(false, nullptr, nullptr, 0);
+    stop_gpu_init();
+}
 
 void Rdp::set_async(bool on, uint8_t* ld_marks, uint8_t* st_marks, uint32_t pages) {
     if (async_thread_.joinable()) {
@@ -2268,10 +2272,12 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         y1 = std::min<int64_t>(y1, int64_t((p.sc_yl + 3) >> 2) - 1);
         if (y1 < y0) break;
         const uint64_t w = p.ci_width;
-        // Em 1 e 2 ciclos a imagem de cor abaixo de 32 bits e acessada com 16.
-        const uint64_t bpp = p.ci_size == 3 ? 4 : 2;
-        auto put = [&](uint64_t base, uint64_t b, uint64_t (&range)[2]) {
-            const uint64_t lo = base + uint64_t(y0) * w * b, hi = base + uint64_t(y1 + 1) * w * b;
+        // Em 1 e 2 ciclos a imagem de cor abaixo de 32 bits e acessada com 16;
+        // em 4 e 8 bits copia e preenchimento usam 1 byte por pixel, entao a
+        // faixa comeca na linha y0 com 1 byte e termina na y1 com 2.
+        const uint64_t bpp = p.ci_size == 3 ? 4 : 2, blo = p.ci_size <= 1 ? 1 : bpp;
+        auto put = [&](uint64_t base, uint64_t b0, uint64_t b, uint64_t (&range)[2]) {
+            const uint64_t lo = base + uint64_t(y0) * w * b0, hi = base + uint64_t(y1 + 1) * w * b;
             if (lo >= range[0] && hi <= range[1]) {
                 // Faixa ja marcada: muda o ultimo escritor e repoe a marca de
                 // escrita pendente, que um sync_load pode ter apagado bloco a
@@ -2292,9 +2298,9 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
                 range[1] = hi;
             }
         };
-        put(p.ci_addr, bpp, p.ci_range);
+        put(p.ci_addr, blo, bpp, p.ci_range);
         const uint32_t cycle = (p.other_modes >> 52) & 3;
-        if (cycle < 2 && (p.other_modes & 0x30)) put(p.zi_addr, 2, p.zi_range);
+        if (cycle < 2 && (p.other_modes & 0x30)) put(p.zi_addr, 2, 2, p.zi_range);
         break;
     }
     default: break;
@@ -2303,10 +2309,22 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
 
 // ---------------------------------------------------------------- GPU
 
-bool Rdp::set_gpu(bool on, std::string* info) {
+bool Rdp::set_gpu(bool on, std::string* info, bool background) {
     sync();
+    stop_gpu_init();
     gpu_.reset();
+    gpu_err_.clear();
     if (!on) return true;
+    if (background) {
+        gpu_init_ = std::thread([this] {
+            std::string err;
+            gpu_next_ = RdpGpu::create(&err);
+            if (!gpu_next_) gpu_next_err_ = err;
+            gpu_ready_.store(true, std::memory_order_release);
+        });
+        if (info) *info = "iniciando em segundo plano";
+        return true;
+    }
     std::string err;
     gpu_ = RdpGpu::create(&err);
     if (!gpu_) {
@@ -2321,6 +2339,31 @@ bool Rdp::set_gpu(bool on, std::string* info) {
     }
     if (!gpu_ && info) *info = "a GPU nao importou a RDRAM";
     return gpu_ != nullptr;
+}
+
+// Chamado por quem executa comandos (ou com a fila parada), entre comandos.
+void Rdp::adopt_gpu() {
+    gpu_init_.join();
+    gpu_ready_.store(false, std::memory_order_relaxed);
+    gpu_ = std::move(gpu_next_);
+    if (!gpu_) {
+        gpu_err_ = gpu_next_err_;
+        return;
+    }
+    if (rdram_) bind_gpu();
+    if (gpu_) {
+        gpu_->set_tmem(s.tmem);
+        gpu_->set_comb(s.comb);
+    } else {
+        gpu_err_ = "a GPU nao importou a RDRAM";
+    }
+}
+
+void Rdp::stop_gpu_init() {
+    if (!gpu_init_.joinable()) return;
+    gpu_init_.join();
+    gpu_ready_.store(false, std::memory_order_relaxed);
+    gpu_next_.reset();
 }
 
 void Rdp::bind_gpu() {
