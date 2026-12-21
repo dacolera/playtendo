@@ -9,7 +9,7 @@
 //   --no-rsp-jit RSP so no interpretador
 //   --no-cpu-jit CPU so no interpretador
 //   --rdp-gpu    RDP em Vulkan compute (sem GPU adequada, avisa e segue no software)
-//   --vi-async   VI em outra thread (cada quadro termina um quarto de campo depois do vblank)
+//   --vi-async   VI em outra thread (cada quadro termina meio campo depois do vblank)
 //   --emux       mostra o texto das extensoes de emulador (XLOG) do homebrew
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
