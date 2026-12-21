@@ -71,6 +71,25 @@ primeiro x e no inicio da span (copia em grupos de 4 pixels). Para ver se um
 caminho roda na GPU, desligar a gravacao dele no shader e conferir que hashes
 passam a diferir (na copia: 18 ROMs de teste e 2 jogos do jitcheck).
 
+Etapa 3: primitivas de 1 e 2 ciclos sem textura vao para a GPU nas mesmas
+condicoes do caminho paralelo do software (Rdp::parallel_ok, conferido ate o
+fim do scissor): um sorteio de ruido por pixel, sem COMBINED no primeiro
+ciclo, cor e Z sem sobreposicao. A CPU conta os pixels cobertos por linha e
+manda o estado do gerador no inicio de cada uma; dentro da linha a GPU soma
+os cobertos antes de cada pixel (blocos de 64 com mascara em memoria
+compartilhada). Cada item devolve o COMBINED do ultimo pixel, que vira s.comb
+quando o lote termina. As primitivas que ficam no software esperam a GPU
+antes (gpu_wait).
+
+tests/test_pandora_rdp_gpu.cpp roda listas de comandos aleatorias no software
+e na GPU e compara RDRAM, bits ocultos, ruido e COMBINED depois de cada uma;
+pegou todas as mutacoes testadas (prefixo do ruido, COMBINED, correcao do
+shade, precisao do Z), que os jogos e as ROMs de teste nao pegavam.
+
+Desempenho nesta etapa: com --rdp-gpu os jogos ficam de 4% a 17% mais lentos,
+porque as primitivas com textura ainda rodam no software e cada uma espera a
+GPU. A etapa 4 (textura) e a 5 (lotes) resolvem isso.
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os

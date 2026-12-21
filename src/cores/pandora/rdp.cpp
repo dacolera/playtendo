@@ -1344,6 +1344,31 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
         return;
     }
     if (!fillcopy) prepare_plan();
+    if (use_gpu() && !fillcopy) {
+        if (gpu_pixel_ok(textured)) {
+            if (cx0 > cx1 || cy0 > cy1) return;
+            GpuState gs = gpu_state(cycle, 0);
+            gpu_pixel_state(gs);
+            const uint32_t st = gpu_->state(gs);
+            const uint32_t width = uint32_t(cx1 - cx0 + 1);
+            const uint32_t noise0 = s.noise;
+            GpuItem it{};
+            it.kind = GpuItem::kRect;
+            it.x0 = cx0;
+            it.x1 = cx1;
+            it.state = st;
+            it.p[0] = x0;
+            it.p[1] = y0;
+            for (int y = cy0; y <= cy1; ++y) {
+                it.y = y;
+                it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, uint32_t(y - cy0) * width));
+                gpu_->item(it);
+            }
+            s.noise = lcg_jump(noise0, uint32_t(cy1 - cy0 + 1) * width);
+            return;
+        }
+        gpu_wait();
+    }
     int32_t S = 0, T = 0, dsdx = 0, dtdy = 0;
     if (textured) {
         S = int16_t(w[1] >> 48);
@@ -1641,6 +1666,52 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     r.noise_at = 0;
         return true;
     };
+
+    if (use_gpu() && cycle < 2) {
+        if (gpu_pixel_ok(tex)) {
+            GpuState gs = gpu_state(cycle, t.tile);
+            gpu_pixel_state(gs);
+            gs.dzpix = t.dzpix;
+            for (int k = 0; k < 5; ++k) {
+                const int a = k < 4 ? k : 7;
+                gs.sddx[k] = t.ddx[a];
+                gs.sddy[k] = t.ddy[a];
+            }
+            const uint32_t st = gpu_->state(gs);
+            uint32_t at = 0;
+            const uint32_t noise0 = s.noise;
+            for (int y = yfirst; y <= ylast; ++y) {
+                TriRow r;
+                if (!setup_row(y, r)) continue;
+                const uint32_t n = tri_row_count(r);
+                if (!n) continue;
+                GpuItem it{};
+                it.y = y;
+                it.x0 = r.x0;
+                it.x1 = r.x1;
+                it.state = st;
+                for (int i = 0; i < 4; ++i) {
+                    it.left[i] = r.left[i];
+                    it.right[i] = r.right[i];
+                    if (r.valid[i]) it.valid |= 1u << i;
+                }
+                it.in_lo = int32_t(std::clamp<int64_t>(r.in_lo, INT32_MIN, INT32_MAX));
+                it.in_hi = int32_t(std::clamp<int64_t>(r.in_hi, INT32_MIN, INT32_MAX));
+                it.full = r.full;
+                for (int k = 0; k < 5; ++k) {
+                    const uint64_t v = uint64_t(r.v0[k < 4 ? k : 7]);
+                    it.p[9 + 2 * k] = int32_t(uint32_t(v));
+                    it.p[9 + 2 * k + 1] = int32_t(uint32_t(v >> 32));
+                }
+                it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, at));
+                at += n;
+                gpu_->item(it);
+            }
+            s.noise = lcg_jump(noise0, at);
+            return;
+        }
+        gpu_wait();
+    }
 
     // Sem ruido no combiner os valores do gerador nao importam, so quantos
     // passos foram dados: cada thread prepara e desenha as suas linhas numa
@@ -2204,7 +2275,10 @@ bool Rdp::set_gpu(bool on, std::string* info) {
     }
     if (info) *info = gpu_->device_name();
     if (rdram_) bind_gpu();
-    if (gpu_) gpu_->set_tmem(s.tmem);
+    if (gpu_) {
+        gpu_->set_tmem(s.tmem);
+        gpu_->set_comb(s.comb);
+    }
     if (!gpu_ && info) *info = "a GPU nao importou a RDRAM";
     return gpu_ != nullptr;
 }
@@ -2233,6 +2307,27 @@ GpuState Rdp::gpu_state(uint32_t cycle, uint32_t tile) const {
     return g;
 }
 
+bool Rdp::gpu_pixel_ok(bool tex) const {
+    if (tex) return false;
+    const int sy1 = int((s.sc_yl + 3) >> 2) - 1;
+    return sy1 >= 0 && parallel_ok(0, sy1);
+}
+
+void Rdp::gpu_pixel_state(GpuState& g) const {
+    g.zi_addr = s.zi_addr;
+    g.prim_z = (s.prim_z & 0x7FFF) << 3;
+    g.prim_dz = s.prim_dz & 0xFFFF;
+    g.blend = s.blend_color;
+    g.fog = s.fog_color;
+    const uint8_t* idx[4] = {&plan_.a[0][0], &plan_.b[0][0], &plan_.c[0][0], &plan_.d[0][0]};
+    for (int k = 0; k < 4; ++k)
+        for (int h = 0; h < 2; ++h)
+            g.plan[k * 2 + h] = uint32_t(idx[k][h * 4]) | uint32_t(idx[k][h * 4 + 1]) << 8 |
+                                uint32_t(idx[k][h * 4 + 2]) << 16 | uint32_t(idx[k][h * 4 + 3]) << 24;
+    std::copy(std::begin(plan_.slot), std::end(plan_.slot), g.slot);
+    if (plan_uses_noise()) g.flags |= GpuState::kNoise;
+}
+
 // Comandos que podem rodar com trabalho ainda na GPU: os que so mudam estado
 // e as primitivas que a GPU faz. Os demais (cargas da TMEM, primitivas no
 // software) leem ou gravam a RDRAM e esperam a GPU antes.
@@ -2241,7 +2336,10 @@ bool Rdp::gpu_takes(const uint64_t*, uint32_t op) const {
     switch (op) {
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
     case 0x24: case 0x25: case 0x36:
-        return cycle >= 2;  // preenchimento e copia
+        // Preenchimento e copia; em 1 e 2 ciclos a primitiva decide e espera
+        // a GPU se ficar no software (gpu_wait).
+        (void)cycle;
+        return true;
     case 0x30: case 0x33: case 0x34:
         return false;
     default:

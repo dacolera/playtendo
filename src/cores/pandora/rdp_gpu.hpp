@@ -20,9 +20,19 @@ struct GpuState {
     // shift_t, cs, ms, mask_s, shift_s, sl, tl, sh, th.
     uint32_t tile[17];
     int32_t ddx[3];   // passo de s, t e w por x (triangulo)
-    uint32_t flags;   // kTex, kPersp, kGroupCopy
+    uint32_t flags;   // kTex, kPersp, kGroupCopy, kNoise
+    // Ciclos 1 e 2 (Rdp::prepare_plan e span_pixel): imagem de Z, Z e dz da
+    // primitiva, dz do triangulo, cores do blender e da neblina, indices do
+    // combiner (a, b, c, d [ciclo][canal], 4 por palavra) e valores fixos
+    // das entradas.
+    uint32_t zi_addr, prim_z, prim_dz;
+    int32_t dzpix;
+    uint32_t blend, fog;
+    uint32_t plan[8];
+    int32_t slot[56];
+    int32_t sddx[5], sddy[5];  // passos do shade (r, g, b, a) e do Z em x e em y
     uint32_t pad_[3];
-    static constexpr uint32_t kTex = 1, kPersp = 2, kGroupCopy = 4;
+    static constexpr uint32_t kTex = 1, kPersp = 2, kGroupCopy = 4, kNoise = 8;
 };
 struct GpuItem {
     int32_t y, x0, x1;
@@ -33,12 +43,15 @@ struct GpuItem {
     uint32_t full;        // cobertura nessa faixa
     uint32_t kind;        // kTri ou kRect
     // Retangulo: x e y do canto nao cortado, S, T, DsDx, DtDy, flip.
-    // Triangulo: s, t e w no primeiro x (int64 em pares lo/hi) e s, t e w
-    // no inicio da span (copia em grupos de 4).
-    int32_t p[15];
+    // Triangulo: s, t e w no primeiro x (int64 em pares lo/hi, p[0..5]), s, t
+    // e w no inicio da span (copia em grupos de 4, p[6..8]), shade r, g, b, a
+    // (p[9..16]) e Z (p[17..18]) no primeiro x.
+    // Os dois: estado do gerador de ruido no primeiro pixel da linha (p[19]).
+    int32_t p[23];
     static constexpr uint32_t kTri = 0, kRect = 1;
+    static constexpr int kNoiseAt = 19;
 };
-static_assert(sizeof(GpuState) == 128 && sizeof(GpuItem) == 128);
+static_assert(sizeof(GpuState) == 448 && sizeof(GpuItem) == 160);
 
 class RdpGpu {
 public:
@@ -54,11 +67,14 @@ public:
     // TMEM do RDP: copiada para a GPU a cada envio. Toda carga da TMEM espera a
     // GPU antes, entao dentro de um lote ela nao muda.
     void set_tmem(const uint8_t* tmem) { tmem_ = tmem; }
+    // COMBINED do RDP (s.comb): recebe o do ultimo pixel desenhado em 1 ou 2
+    // ciclos quando um lote termina.
+    void set_comb(int32_t* comb) { comb_ = comb; }
 
     // Registro de estado para os proximos itens (repete o ultimo se igual).
     uint32_t state(const GpuState& st);
     void item(const GpuItem& it);
-    bool pending() const { return !items_.empty() || vk_->busy(); }
+    bool pending() const { return !items_.empty() || inflight_items_ || vk_->busy(); }
     // Estatistica: itens e envios desde a criacao.
     uint64_t items_total() const { return items_total_; }
     uint64_t submits_total() const { return submits_total_; }
@@ -68,11 +84,14 @@ public:
 
 private:
     RdpGpu() = default;
-    struct Segment { uint32_t first_item; uint32_t key[3]; };
+    struct Segment { uint32_t first_item; uint32_t key[4]; };
     void upload_and_dispatch();
     std::unique_ptr<gfx::VkCompute> vk_;
-    gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, states_buf_, items_buf_, rows_buf_, tmem_buf_;
+    gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, states_buf_, items_buf_, rows_buf_, tmem_buf_, comb_buf_;
     const uint8_t* tmem_ = nullptr;
+    int32_t* comb_ = nullptr;
+    uint32_t inflight_items_ = 0;  // itens do lote enviado (a GPU grava um COMBINED por item)
+    void wait_and_collect();
     gfx::VkCompute::Pipeline pipe_;
     uint32_t rdram_size_ = 0, hidden_size_ = 0;
     std::vector<GpuState> states_;
