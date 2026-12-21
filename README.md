@@ -54,6 +54,20 @@ ctest --test-dir build --output-on-failure
 ./build/atlas_run jogo.sfc --frames 600 --png tela.png
 ```
 
+## Steam Deck
+
+`tools/deck/build.sh` compila o player do Pandora (`pandora_play`) com o Zig para
+o Deck (glibc 2.28, Zen 2) e gera `dist/playtendo-deck.tar.gz`. No Deck:
+
+```sh
+tar xzf playtendo-deck.tar.gz && ./playtendo/install.sh
+```
+
+O instalador copia para `~/Applications/playtendo` e, com o ES-DE (EmuDeck),
+registra o Pandora como emulador alternativo do Nintendo 64, sem mudar o padrão.
+Lê ROMs soltas, `.zip` e `.7z`; Select + Start sai gravando os saves. Detalhes em
+`tools/deck/README.txt`.
+
 ## Regras de identificação de ROM
 
 A chave do banco é o SHA-1 da ROM normalizada:

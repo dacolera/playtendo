@@ -5,12 +5,14 @@
 // dele. O frontend do PS5 e outro.
 //
 // Uso: pandora_play ROM [opcoes]
-//   ROM            .z64, .n64, .v64 ou .zip com a ROM dentro (lido com unzip)
+//   ROM            .z64, .n64, .v64, ou .zip/.7z com a ROM dentro (lidos com o
+//                  unzip ou o 7z do sistema)
 //   --scale P      janela com P% da tela (padrao 50), centralizada
 //   --display N    tela onde abrir (padrao 0, a principal)
 //   --fullscreen   abre em tela cheia (F11 alterna)
 //   --no-pak       sem Controller Pak no controle 1
 //   --saves DIR    pasta dos saves (padrao ~/.local/share/playtendo/saves)
+//   --rdp-gpu      RDP em Vulkan compute (sem GPU adequada, segue no software)
 //
 // O Controller Pak (DIR/<nome>.mpk) e a EEPROM (DIR/<nome>.eep) sao lidos ao
 // abrir e gravados a cada poucos segundos quando mudam e ao sair.
@@ -20,6 +22,8 @@
 // direito = botoes C, LB/RB = L/R, gatilhos = Z, Start = Start.
 // Teclado: setas = analogico, Enter = Start, Z = A, X = B, A = Z, Q/W = L/R,
 // I/K/J/L = botoes C, T/F/G/H = direcional, F11 = tela cheia, Esc = sair.
+// Sem teclado (Steam Deck): Select (Back) + Start juntos tambem saem, gravando
+// os saves. O SIGTERM do "Sair do jogo" da Steam chega como SDL_QUIT e grava.
 // F12 grava os proximos 120 quadros exibidos (PNG) e os registradores do VI
 // de cada um em ~/.local/share/playtendo/dumps/<nome>-<hora>/, para analisar
 // um defeito visual quadro a quadro.
@@ -32,6 +36,7 @@
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
 // de espera do audio e de apresentacao, e o minimo da fila de som.
 #include <dlfcn.h>
+#include <strings.h>
 #include <ctime>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -64,7 +69,7 @@ constexpr uint32_t kEvQuit = 0x100, kEvKeyDown = 0x300, kEvPadAdded = 0x653, kEv
 constexpr uint32_t kWinShown = 0x4, kWinResizable = 0x20, kWinFullDesktop = 0x1001;
 constexpr uint32_t kFmtRgb888 = 0x16161804, kAudioS16 = 0x8010;
 constexpr int kAxLX = 0, kAxLY = 1, kAxRX = 2, kAxRY = 3, kAxTL = 4, kAxTR = 5;
-constexpr int kBtA = 0, kBtB = 1, kBtX = 2, kBtY = 3, kBtStart = 6, kBtLB = 9, kBtRB = 10;
+constexpr int kBtA = 0, kBtB = 1, kBtX = 2, kBtY = 3, kBtBack = 4, kBtStart = 6, kBtLB = 9, kBtRB = 10;
 constexpr int kBtUp = 11, kBtDown = 12, kBtLeft = 13, kBtRight = 14;
 
 struct Sdl {
@@ -141,9 +146,10 @@ bool write_file(const std::string& path, std::span<const uint8_t> d) {
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
-// ROM de dentro de um .zip, pelo unzip do sistema (sem shell: o nome do
-// arquivo vai direto como argumento).
-std::vector<uint8_t> read_zip(const std::string& path) {
+// Saida padrao de um programa do sistema (sem shell: o nome do arquivo vai
+// direto como argumento). O codigo de saida nao conta: o unzip sai com 11
+// quando um dos padroes nao casa. A ROM e validada depois, no load_rom.
+std::vector<uint8_t> read_cmd(const std::vector<const char*>& args) {
     std::vector<uint8_t> d;
     int fd[2];
     if (pipe(fd) != 0) return d;
@@ -153,7 +159,10 @@ std::vector<uint8_t> read_zip(const std::string& path) {
         if (const int nul = open("/dev/null", O_WRONLY); nul >= 0) dup2(nul, 2);
         close(fd[0]);
         close(fd[1]);
-        execlp("unzip", "unzip", "-p", "-C", path.c_str(), "*.z64", "*.n64", "*.v64", nullptr);
+        std::vector<char*> argv;
+        for (const char* a : args) argv.push_back(const_cast<char*>(a));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
         _exit(127);
     }
     close(fd[1]);
@@ -167,6 +176,24 @@ std::vector<uint8_t> read_zip(const std::string& path) {
     close(fd[0]);
     int st = 0;
     waitpid(pid, &st, 0);
+    return d;
+}
+
+bool ends_with_ci(const std::string& s, const char* suf) {
+    const size_t n = std::strlen(suf);
+    return s.size() >= n && strncasecmp(s.c_str() + s.size() - n, suf, n) == 0;
+}
+
+// ROM de dentro de um .zip (unzip, ou 7z se faltar o unzip) ou de um .7z
+// (7z ou 7za). So os arquivos .z64, .n64 e .v64, sem diferenciar maiusculas.
+std::vector<uint8_t> read_archive(const std::string& path) {
+    const char* p = path.c_str();
+    std::vector<uint8_t> d;
+    if (ends_with_ci(path, ".zip")) d = read_cmd({"unzip", "-p", "-C", p, "*.z64", "*.n64", "*.v64"});
+    for (const char* sz : {"7z", "7za"}) {
+        if (!d.empty()) break;
+        d = read_cmd({sz, "e", "-so", "-ssc-", "-r", "-i!*.z64", "-i!*.n64", "-i!*.v64", "--", p});
+    }
     return d;
 }
 
@@ -188,12 +215,12 @@ int16_t dead(int16_t v) { return int16_t(std::abs(v) < 4000 ? 0 : v); }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--scale P] [--display N] [--fullscreen] [--no-pak] [--saves DIR]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--scale P] [--display N] [--fullscreen] [--no-pak] [--saves DIR] [--rdp-gpu]\n", argv[0]);
         return 2;
     }
     std::string rom_path = argv[1];
     int scale = 50, display = 0;
-    bool fullscreen = false, pak = true;
+    bool fullscreen = false, pak = true, rdp_gpu = false;
     const char* home = std::getenv("HOME");
     std::string saves = std::string(home ? home : ".") + "/.local/share/playtendo/saves";
     for (int i = 2; i < argc; ++i) {
@@ -203,15 +230,22 @@ int main(int argc, char** argv) {
         else if (a == "--fullscreen") fullscreen = true;
         else if (a == "--no-pak") pak = false;
         else if (a == "--saves" && i + 1 < argc) saves = argv[++i];
+        else if (a == "--rdp-gpu") rdp_gpu = true;
         else { std::fprintf(stderr, "opcao desconhecida: %s\n", a.c_str()); return 2; }
     }
 
-    const bool zip = rom_path.size() > 4 && (rom_path.compare(rom_path.size() - 4, 4, ".zip") == 0 || rom_path.compare(rom_path.size() - 4, 4, ".ZIP") == 0);
-    const std::vector<uint8_t> rom = zip ? read_zip(rom_path) : read_file(rom_path);
+    const bool archive = ends_with_ci(rom_path, ".zip") || ends_with_ci(rom_path, ".7z");
+    const std::vector<uint8_t> rom = archive ? read_archive(rom_path) : read_file(rom_path);
     pandora::PandoraCore core;
     if (rom.empty() || !core.load_rom(rom)) {
         std::fprintf(stderr, "nao consegui carregar a ROM %s\n", rom_path.c_str());
         return 3;
+    }
+    if (rdp_gpu) {
+        // O dispositivo Vulkan e criado em segundo plano; ate ficar pronto o
+        // RDP segue no software.
+        std::string info;
+        if (!core.set_rdp_gpu(true, &info, true)) std::fprintf(stderr, "RDP GPU indisponivel: %s\n", info.c_str());
     }
 
     make_dirs(saves);
@@ -256,7 +290,7 @@ int main(int argc, char** argv) {
     SdlRect b{0, 0, 1920, 1080};
     sdl.SDL_GetDisplayBounds(display, &b);
     const int w = b.w * scale / 100, h = b.h * scale / 100;
-    void* win = sdl.SDL_CreateWindow("Pandora", b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h, kWinShown | kWinResizable);
+    void* win = sdl.SDL_CreateWindow("playtendo", b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h, kWinShown | kWinResizable);
     if (!win) { std::fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.SDL_GetError()); return 1; }
     void* ren = sdl.SDL_CreateRenderer(win, -1, 0x2);  // acelerado, sem vsync
     if (!ren) { std::fprintf(stderr, "SDL_CreateRenderer: %s\n", sdl.SDL_GetError()); return 1; }
@@ -342,6 +376,7 @@ int main(int argc, char** argv) {
         if (pad) {
             auto btn = [&](int b, uint32_t n64) { if (sdl.SDL_GameControllerGetButton(pad, b)) p.buttons |= n64; };
             btn(kBtA, BTN_A); btn(kBtX, BTN_B); btn(kBtB, BTN_C_DOWN); btn(kBtY, BTN_C_UP);
+            if (sdl.SDL_GameControllerGetButton(pad, kBtBack) && sdl.SDL_GameControllerGetButton(pad, kBtStart)) break;
             btn(kBtStart, BTN_START); btn(kBtLB, BTN_L); btn(kBtRB, BTN_R);
             btn(kBtUp, BTN_UP); btn(kBtDown, BTN_DOWN); btn(kBtLeft, BTN_LEFT); btn(kBtRight, BTN_RIGHT);
             if (sdl.SDL_GameControllerGetAxis(pad, kAxTL) > 12000 || sdl.SDL_GameControllerGetAxis(pad, kAxTR) > 12000) p.buttons |= BTN_Z;
@@ -419,6 +454,11 @@ int main(int argc, char** argv) {
         if (++frame % 300 == 0) save();
     }
     save();
+    if (const auto* g = core.rdp_gpu())
+        std::fprintf(stderr, "RDP GPU %s: %llu envios, %.2f s de GPU\n", g->device_name().c_str(),
+                     static_cast<unsigned long long>(g->submits_total()), g->gpu_seconds());
+    else if (rdp_gpu && !core.rdp_gpu_error().empty())
+        std::fprintf(stderr, "RDP GPU indisponivel (%s): rodou no software\n", core.rdp_gpu_error().c_str());
     if (pad) sdl.SDL_GameControllerClose(pad);
     sdl.SDL_Quit();
     return 0;
