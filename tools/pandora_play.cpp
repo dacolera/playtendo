@@ -40,7 +40,8 @@
 // com o clock cheio passa a nao caber. Um quadro que deixa menos de 30% do
 // seu tempo livre faz a espera seguinte girar em vez de dormir (o clock
 // sobe); depois de 30 quadros seguidos com mais de 55% livres, volta a
-// dormir, e cenas leves nao gastam bateria a mais.
+// dormir, e cenas leves nao gastam bateria a mais. O jogo ja comeca
+// acordado: o boot (JIT compilando tudo pela primeira vez) e pesado.
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
 // de espera do audio e de apresentacao, o minimo da fila de som e quantos
 // quadros esperaram acordados.
@@ -336,8 +337,10 @@ int main(int argc, char** argv) {
     // Espera acordada (ver o comeco do arquivo).
     constexpr double kBusyBelow = 0.30, kSleepAbove = 0.55;
     constexpr int kLightToSleep = 30;
-    bool busy_wait = false;
+    bool busy_wait = !power_save;
     int light_frames = 0, st_busy = 0;
+    constexpr double kAudioPrime = 0.040;  // silencio na fila ao comecar
+    bool audio_primed = false;
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     int st_empty = 0;
@@ -436,6 +439,13 @@ int main(int argc, char** argv) {
                 light_frames = 0;
             }
             st_busy += busy_wait;
+            // Primeiro trecho de som: a fila comeca com silencio, para os
+            // solucos do boot nao virarem cortes.
+            if (!audio_primed) {
+                audio_primed = true;
+                const std::vector<int16_t> silence(size_t(kAudioPrime * 48000) * 2, 0);
+                sdl.SDL_QueueAudio(dev, silence.data(), uint32_t(silence.size() * sizeof(int16_t)));
+            }
             for (;;) {
                 const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
                 if (fill + chunk <= kAudioLatency) break;

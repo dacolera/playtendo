@@ -212,6 +212,7 @@ private:
     uint32_t tri_row_count(const TriRow& r) const;
     bool parallel_ok(int y0, int y1) const;
     bool plan_uses_noise() const;
+    uint32_t noise_steps() const;
     std::vector<TriRow> rows_;
 
     // Modo assincrono.
