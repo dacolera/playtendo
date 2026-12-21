@@ -701,7 +701,16 @@ void span_pixel(uint si, int x, int y, ivec4 shade, uint pz, uint cvg, uint nsta
     }
     int shade_a = shade.a + adith;
     if ((shade_a & 0x100) != 0) shade_a = 255;
-    if ((om & 1u) != 0u && alpha < bl.a) return;  // limite aleatorio fica no software
+    if ((om & 1u) != 0u) {
+        // Limite aleatorio: o segundo sorteio do gerador (o C++ so manda para
+        // ca sem o dither da cor em ruido, entao cada pixel da dois passos).
+        int thr = bl.a;
+        if ((om & 2u) != 0u) {
+            nstate = nstate * 1103515245u + 12345u;
+            thr = int((nstate >> 16) & 0xFFu);
+        }
+        if (alpha < thr) return;
+    }
 
     const bool b32 = st[si].ci_size == 3u;
     const uint ca = st[si].ci_addr + (uint(y) * st[si].ci_width + uint(x)) * (b32 ? 4u : 2u);
@@ -939,7 +948,7 @@ void main() {
         // pixels cobertos antes dele, com o prefixo em memoria compartilhada.
         const bool noisy = !rect && !gcopy && pix12 && (st[si].flags & kNoise) != 0u;
         // Passos do gerador por pixel: dois com o dither da cor em ruido.
-        const uint nsteps = ((st[si].om_hi >> 6) & 3u) == 2u ? 2u : 1u;
+        const uint nsteps = (((st[si].om_hi >> 6) & 3u) == 2u || (st[si].om_lo & 3u) == 3u) ? 2u : 1u;
         const int lane = (t - r.x0) & 63;
         const int nblk = (r.x1 - r.x0) / 64 + 1;
         uint at = 0u;
