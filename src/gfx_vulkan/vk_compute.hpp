@@ -76,6 +76,7 @@ private:
     uint32_t family_ = 0;
     size_t import_align_ = 4096;
     bool recording_ = false, pending_ = false;
+    bool wave32_ = false;  // pipelines com subgrupo de 32 (VK_EXT_subgroup_size_control)
     std::string name_;
     uint32_t memory_type(uint32_t bits, uint32_t want, uint32_t avoid = 0) const;
 };

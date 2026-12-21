@@ -158,6 +158,29 @@ Pokemon Snap 5,89 contra 3,71; F-Zero X 2,27 contra 1,12; World Driver 1,23
 contra 0,94; Perfect Dark 2,08 contra 1,79; os outros empatam (a CPU
 emulada e o limite neles).
 
+Etapa 7 (shader medido no Steam Deck, RADV VanGogh): no RTX 4090 a latencia
+dominava e as mexidas no shader empatavam; no Deck o shader e o gargalo
+(Pokemon Snap: 31 s de GPU em 900 quadros) e elas valem. RADV_DEBUG=shaderstats
+mostrou o motivo: 256 VGPRs com 427 em spill e 45 KB de memoria de rascunho,
+36 mil instrucoes, porque o pixel inteiro era expandido em tres pontos de
+chamada, cada um com quatro amostradores.
+- Registro de estado lido direto do buffer (st[si]) e entradas do combinador
+  por sel(), sem o vetor de 56: Snap 31,1 para 21,4 s de GPU.
+- Um laco so por item (retangulo, copia em grupo, triangulo com e sem ruido)
+  e uma chamada so de span_pixel; tri_pixel virou tri_inputs: 168 VGPRs, sem
+  spill, Snap 8,2 s.
+- Os dois ciclos de textura e as quatro leituras do filtro em lacos com
+  [[dont_unroll]] (resultados atribuidos com if, sem vetor indexado): 96 VGPRs,
+  10 grupos por SIMD, Snap 6,2 s.
+- Wave32 com VK_EXT_subgroup_size_control quando o tamanho do subgrupo e
+  escolhivel (RDNA): Snap 6,0 s.
+- Medidas e descartadas no Deck: grupos de 256 threads (4 vezes pior), TMEM em
+  memoria compartilhada (marginal), copia do estado com sel() (pior).
+Divisao do que sobra no Snap: ~2,6 s fora do span_pixel (lote, laco,
+cobertura), ~1,9 s de amostragem, ~1,7 s de combinador, blender e Z; com a GPU
+quase sem trabalho o jogo ainda leva 8,3 s de parede, entao do lado da GPU
+restam no maximo ~1,8 s.
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os
