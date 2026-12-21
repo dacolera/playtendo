@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
             t_work0 = now_s();
         }
         uint32_t fw = 0, fh = 0;
-        const uint32_t* fb = core.get_framebuffer(fw, fh);
+        const uint32_t* fb = core.ready_framebuffer(fw, fh);
         if (fb && fw && fh) {
             if (fw != tw || fh != th) {
                 if (tex) sdl.SDL_DestroyTexture(tex);
@@ -344,7 +344,9 @@ int main(int argc, char** argv) {
                 if (--dump_left == 0) std::fprintf(stderr, "gravacao pronta: %s\n", dump_dir.c_str());
             }
         }
-        // Video nao bloqueante: o quadro vai para a tela uma vez, ja.
+        // Video nao bloqueante: o quadro vai para a tela uma vez, ja (o
+        // ultimo que o VI terminou: esperar a montagem de um campo de
+        // 640x480 custava uns 3 ms por quadro no Deck).
         const double t_p0 = now_s();
         sdl.SDL_RenderClear(ren);
         if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);

@@ -913,6 +913,21 @@ const uint32_t* PandoraCore::get_framebuffer(uint32_t& width, uint32_t& height) 
     return frame_.empty() ? nullptr : frame_.data();
 }
 
+const uint32_t* PandoraCore::ready_framebuffer(uint32_t& width, uint32_t& height) {
+    if (vi_thread_.joinable()) {
+        std::lock_guard<std::mutex> lk(vi_mu_);
+        if (vi_state_ == ViState::Done) {
+            frame_.swap(vi_back_);
+            std::swap(frame_w_, vi_back_w_);
+            std::swap(frame_h_, vi_back_h_);
+            vi_state_ = ViState::Idle;
+        }
+    }
+    width = frame_w_;
+    height = frame_h_;
+    return frame_.empty() ? nullptr : frame_.data();
+}
+
 // ---------------------------------------------------------------- AI
 
 void PandoraCore::ai_push() {
