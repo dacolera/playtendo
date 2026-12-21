@@ -34,8 +34,9 @@ st011.rom, st018.rom, cx4.rom (coprocessadores do SNES), em
 ~/Emulation/bios/playtendo com EmuDeck, senao ~/.local/share/playtendo/firmware.
 
 Saves: ~/Emulation/saves/playtendo/<sistema> com EmuDeck, senao
-~/.local/share/playtendo/saves. Log da ultima execucao:
-~/.local/share/playtendo/last-run.log.
+~/.local/share/playtendo/saves. Logs: um por jogo em
+~/.local/share/playtendo/logs/<nome>.log, e last-run.log na mesma pasta
+aponta para o da ultima execucao.
 
 RDP: por padrao na GPU (Vulkan). PLAYTENDO_RDP=software nas opcoes de
 inicializacao usa o RDP em software.
