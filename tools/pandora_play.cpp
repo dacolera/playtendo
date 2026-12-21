@@ -13,6 +13,7 @@
 //   --no-pak       sem Controller Pak no controle 1
 //   --saves DIR    pasta dos saves (padrao ~/.local/share/playtendo/saves)
 //   --rdp-gpu      RDP em Vulkan compute (sem GPU adequada, segue no software)
+//   --power-save   sempre dorme na espera do audio (menos bateria, clock menor)
 //
 // O Controller Pak (DIR/<nome>.mpk) e a EEPROM (DIR/<nome>.eep) sao lidos ao
 // abrir e gravados a cada poucos segundos quando mudam e ao sair.
@@ -33,8 +34,16 @@
 // ela esta cheia. O video nao bloqueia (sem vsync): o quadro vai para a tela
 // assim que fica pronto, uma vez. Dois relogios (vsync e fila de som) brigam
 // e fazem quadros atrasarem, repetirem e o som falhar.
+// Espera acordada depois de quadro pesado: num Steam Deck (amd-pstate-epp,
+// balance_performance) o nucleo fica em 2,4 GHz dos 3,5 enquanto a thread
+// dorme um ou dois milissegundos por quadro, e um trecho que cabe no quadro
+// com o clock cheio passa a nao caber. Um quadro que deixa menos de 30% do
+// seu tempo livre faz a espera seguinte girar em vez de dormir (o clock
+// sobe); depois de 30 quadros seguidos com mais de 55% livres, volta a
+// dormir, e cenas leves nao gastam bateria a mais.
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
-// de espera do audio e de apresentacao, e o minimo da fila de som.
+// de espera do audio e de apresentacao, o minimo da fila de som e quantos
+// quadros esperaram acordados.
 #include <dlfcn.h>
 #include <strings.h>
 #include <ctime>
@@ -215,12 +224,12 @@ int16_t dead(int16_t v) { return int16_t(std::abs(v) < 4000 ? 0 : v); }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--scale P] [--display N] [--fullscreen] [--no-pak] [--saves DIR] [--rdp-gpu]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--scale P] [--display N] [--fullscreen] [--no-pak] [--saves DIR] [--rdp-gpu] [--power-save]\n", argv[0]);
         return 2;
     }
     std::string rom_path = argv[1];
     int scale = 50, display = 0;
-    bool fullscreen = false, pak = true, rdp_gpu = false;
+    bool fullscreen = false, pak = true, rdp_gpu = false, power_save = false;
     const char* home = std::getenv("HOME");
     std::string saves = std::string(home ? home : ".") + "/.local/share/playtendo/saves";
     for (int i = 2; i < argc; ++i) {
@@ -231,6 +240,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-pak") pak = false;
         else if (a == "--saves" && i + 1 < argc) saves = argv[++i];
         else if (a == "--rdp-gpu") rdp_gpu = true;
+        else if (a == "--power-save") power_save = true;
         else { std::fprintf(stderr, "opcao desconhecida: %s\n", a.c_str()); return 2; }
     }
 
@@ -323,6 +333,12 @@ int main(int argc, char** argv) {
     auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     // PANDORA_STATS=1: a cada 300 quadros, tempos medios e fila de audio.
     const bool stats = std::getenv("PANDORA_STATS") != nullptr;
+    // Espera acordada (ver o comeco do arquivo).
+    constexpr double kBusyBelow = 0.30, kSleepAbove = 0.55;
+    constexpr int kLightToSleep = 30;
+    bool busy_wait = false;
+    int light_frames = 0, st_busy = 0;
+    double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     int st_empty = 0;
 
@@ -407,9 +423,26 @@ int main(int argc, char** argv) {
             // para caber este trecho (o som sai como o core gerou).
             const double t_w0 = now_s();
             const double chunk = double(a.size() * sizeof(int16_t)) / kBytesPerSec;
+            // Quanto do tempo deste quadro (o do trecho de som dele) sobrou.
+            const double left = chunk - (t_w0 - t_work0);
+            if (power_save) {
+                busy_wait = false;
+            } else if (left < chunk * kBusyBelow) {
+                busy_wait = true;
+                light_frames = 0;
+            } else if (left > chunk * kSleepAbove) {
+                if (busy_wait && ++light_frames >= kLightToSleep) busy_wait = false;
+            } else {
+                light_frames = 0;
+            }
+            st_busy += busy_wait;
             for (;;) {
                 const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
                 if (fill + chunk <= kAudioLatency) break;
+                if (busy_wait) {
+                    for (int k = 0; k < 64; ++k) __builtin_ia32_pause();
+                    continue;
+                }
                 const double over = fill + chunk - kAudioLatency;
                 struct timespec ts{0, long(std::clamp(over, 0.0002, 0.01) * 1e9)};
                 nanosleep(&ts, nullptr);
@@ -419,6 +452,7 @@ int main(int argc, char** argv) {
             st_fill_min = std::min(st_fill_min, fill);
             st_wait += now_s() - t_w0;
             sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
+            t_work0 = now_s();
         }
         uint32_t fw = 0, fh = 0;
         const uint32_t* fb = core.get_framebuffer(fw, fh);
@@ -451,11 +485,12 @@ int main(int argc, char** argv) {
         sdl.SDL_RenderPresent(ren);
         st_present += now_s() - t_p0;
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d\n",
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d\n",
                          static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
-                         st_present / 300 * 1000, st_fill_min * 1000, st_empty);
+                         st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy);
             st_emu = st_wait = st_present = 0;
             st_empty = 0;
+            st_busy = 0;
             st_fill_min = 1e9;
         }
         if (++frame % 300 == 0) save();
