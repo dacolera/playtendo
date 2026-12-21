@@ -792,10 +792,21 @@ void span_pixel(uint si, int x, int y, ivec4 shade, uint pz, uint cvg, uint nsta
     else new_cvg = mem_cvg;
 
     int r = o.r, g = o.g, b = o.b;
-    if (dither != 3u) {  // o dither com ruido fica no software
-        if (pat < uint(r & 7)) r = r > 247 ? 255 : (r & 0xF8) + 8;
-        if (pat < uint(g & 7)) g = g > 247 ? 255 : (g & 0xF8) + 8;
-        if (pat < uint(b & 7)) b = b > 247 ? 255 : (b & 0xF8) + 8;
+    if (dither != 3u) {
+        // Com ruido, um segundo sorteio do gerador: 3 bits por canal. O C++ so
+        // manda para ca quando todo pixel coberto chega aqui (Rdp::noise_steps),
+        // entao cada um da dois passos.
+        uint dr = pat, dg = pat, db = pat;
+        if (dither == 2u) {
+            nstate = nstate * 1103515245u + 12345u;
+            const uint n9 = (nstate >> 16) & 0x1FFu;
+            dr = n9 & 7u;
+            dg = (n9 >> 3) & 7u;
+            db = (n9 >> 6) & 7u;
+        }
+        if (dr < uint(r & 7)) r = r > 247 ? 255 : (r & 0xF8) + 8;
+        if (dg < uint(g & 7)) g = g > 247 ? 255 : (g & 0xF8) + 8;
+        if (db < uint(b & 7)) b = b > 247 ? 255 : (b & 0xF8) + 8;
     }
     if (b32) {
         wr32(ca, (uint(r) << 24) | (uint(g) << 16) | (uint(b) << 8) | (new_cvg << 5));
@@ -927,6 +938,8 @@ void main() {
         // Ruido em triangulo: o de cada pixel e o da linha avancado pelos
         // pixels cobertos antes dele, com o prefixo em memoria compartilhada.
         const bool noisy = !rect && !gcopy && pix12 && (st[si].flags & kNoise) != 0u;
+        // Passos do gerador por pixel: dois com o dither da cor em ruido.
+        const uint nsteps = ((st[si].om_hi >> 6) & 3u) == 2u ? 2u : 1u;
         const int lane = (t - r.x0) & 63;
         const int nblk = (r.x1 - r.x0) / 64 + 1;
         uint at = 0u;
@@ -946,7 +959,7 @@ void main() {
                 const uint m0 = sh_mask[0], m1 = sh_mask[1];
                 const uint before = lane < 32 ? bitCount(m0 & ((1u << uint(lane)) - 1u))
                                               : uint(bitCount(m0)) + bitCount(m1 & ((1u << uint(lane - 32)) - 1u));
-                ns = lcg_jump(uint(r.p[kNoiseAt]), at + before);
+                ns = lcg_jump(uint(r.p[kNoiseAt]), (at + before) * nsteps);
                 at += uint(bitCount(m0) + bitCount(m1));
             }
             if (!inside || cvg == 0u) continue;
@@ -960,7 +973,7 @@ void main() {
                 uint z;
                 if (rect) {
                     // Rdp::rectangle em 1 e 2 ciclos: os dois passos com 5 bits.
-                    ns = lcg_jump(uint(r.p[kNoiseAt]), uint(x - r.x0));
+                    ns = lcg_jump(uint(r.p[kNoiseAt]), uint(x - r.x0) * nsteps);
                     tx.on = (st[si].flags & kTex) != 0u;
                     tx.tile0 = st[si].prim_tile;
                     tx.tile1 = (st[si].prim_tile + 1u) & 7u;

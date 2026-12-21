@@ -1621,7 +1621,7 @@ uint32_t PandoraCore::read_word(uint32_t a) {
 
 void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     if (a < 0x03F00000) {
-        if (a < CpuJit::kPages * 4096 && cpu_.rdp_st_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync();
+        if (a < CpuJit::kPages * 4096 && cpu_.rdp_st_marks()[a >> Cpu::kRdpMarkShift]) rdp_.sync_store(a >> Cpu::kRdpMarkShift);
         if (a + 4 <= rdram_.size()) {
             const uint32_t old = be32(&rdram_[a]);
             put_be32(&rdram_[a], (old & ~mask) | (v & mask));
