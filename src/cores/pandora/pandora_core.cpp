@@ -530,7 +530,14 @@ void PandoraCore::render_field() {
     // muda so o que fica nas linhas do outro.
     const uint32_t stride = fb_w * bpp;
     const uint32_t odiff = origin > vi_prev_origin_ ? origin - vi_prev_origin_ : vi_prev_origin_ - origin;
-    const bool same_buf = odiff == 0 || odiff == stride;
+    // Linha do outro campo no buffer: meio avanco de linha de saida (largura
+    // vezes escala vertical) quando isso da ao menos uma linha mostrada. Com
+    // escala 2 e uma linha do buffer (Rev B do Killer Instinct Gold, largura
+    // 640); a revisao original declara largura 1280 com escala 1 e os campos
+    // ficam a meia largura (0x500 bytes). Senao, uma linha do buffer.
+    const uint64_t half_adv = uint64_t(stride) * ys;
+    const uint32_t line_step = half_adv % 2048 == 0 && half_adv / 2048 >= uint64_t(w) * bpp ? uint32_t(half_adv / 2048) : stride;
+    const bool same_buf = odiff == 0 || odiff == stride || odiff == line_step;
     j.synth = interlaced && !same_buf;
     // Paridade das linhas deste campo. Na TV os campos se alternam sempre:
     // depois de um campo entrelacado, este fica nas linhas do outro (a fase
@@ -554,7 +561,7 @@ void PandoraCore::render_field() {
     vi_prev_vstart_ = v_start;
     vi_prev_par_ = interlaced ? own_par : 2u;
     j.own_par = own_par;
-    j.other_origin = own_par ? (origin >= stride ? origin - stride : origin) : origin + stride;
+    j.other_origin = own_par ? (origin >= line_step ? origin - line_step : origin) : origin + line_step;
     // Copia do que a montagem pode ler: as linhas de origem a partir da origem
     // (e da do outro campo, quando sintetizado), sem passar do fim da RDRAM.
     j.rdram_size = uint32_t(rdram_.size());
