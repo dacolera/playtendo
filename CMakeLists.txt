@@ -140,6 +140,10 @@ if(PLAYTENDO_BUILD_TOOLS AND NOT PLAYTENDO_TARGET_PS5)
   add_executable(pandora_play tools/pandora_play.cpp)
   target_include_directories(pandora_play PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_link_libraries(pandora_play PRIVATE playtendo_pandora playtendo_database ${CMAKE_DL_LIBS})
+  # O mesmo para NES e SNES (Vega e Atlas).
+  add_executable(classic_play tools/classic_play.cpp)
+  target_include_directories(classic_play PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+  target_link_libraries(classic_play PRIVATE playtendo_vega playtendo_atlas playtendo_database playtendo_nes_fixup ${CMAKE_DL_LIBS})
   # Banco de comparacao com os concorrentes (cores libretro).
   add_executable(retro_host tools/bench/retro_host.cpp)
   target_include_directories(retro_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
