@@ -1352,7 +1352,7 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
             gpu_pixel_state(gs);
             if (textured) gs.flags |= GpuState::kTex;
             const uint32_t st = gpu_->state(gs);
-            const uint32_t width = uint32_t(cx1 - cx0 + 1);
+            const uint32_t width = uint32_t(cx1 - cx0 + 1), steps = noise_steps();
             const uint32_t noise0 = s.noise;
             GpuItem it{};
             it.kind = GpuItem::kRect;
@@ -1370,10 +1370,10 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
             }
             for (int y = cy0; y <= cy1; ++y) {
                 it.y = y;
-                it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, uint32_t(y - cy0) * width));
+                it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, uint32_t(y - cy0) * width * steps));
                 gpu_->item(it);
             }
-            s.noise = lcg_jump(noise0, uint32_t(cy1 - cy0 + 1) * width);
+            s.noise = lcg_jump(noise0, uint32_t(cy1 - cy0 + 1) * width * steps);
             return;
         }
         gpu_wait();
@@ -1697,7 +1697,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             }
             const uint32_t st = gpu_->state(gs);
             uint32_t at = 0;
-            const uint32_t noise0 = s.noise;
+            const uint32_t noise0 = s.noise, steps = noise_steps();
             for (int y = yfirst; y <= ylast; ++y) {
                 TriRow r{};
                 if (!setup_row(y, r)) continue;
@@ -1730,7 +1730,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
                 it.p[GpuItem::kUnscrx] = r.unscrx;
                 it.p[GpuItem::kNValid] = r.nvalid;
                 it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, at));
-                at += n;
+                at += n * steps;
                 gpu_->item(it);
             }
             s.noise = lcg_jump(noise0, at);
@@ -1878,9 +1878,13 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
 // Pixels com cobertura numa linha (as mesmas contas de tri_row).
 uint32_t Rdp::tri_row_count(const TriRow& r) const {
     uint32_t n = 0;
+    // O miolo da linha (in_lo a in_hi) conta de uma vez; so as pontas
+    // precisam olhar as amostras pixel a pixel.
+    const int64_t mlo = std::max<int64_t>(r.x0, r.in_lo), mhi = std::min<int64_t>(r.x1, r.in_hi);
+    if (mlo <= mhi && (s0_only_ ? r.valid[0] : r.full != 0)) n += uint32_t(mhi - mlo + 1);
     for (int x = r.x0; x <= r.x1; ++x) {
         if (x >= r.in_lo && x <= r.in_hi) {
-            if (s0_only_ ? r.valid[0] : r.full != 0) ++n;
+            if (mhi >= mlo) x = int(mhi);  // pula o miolo, ja contado
             continue;
         }
         if (s0_only_) {
@@ -2086,8 +2090,10 @@ void Rdp::set_async(bool on, uint8_t* ld_marks, uint8_t* st_marks, uint32_t page
     st_marks_ = st_marks;
     mark_pages_ = pages;
     wseq_.assign(pages, 0);
+    aseq_.assign(pages, 0);
     cmd_seq_ = exec_seq_ = 0;
     done_seq_.store(0, std::memory_order_relaxed);
+    exec_pub_.store(0, std::memory_order_relaxed);
     marked_ = false;
     marked_list_.clear();
     refresh_pre();
@@ -2114,11 +2120,11 @@ void Rdp::async_loop() {
             execute(&work_[i], op);
             i += cmd_words(op);
             ++exec_seq_;
-            // Progresso por comando, para quem espera so um bloco (sync_load).
-            // Com a GPU o comando so acaba quando ela acaba: o progresso sai
-            // no fim do lote.
-            if (gpu_) continue;
-            done_seq_.store(exec_seq_, std::memory_order_seq_cst);
+            // Progresso por comando, para quem espera so um bloco (sync_load,
+            // sync_store). Com a GPU o desenho so acaba quando ela acaba: o
+            // progresso das escritas sai no fim do lote, o das leituras ja.
+            exec_pub_.store(exec_seq_, std::memory_order_seq_cst);
+            if (!gpu_) done_seq_.store(exec_seq_, std::memory_order_seq_cst);
             if (waiting_.load(std::memory_order_seq_cst)) {
                 { std::lock_guard<std::mutex> lk(qm_); }
                 done_cv_.notify_all();
@@ -2173,6 +2179,31 @@ void Rdp::sync_load(uint32_t block) {
     ld_marks_[block] = 0;  // nada pendente escreve mais ali
 }
 
+void Rdp::sync_store(uint32_t block) {
+    if (!marked_ || block >= mark_pages_ || !st_marks_[block]) return;
+    const bool written = ld_marks_[block];
+    const uint32_t at = aseq_[block], wt = wseq_[block];
+    auto reached = [&] {
+        return int32_t(exec_pub_.load(std::memory_order_acquire) - at) >= 0 &&
+               (!written || int32_t(done_seq_.load(std::memory_order_acquire) - wt) >= 0);
+    };
+    if (!reached()) {
+        for (int spin = 0; spin < (1 << 12) && !reached(); ++spin) {
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        if (!reached()) {
+            waiting_.store(true, std::memory_order_seq_cst);
+            std::unique_lock<std::mutex> lk(qm_);
+            done_cv_.wait(lk, reached);
+            waiting_.store(false, std::memory_order_relaxed);
+        }
+    }
+    st_marks_[block] = 0;  // nada pendente le nem escreve mais ali
+    ld_marks_[block] = 0;
+}
+
 void Rdp::sync_slow() {
     if (done_.load(std::memory_order_acquire) != submitted_) {
         for (int spin = 0; spin < (1 << 12) && done_.load(std::memory_order_acquire) != submitted_; ++spin) {
@@ -2222,6 +2253,7 @@ void Rdp::mark(uint64_t lo, uint64_t hi, bool written) {
     uint32_t p0, p1;
     if (!mark_blocks(lo, hi, p0, p1)) return;
     std::memset(st_marks_ + p0, 1, p1 - p0);
+    mark_access(p0, p1);
     if (written) {
         std::memset(ld_marks_ + p0, 1, p1 - p0);
         mark_writer(p0, p1);
@@ -2300,7 +2332,9 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
                 uint32_t p0, p1;
                 if (mark_blocks(lo, hi, p0, p1)) {
                     std::memset(ld_marks_ + p0, 1, p1 - p0);
+                    std::memset(st_marks_ + p0, 1, p1 - p0);
                     mark_writer(p0, p1);
+                    mark_access(p0, p1);
                 }
                 return;
             }
@@ -2428,7 +2462,6 @@ uint64_t Rdp::load_hi(uint64_t w, uint32_t op) const {
 
 bool Rdp::gpu_pixel_ok() const {
     const int sy1 = int((s.sc_yl + 3) >> 2) - 1;
-    if (((s.other_modes >> 38) & 3) == 2) return false;  // o shader nao faz o dither com ruido
     return sy1 >= 0 && parallel_ok(0, sy1);
 }
 
