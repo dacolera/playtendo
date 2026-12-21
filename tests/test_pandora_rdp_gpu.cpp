@@ -91,6 +91,28 @@ std::vector<uint64_t> make_list(Rng& rng) {
         if (rng.chance(10)) c.push_back(op(0x2C) | (rng.next() & 0x3FFFFFFFFFFFFFull));
         if (rng.chance(10)) c.push_back(op(0x2A) | (rng.next() & 0xFFFFFFFFFFFFFFull));
         if (rng.chance(10)) c.push_back(op(0x2B) | (rng.next() & 0xFFFFFFFull));
+        // Carga da TMEM entre primitivas, as vezes da imagem de cor ou de Z
+        // (textura desenhada antes: a carga tem de esperar a GPU).
+        if (rng.chance(25)) {
+            const uint32_t src = rng.chance(50) ? kTexSrc + rng.below(0x10000)
+                                                : (rng.chance(50) ? kColor : kZ) + rng.below(0x20000);
+            c.push_back(op(0x3D) | uint64_t(rng.below(4)) << 51 | uint64_t(rng.below(320)) << 32 | src);
+            const uint64_t t = rng.below(8);
+            c.push_back(op(0x35) | uint64_t(rng.below(5)) << 53 | uint64_t(rng.below(4)) << 51 | uint64_t(rng.below(16)) << 41 |
+                        uint64_t(rng.below(512)) << 32 | t << 24 | (rng.next() & 0xFFFFFFull));
+            const uint32_t lk = rng.below(3);
+            if (lk == 0) {
+                c.push_back(op(0x33) | uint64_t(rng.below(64)) << 44 | uint64_t(rng.below(64)) << 32 | t << 24 |
+                            uint64_t(rng.below(2048)) << 12 | rng.below(0x800));
+            } else if (lk == 1) {
+                const uint32_t sl = rng.below(256), tl = rng.below(256);
+                c.push_back(op(0x34) | uint64_t(sl) << 44 | uint64_t(tl) << 32 | t << 24 | uint64_t(sl + rng.below(256)) << 12 |
+                            (tl + rng.below(64)));
+            } else {
+                const uint32_t sl = rng.below(256), tl = rng.below(256) & ~3u;
+                c.push_back(op(0x30) | uint64_t(sl) << 44 | uint64_t(tl) << 32 | t << 24 | uint64_t(sl + rng.below(1024)) << 12 | tl);
+            }
+        }
         const uint32_t kind = rng.below(10);
         if (kind < 7) {
             const bool shade = rng.chance(80), tex = rng.chance(25), zb = rng.chance(60);
@@ -199,11 +221,17 @@ int main(int argc, char** argv) {
         const bool hid_ok = std::memcmp(sw->rdp.hidden(), gpu->rdp.hidden(), kRdramSize / 2) == 0;
         const bool noise_ok = sw->rdp.s.noise == gpu->rdp.s.noise;
         const bool comb_ok = std::memcmp(sw->rdp.s.comb, gpu->rdp.s.comb, sizeof sw->rdp.s.comb) == 0;
-        if (!mem_ok || !hid_ok || !noise_ok || !comb_ok) {
+        const bool tmem_ok = std::memcmp(sw->rdp.s.tmem, gpu->rdp.s.tmem, sizeof sw->rdp.s.tmem) == 0;
+        if (!mem_ok || !hid_ok || !noise_ok || !comb_ok || !tmem_ok) {
             uint32_t at = 0;
             while (at < kList && sw->mem[at] == gpu->mem[at]) ++at;
-            std::printf("lista %d: diferente (rdram %s em 0x%X, ocultos %s, ruido %s, combined %s)\n", n, mem_ok ? "ok" : "DIF", at,
-                        hid_ok ? "ok" : "DIF", noise_ok ? "ok" : "DIF", comb_ok ? "ok" : "DIF");
+            std::printf("lista %d: diferente (rdram %s em 0x%X, ocultos %s, ruido %s, combined %s, tmem %s)\n", n, mem_ok ? "ok" : "DIF", at,
+                        hid_ok ? "ok" : "DIF", noise_ok ? "ok" : "DIF", comb_ok ? "ok" : "DIF", tmem_ok ? "ok" : "DIF");
+            if (std::getenv("RDPGPU_DUMP")) {
+                std::printf("comb sw %d %d %d %d gpu %d %d %d %d\n", sw->rdp.s.comb[0], sw->rdp.s.comb[1], sw->rdp.s.comb[2],
+                            sw->rdp.s.comb[3], gpu->rdp.s.comb[0], gpu->rdp.s.comb[1], gpu->rdp.s.comb[2], gpu->rdp.s.comb[3]);
+                for (uint64_t w : list) std::printf("%016llX\n", (unsigned long long)w);
+            }
             return 1;
         }
     }

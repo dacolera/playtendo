@@ -4,6 +4,7 @@
 // registro de estado; a GPU faz o trabalho por pixel direto na RDRAM do host.
 // O resultado tem de ser igual ao do RDP em software (rdp.cpp).
 #include <cstdint>
+#include <climits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +40,8 @@ struct GpuState {
     uint32_t min_level, max_level, lod_bits;
     int32_t dsdy[3];
     uint32_t prim_tile;  // numero do tile da primitiva
+    uint32_t tmem_ver;   // versao da TMEM no lote (preenchida por RdpGpu::state)
+    uint32_t pad_[3];
     static constexpr uint32_t kTex = 1, kPersp = 2, kGroupCopy = 4, kNoise = 8;
     static constexpr uint32_t kLodEn = 1, kSharpen = 2, kDetail = 4, kLft = 8, kDoLod = 16;
 };
@@ -61,7 +64,7 @@ struct GpuItem {
     static constexpr uint32_t kTri = 0, kRect = 1;
     static constexpr int kNoiseAt = 19, kUnscrx = 20, kNValid = 21, kNsp = 22;
 };
-static_assert(sizeof(GpuState) == 1024 && sizeof(GpuItem) == 176);
+static_assert(sizeof(GpuState) == 1040 && sizeof(GpuItem) == 176);
 
 class RdpGpu {
 public:
@@ -74,9 +77,13 @@ public:
     // PageAlloc, `*_bytes` ja arredondados).
     bool bind(uint8_t* rdram, uint32_t rdram_size, size_t rdram_bytes, uint8_t* hidden, uint32_t hidden_size,
               size_t hidden_bytes);
-    // TMEM do RDP: copiada para a GPU a cada envio. Toda carga da TMEM espera a
-    // GPU antes, entao dentro de um lote ela nao muda.
+    // TMEM do RDP. Cada registro de estado aponta para uma versao dela no
+    // lote: quando a TMEM mudou desde a ultima versao (uma carga rodou), o
+    // estado seguinte guarda uma copia nova. Assim as cargas nao esperam a GPU.
     void set_tmem(const uint8_t* tmem) { tmem_ = tmem; }
+    // O trabalho pendente na GPU escreve em algum byte de [lo, hi) da RDRAM?
+    // Conservador: imagens de cor e de Z de cada trecho nas linhas usadas.
+    bool writes(uint64_t lo, uint64_t hi) const;
     // COMBINED do RDP (s.comb): recebe o do ultimo pixel desenhado em 1 ou 2
     // ciclos quando um lote termina.
     void set_comb(int32_t* comb) { comb_ = comb; }
@@ -94,7 +101,18 @@ public:
 
 private:
     RdpGpu() = default;
-    struct Segment { uint32_t first_item; uint32_t key[4]; };
+    struct Segment {
+        uint32_t first_item;
+        uint32_t key[4];
+        uint32_t zi = 0;
+        bool zuse = false;  // algum estado de 1 ou 2 ciclos (grava Z)
+        int ymin = INT32_MAX, ymax = INT32_MIN;
+    };
+    static bool seg_writes(const Segment& sg, uint64_t lo, uint64_t hi);
+    uint32_t tmem_version();
+    std::vector<Segment> inflight_segs_;
+    std::vector<uint8_t> tmem_vers_;
+    uint32_t ntmem_ = 0;
     void upload_and_dispatch();
     std::unique_ptr<gfx::VkCompute> vk_;
     gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, states_buf_, items_buf_, rows_buf_, tmem_buf_, comb_buf_;
@@ -109,7 +127,7 @@ private:
     std::vector<Segment> segs_;
     std::vector<uint32_t> rows_;
     uint64_t items_total_ = 0, submits_total_ = 0;
-    static constexpr uint32_t kMaxStates = 1u << 16, kMaxItems = 1u << 18, kMaxRows = 1u << 21, kMaxSegs = 512;
+    static constexpr uint32_t kMaxStates = 1u << 16, kMaxItems = 1u << 18, kMaxRows = 1u << 21, kMaxSegs = 512, kMaxTmem = 256;
 };
 
 } // namespace playtendo::pandora

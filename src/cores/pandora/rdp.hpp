@@ -310,6 +310,7 @@ private:
     std::vector<uint8_t, PageAlloc<uint8_t>> hidden_;
     size_t rdram_bytes_ = 0;
     std::unique_ptr<RdpGpu> gpu_;
+    size_t deferred_done_ = 0;  // palavras executadas cujo trabalho na GPU ainda nao acabou (async_loop)
     bool use_gpu() const { return gpu_ && !hook_; }
     bool gpu_takes(const uint64_t* w, uint32_t op) const;  // o comando pode seguir com trabalho na GPU
     void bind_gpu();
@@ -317,6 +318,8 @@ private:
     // Primitiva de 1 ou 2 ciclos na GPU: nas condicoes do caminho paralelo,
     // conferidas ate o fim do scissor.
     bool gpu_pixel_ok() const;
+    uint64_t load_lo(uint64_t w, uint32_t op) const;
+    uint64_t load_hi(uint64_t w, uint32_t op) const;
     void gpu_pixel_state(GpuState& g) const;
     void gpu_wait() {
         if (gpu_ && gpu_->pending()) gpu_->finish();

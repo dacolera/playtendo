@@ -26,6 +26,8 @@ struct State {
     uint min_level, max_level, lod_bits;
     int dsdy[3];
     uint prim_tile;
+    uint tmem_ver;
+    uint pad1, pad2, pad3;
 };
 struct Item {
     int y, x0, x1;
@@ -106,7 +108,8 @@ void fill_pixel(State s, int x, int y) {
 }
 
 int sext(uint v, int bits) { return int(v << (32 - bits)) >> (32 - bits); }
-uint tm(uint a) { return uint(tmem[a & 0xFFFu]); }
+uint g_tbase;  // inicio da versao da TMEM do item atual
+uint tm(uint a) { return uint(tmem[g_tbase + (a & 0xFFFu)]); }
 
 // ---------------------------------------------------------------- textura (Rdp::wrap, tex_coord, raw_texel)
 
@@ -879,6 +882,7 @@ void main() {
         const uint idx = rows[first + k];
         const Item r = it[idx];
         const State s = st[r.state];
+        g_tbase = s.tmem_ver * 4096u;
         // A vaga do item seguinte foi lida ate a barreira anterior.
         if (t == 0) sh_last[(k + 1u) % 3u] = -1;
         const bool pix12 = s.cycle < 2u;
