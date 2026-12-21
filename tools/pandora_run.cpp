@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     core.set_rsp_jit(rsp_jit);
     if (rdp_gpu) {
         std::string info;
-        if (core.set_rdp_gpu(true, &info)) std::fprintf(stderr, "RDP GPU: %s\n", info.c_str());
+        if (core.set_rdp_gpu(true, &info, true)) std::fprintf(stderr, "RDP GPU: %s\n", info.c_str());
         else std::fprintf(stderr, "RDP GPU indisponivel (%s): segue no software\n", info.c_str());
     }
     core.set_cpu_jit(cpu_jit);
@@ -284,7 +284,11 @@ int main(int argc, char** argv) {
         const auto& e = core.eeprom_stats();
         std::printf("EEPROM kbit=%d ident=%u reads=%u writes=%u\n", core.eeprom_kbit(), e.ident, e.reads, e.writes);
         const auto& c = core.cart_stats();
-        if (const auto* g = core.rdp_gpu()) std::printf("RDPGPU itens=%llu envios=%llu\n", (unsigned long long)g->items_total(), (unsigned long long)g->submits_total());
+        if (const auto* g = core.rdp_gpu())
+            std::printf("RDPGPU %s itens=%llu envios=%llu gpu=%.3fs\n", g->device_name().c_str(), (unsigned long long)g->items_total(),
+                        (unsigned long long)g->submits_total(), g->gpu_seconds());
+        else if (!core.rdp_gpu_error().empty())
+            std::fprintf(stderr, "RDP GPU indisponivel (%s): rodou no software\n", core.rdp_gpu_error().c_str());
         std::printf("CARTSAVE sram_reads=%u sram_writes=%u flash_cmds=%u\n", c.sram_reads, c.sram_writes, c.flash_cmds);
     }
     if (regs) {

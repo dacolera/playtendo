@@ -22,7 +22,7 @@ std::unique_ptr<RdpGpu> RdpGpu::create(std::string* err) {
     if (!vk.alloc_host(sizeof(GpuState) * kMaxStates, g->states_buf_) ||
         !vk.alloc_host(sizeof(GpuItem) * kMaxItems, g->items_buf_) ||
         !vk.alloc_host(sizeof(uint32_t) * kMaxRows, g->rows_buf_) || !vk.alloc_host(4096 * kMaxTmem, g->tmem_buf_) ||
-        !vk.alloc_host(sizeof(int32_t) * 4 * kMaxItems, g->comb_buf_)) {
+        !vk.alloc_host(sizeof(int32_t) * 4 * kMaxItems, g->comb_buf_, true)) {
         if (err) *err = "sem memoria para as listas do RDP";
         return nullptr;
     }
@@ -33,20 +33,21 @@ RdpGpu::~RdpGpu() {
     if (!vk_) return;
     vk_->wait();
     vk_->destroy(pipe_);
-    for (auto* b : {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_}) vk_->release(*b);
+    for (auto* b : {&rdram_buf_, &hidden_buf_, &rdram_dev_, &hidden_dev_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_})
+        vk_->release(*b);
 }
 
 bool RdpGpu::bind(uint8_t* rdram, uint32_t rdram_size, size_t rdram_bytes, uint8_t* hidden, uint32_t hidden_size,
                   size_t hidden_bytes) {
     finish();
     vk_->destroy(pipe_);
-    vk_->release(rdram_buf_);
-    vk_->release(hidden_buf_);
-    if (!vk_->import_host(rdram, rdram_bytes, rdram_buf_) || !vk_->import_host(hidden, hidden_bytes, hidden_buf_))
+    for (auto* b : {&rdram_buf_, &hidden_buf_, &rdram_dev_, &hidden_dev_}) vk_->release(*b);
+    if (!vk_->import_host(rdram, rdram_bytes, rdram_buf_) || !vk_->import_host(hidden, hidden_bytes, hidden_buf_) ||
+        !vk_->alloc_device(rdram_bytes, rdram_dev_) || !vk_->alloc_device(hidden_bytes, hidden_dev_))
         return false;
     rdram_size_ = rdram_size;
     hidden_size_ = hidden_size;
-    return vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv, {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_},
+    return vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv, {&rdram_dev_, &hidden_dev_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_},
                                 sizeof(Push), pipe_);
 }
 
@@ -83,8 +84,13 @@ uint32_t RdpGpu::state(const GpuState& in) {
         segs_.push_back(sg);
     }
     if (st.cycle < 2) {
-        segs_.back().zuse = true;
-        segs_.back().zi = st.zi_addr;
+        segs_.back().c12 = true;
+        if (st.om_lo & 0x30) {  // compara ou grava Z
+            segs_.back().zuse = true;
+            segs_.back().zi = st.zi_addr;
+        }
+    } else {
+        segs_.back().c34 = true;
     }
     return uint32_t(states_.size() - 1);
 }
@@ -93,6 +99,7 @@ void RdpGpu::item(const GpuItem& it) {
     Segment& sg = segs_.back();
     sg.ymin = std::min(sg.ymin, it.y);
     sg.ymax = std::max(sg.ymax, it.y);
+    sg.xmax = std::max(sg.xmax, it.x1);
     items_.push_back(it);
     if (items_.size() >= kMaxItems) {
         // A fila cheia vai inteira; o estado atual continua valendo depois.
@@ -141,20 +148,42 @@ void RdpGpu::wait_and_collect() {
     inflight_items_ = 0;
 }
 
-bool RdpGpu::seg_writes(const Segment& sg, uint64_t lo, uint64_t hi) {
-    if (sg.ymin > sg.ymax) return false;
-    // Bytes por pixel menor (inicio da faixa) e maior (fim).
-    auto hit = [&](uint32_t addr, uint64_t bmin, uint64_t bmax) {
+int RdpGpu::seg_ranges(const Segment& sg, Range (&out)[4]) {
+    int n = 0;
+    if (sg.ymin > sg.ymax) return 0;
+    if (sg.ymin < 0) {
+        out[0] = {0, 0x1000000};
+        return 1;
+    }
+    // Bytes por pixel menor (inicio da faixa) e maior (fim). O x passa da
+    // largura so em listas estranhas; o fim cobre tambem esse caso.
+    auto put = [&](uint32_t addr, uint64_t bmin, uint64_t bmax) {
         const uint64_t a = addr & 0xFFFFFF, w = sg.key[1];
-        const uint64_t r0 = a + uint64_t(std::max(sg.ymin, 0)) * w * bmin, r1 = a + uint64_t(sg.ymax + 1) * w * bmax;
-        if (sg.ymin < 0 || r1 > 0x1000000) return true;  // da a volta: conservador
-        return r0 < hi && lo < r1;
+        const uint64_t lo = a + uint64_t(sg.ymin) * w * bmin;
+        const uint64_t hi = a + std::max(uint64_t(sg.ymax + 1) * w, uint64_t(sg.ymax) * w + uint64_t(std::max(sg.xmax, 0)) + 1) * bmax;
+        if (hi - lo >= 0x1000000) {
+            out[n++] = {0, 0x1000000};
+        } else if (hi > 0x1000000) {  // da a volta nos 24 bits, como os enderecos do shader
+            out[n++] = {lo, 0x1000000};
+            out[n++] = {0, hi - 0x1000000};
+        } else {
+            out[n++] = {lo, hi};
+        }
     };
     // Cor: 4 bytes em 32 bits, 2 em 16; em 4 e 8 bits o preenchimento e a
     // copia gravam 1 byte e os ciclos 1 e 2 gravam 2.
     const uint32_t size = sg.key[2];
-    if (hit(sg.key[0], size == 3 ? 4 : size == 2 ? 2 : 1, size == 3 ? 4 : 2)) return true;
-    return sg.zuse && hit(sg.zi, 2, 2);
+    put(sg.key[0], size == 3 ? 4 : size == 2 || !sg.c34 ? 2 : 1, size == 3 ? 4 : size == 2 || sg.c12 ? 2 : 1);
+    if (sg.zuse) put(sg.zi, 2, 2);
+    return n;
+}
+
+bool RdpGpu::seg_writes(const Segment& sg, uint64_t lo, uint64_t hi) {
+    Range v[4];
+    const int n = seg_ranges(sg, v);
+    for (int i = 0; i < n; ++i)
+        if (v[i].first < hi && lo < v[i].second) return true;
+    return false;
 }
 
 bool RdpGpu::writes(uint64_t lo, uint64_t hi) const {
@@ -175,6 +204,38 @@ void RdpGpu::upload_and_dispatch() {
     std::memcpy(items_buf_.map, items_.data(), items_.size() * sizeof(GpuItem));
     std::memcpy(tmem_buf_.map, tmem_vers_.data(), size_t(ntmem_) * 4096);
     rows_.clear();
+    ranges_.clear();
+    // Linhas y0..y1 do trecho: cor (com a largura em bytes de cada modo
+    // usado) e Z, nos enderecos de 24 bits que dao a volta como no shader.
+    auto add_rows = [&](const Segment& seg, int y0, int y1) {
+        auto push = [&](uint64_t lo, uint64_t hi) {
+            if (hi - lo >= 0x1000000) {
+                ranges_.emplace_back(0, 0x1000000);
+            } else if (hi > 0x1000000) {
+                ranges_.emplace_back(lo, 0x1000000);
+                ranges_.emplace_back(0, hi - 0x1000000);
+            } else {
+                ranges_.emplace_back(lo, hi);
+            }
+        };
+        if (y0 < 0) {
+            push(0, 0x1000000);
+            return;
+        }
+        const uint64_t w = seg.key[1], xend = std::max<uint64_t>(w, uint64_t(std::max(seg.xmax, 0)) + 1);
+        auto put = [&](uint32_t addr, uint64_t b) {
+            const uint64_t a = addr & 0xFFFFFF;
+            push(a + uint64_t(y0) * w * b, a + (uint64_t(y1) * w + xend) * b);
+        };
+        const uint32_t size = seg.key[2];
+        if (size >= 2) {
+            put(seg.key[0], size == 3 ? 4 : 2);
+        } else {
+            if (seg.c34) put(seg.key[0], 1);
+            if (seg.c12) put(seg.key[0], 2);
+        }
+        if (seg.zuse) put(seg.zi, 2);
+    };
     struct Disp { Push p; };
     std::vector<Disp> disps;
     for (size_t sg = 0; sg < segs_.size(); ++sg) {
@@ -203,12 +264,54 @@ void RdpGpu::upload_and_dispatch() {
             rows_[h[0] + h[1]++] = i;
         }
         disps.push_back(Disp{Push{base, ymin, nrows, rdram_size_, hidden_size_}});
+        // Faixas a copiar: so as linhas com itens (as que o Rdp marcou como
+        // escritas, e a CPU espera para mexer nelas), em sequencias de linhas.
+        const Segment& seg = segs_[sg];
+        for (uint32_t r = 0; r < nrows;) {
+            if (!hdr[r * 2 + 1]) {
+                ++r;
+                continue;
+            }
+            uint32_t e = r;
+            while (e + 1 < nrows && hdr[(e + 1) * 2 + 1]) ++e;
+            add_rows(seg, ymin + int(r), ymin + int(e));
+            r = e + 1;
+        }
     }
     std::memcpy(rows_buf_.map, rows_.data(), rows_.size() * sizeof(uint32_t));
+
+    // Faixas de RDRAM do lote (cortadas no tamanho dela, como o shader faz) e
+    // as dos bits ocultos (um byte por 2 da RDRAM), juntas e sem sobreposicao.
+    auto merge = [](std::vector<Range>& v, uint64_t limit) {
+        for (Range& r : v) r = {std::min(r.first, limit), std::min(r.second, limit)};
+        std::sort(v.begin(), v.end());
+        size_t n = 0;
+        for (const Range& r : v) {
+            if (r.first >= r.second) continue;
+            if (n && r.first <= v[n - 1].second) v[n - 1].second = std::max(v[n - 1].second, r.second);
+            else v[n++] = r;
+        }
+        v.resize(n);
+    };
+    std::vector<Range> hid = ranges_;
+    for (Range& r : hid) r = {r.first >> 1, (r.second + 1) >> 1};
+    merge(ranges_, rdram_size_);
+    merge(hid, hidden_size_);
+    auto copy = [&](const gfx::VkCompute::Buffer& src, const gfx::VkCompute::Buffer& dst, const std::vector<Range>& v) {
+        regions_.clear();
+        for (const Range& r : v) regions_.push_back({r.first, r.first, r.second - r.first});
+        vk_->copy(src, dst, regions_);
+    };
+    copy(rdram_buf_, rdram_dev_, ranges_);
+    copy(hidden_buf_, hidden_dev_, hid);
+    vk_->barrier_transfer_compute(true);
     for (size_t d = 0; d < disps.size(); ++d) {
         if (d) vk_->barrier();
         vk_->dispatch(pipe_, &disps[d].p, disps[d].p.nrows);
     }
+    vk_->barrier_transfer_compute(false);
+    copy(rdram_dev_, rdram_buf_, ranges_);
+    copy(hidden_dev_, hidden_buf_, hid);
 }
 
 } // namespace playtendo::pandora
