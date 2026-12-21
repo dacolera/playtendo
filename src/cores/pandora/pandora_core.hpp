@@ -2,7 +2,11 @@
 // Pandora: console N64 atras do contrato ICore. CPU (VR4300), RSP, barramento,
 // RDRAM e as interfaces do RCP (MI, VI, AI, PI, RI, SI, SP e os registros do
 // DP), RDP de referencia em software e o PIF com joybus.
+#include <condition_variable>
 #include <cstdio>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -97,6 +101,10 @@ public:
     void set_debug_log(Cpu::DebugLog fn, void* ctx) { cpu_.set_debug_log(fn, ctx); }
     // Threads auxiliares do RDP (0: so serial); o resultado nao muda.
     void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); rdp_async(); }
+    // VI em outra thread: o campo e copiado no vblank e montado enquanto a
+    // emulacao segue; run_frame termina um quarto de campo depois do vblank
+    // e get_framebuffer espera a montagem. A imagem e a mesma do modo normal.
+    void set_vi_async(bool on);
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     // RDP em Vulkan compute; false (motivo em info) sem GPU adequada.
@@ -166,6 +174,11 @@ private:
     void simulated_boot();
     void vi_line();
     void render_field();
+    struct ViJob;
+    void vi_render(const ViJob& j, std::vector<uint32_t>& frame, uint32_t& frame_w, uint32_t& frame_h, bool parallel);
+    void vi_submit();
+    void vi_collect();
+    void vi_loop();
     uint32_t vi_prev_origin_ = 0, vi_prev_yoff_ = 0;  // leitura do campo anterior (so para montar o quadro mostrado)
     void pi_dma(bool to_rdram);
     void si_dma(bool to_pif);
@@ -248,6 +261,18 @@ private:
     bool render_ = true;
     std::vector<uint32_t> frame_;
     uint32_t frame_w_ = 640, frame_h_ = 480;
+    // VI em outra thread (set_vi_async): um pedido por vez, montado em
+    // vi_back_ e trocado com frame_ quando o quadro e pedido ou no proximo vblank.
+    enum class ViState { Idle, Queued, Done };
+    std::unique_ptr<ViJob> vi_job_;
+    bool vi_async_ = false, vi_quit_ = false;
+    uint32_t vi_end_line_ = 0;  // linha em que o quadro termina (0: no vblank)
+    ViState vi_state_ = ViState::Idle;
+    std::vector<uint32_t> vi_back_;
+    uint32_t vi_back_w_ = 640, vi_back_h_ = 480;
+    std::mutex vi_mu_;
+    std::condition_variable vi_cv_;
+    std::thread vi_thread_;
     std::vector<int16_t> audio_;
 };
 

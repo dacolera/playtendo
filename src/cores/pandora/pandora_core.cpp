@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <thread>
+#include <mutex>
 
 namespace playtendo::pandora {
 namespace {
@@ -67,6 +68,7 @@ bool ipl3_checksum(const std::vector<uint8_t>& rom, Cic cic, uint32_t& c1, uint3
 } // namespace
 
 PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
+    vi_job_ = std::make_unique<ViJob>();
     std::memset(eeprom_, 0xFF, sizeof eeprom_);
     std::memset(cart_save_, 0xFF, sizeof cart_save_);
     std::memset(mempak_, 0, sizeof mempak_);
@@ -76,7 +78,10 @@ PandoraCore::PandoraCore() : cpu_(*this), rsp_(*this) {
     const unsigned hw = std::thread::hardware_concurrency();
     rdp_.set_threads(hw >= 8 ? 5u : hw > 1 ? std::min(3u, hw - 1) : 0u);
 }
-PandoraCore::~PandoraCore() { rdp_.set_async(false, nullptr, nullptr, 0); }
+PandoraCore::~PandoraCore() {
+    set_vi_async(false);
+    rdp_.set_async(false, nullptr, nullptr, 0);
+}
 
 void PandoraCore::set_firmware(Firmware id, std::span<const uint8_t> data) {
     if (id == Firmware::N64Pif && data.size() >= 0x7C0) pif_rom_.assign(data.begin(), data.begin() + 0x7C0);
@@ -251,6 +256,12 @@ void PandoraCore::vi_line() {
         if (vi_.ctrl & 0x40) vi_.field ^= 1;  // entrelacado
         else vi_.field = 0;
         if (render_) render_field();
+        // VI em outra thread: o quadro termina um quarto de campo depois, e
+        // a montagem corre junto com a emulacao desse trecho.
+        if (vi_async_ && render_) vi_end_line_ = std::max(1u, vi_lines() / 4);
+        else sys_.frame_done = 1;
+    } else if (vi_.line == vi_end_line_) {
+        vi_end_line_ = 0;
         sys_.frame_done = 1;
     }
     vi_.v_current = (vi_.line << 1) | vi_.field;
@@ -412,7 +423,26 @@ void PandoraCore::rsp_break() {
 
 // ---------------------------------------------------------------- VI
 
+// Tudo o que a montagem de um campo precisa, tirado no vblank: registros do
+// VI ja decodificados e uma copia das linhas da RDRAM (e dos bits ocultos)
+// que o VI le. Com a copia, a montagem pode rodar em outra thread enquanto a
+// emulacao segue e o jogo mexe na RDRAM, com o mesmo resultado.
+struct PandoraCore::ViJob {
+    bool blank = false;
+    uint32_t scr_w = 640, scr_h = 480, w = 0, h = 0, type = 0;
+    bool interlaced = false;
+    int32_t vis_start = 0, vis_line = 0;
+    uint32_t blank_l = 0, blank_r = 0;
+    uint32_t fb_w = 0, origin = 0, xs = 0, ys = 0, x_off = 0, y_off = 0, bpp = 2;
+    bool aa_on = false, divot_on = false, dither_on = false, lerp = true, synth = false;
+    uint32_t gamma_mode = 0, noise_seed = 0, src_rows = 0, own_par = 0, other_origin = 0;
+    // Copia de [lo, lo + ram.size()) da RDRAM e dos bits ocultos [lo / 2, ...).
+    uint32_t lo = 0, rdram_size = 0;
+    std::vector<uint8_t> ram, hid;
+};
+
 void PandoraCore::render_field() {
+    ViJob& j = *vi_job_;
     const uint32_t type = vi_.ctrl & 3;
     const uint32_t h_start = (vi_.h_video >> 16) & 0x3FF, h_end = vi_.h_video & 0x3FF;
     const uint32_t v_start = (vi_.v_video >> 16) & 0x3FF, v_end = vi_.v_video & 0x3FF;
@@ -425,36 +455,37 @@ void PandoraCore::render_field() {
     // linha 34 (288 a partir da 44 no PAL), o dobro no entrelacado. A janela
     // do VI entra na posicao dela e o resto fica preto.
     const bool pal = (vi_.v_sync & 0x3FF) > 550;
-    const uint32_t scr_w = 640, scr_h = (pal ? 288u : 240u) * (interlaced ? 2u : 1u);
-    if (frame_w_ != scr_w || frame_h_ != scr_h || frame_.size() != size_t(scr_w) * scr_h) {
-        frame_w_ = scr_w;
-        frame_h_ = scr_h;
-        frame_.assign(size_t(scr_w) * scr_h, 0);
-    }
-    if (type < 2 || w == 0 || h == 0) {
-        std::fill(frame_.begin(), frame_.end(), 0u);
+    // O campo anterior ainda montando usa o pedido: espera antes de reescrever.
+    vi_collect();
+    j.scr_w = 640;
+    j.scr_h = (pal ? 288u : 240u) * (interlaced ? 2u : 1u);
+    j.blank = type < 2 || w == 0 || h == 0;
+    if (j.blank) {
+        vi_submit();
         return;
     }
-    const int32_t vis_start = int32_t(h_start) - (pal ? 128 : 108);
-    const int32_t vis_line = (int32_t(v_start) - (pal ? 44 : 34)) / 2;
+    j.type = type;
+    j.w = w;
+    j.h = h;
+    j.interlaced = interlaced;
+    j.vis_start = int32_t(h_start) - (pal ? 128 : 108);
+    j.vis_line = (int32_t(v_start) - (pal ? 44 : 34)) / 2;
     // Guarda do VI: uma janela que comeca dentro da area visivel perde os 8
     // primeiros pixels e uma que nao passa do fim (terminar junto conta) perde
     // os 7 ultimos.
-    const uint32_t blank_l = vis_start >= 0 ? 8 : 0;
-    const uint32_t blank_r = vis_start + int32_t(w) <= 640 ? 7 : 0;
-    // Linhas da tela fora da janela ficam pretas.
-    {
-        const int32_t lines = int32_t(scr_h >> (interlaced ? 1 : 0));
-        const int32_t top = std::clamp(vis_line, 0, lines), bot = std::clamp(vis_line + int32_t(h), 0, lines);
-        const uint32_t k = interlaced ? 2 : 1;
-        std::fill(frame_.begin(), frame_.begin() + size_t(top) * k * scr_w, 0u);
-        std::fill(frame_.begin() + size_t(bot) * k * scr_w, frame_.end(), 0u);
-    }
+    j.blank_l = j.vis_start >= 0 ? 8 : 0;
+    j.blank_r = j.vis_start + int32_t(w) <= 640 ? 7 : 0;
     const uint32_t fb_w = vi_.width & 0xFFF;
     const uint32_t origin = vi_.origin & 0xFFFFFF;
-    const uint32_t xs = vi_.x_scale & 0xFFF, ys = vi_.y_scale & 0xFFF;
-    const uint32_t x_off = (vi_.x_scale >> 16) & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
+    const uint32_t ys = vi_.y_scale & 0xFFF, y_off = (vi_.y_scale >> 16) & 0xFFF;
     const uint32_t bpp = type == 3 ? 4 : 2;
+    j.fb_w = fb_w;
+    j.origin = origin;
+    j.xs = vi_.x_scale & 0xFFF;
+    j.ys = ys;
+    j.x_off = (vi_.x_scale >> 16) & 0xFFF;
+    j.y_off = y_off;
+    j.bpp = bpp;
     // O quadro lido nao pode estar com desenho pendente do RDP (com folga de
     // duas linhas, que os filtros e a interpolacao leem, e de dois pixels).
     {
@@ -467,13 +498,90 @@ void PandoraCore::render_field() {
     // Filtros do VI sobre o quadro de origem: antialiasing nos pixels de
     // cobertura parcial (modos 0 e 1), divot (mediana de 3 na horizontal
     // onde ha borda) e o filtro que desfaz o dither nos de cobertura cheia.
-    const bool aa_on = ((vi_.ctrl >> 8) & 3) <= 1;
-    const bool divot_on = aa_on && (vi_.ctrl & 0x10);
-    const bool dither_on = vi_.ctrl & 0x10000;
+    j.aa_on = ((vi_.ctrl >> 8) & 3) <= 1;
+    j.divot_on = j.aa_on && (vi_.ctrl & 0x10);
+    j.dither_on = vi_.ctrl & 0x10000;
+    // Modos 0 a 2 reamostram com interpolacao bilinear (fracao de 5
+    // bits); o modo 3 repete o pixel.
+    j.lerp = ((vi_.ctrl >> 8) & 3) != 3;
     // Gamma (bit 3) e gamma dither (bit 2) no fim de tudo: cada canal vira
     // 2 * raiz inteira de (c * 64), com ruido de 6 bits somado antes da raiz
     // quando os dois estao ligados; so o dither soma 0 ou 1 abaixo de 255.
-    const uint32_t gamma_mode = (vi_.ctrl >> 2) & 3;
+    j.gamma_mode = (vi_.ctrl >> 2) & 3;
+    j.noise_seed = uint32_t(sys_.now) ^ uint32_t(sys_.now >> 32);
+    j.src_rows = uint32_t(std::min<uint64_t>(((uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10) + 3,
+                                             fb_w ? (rdram_.size() - std::min<size_t>(origin, rdram_.size())) / (uint64_t(fb_w) * bpp) : 0));
+    // Entrelacado: o quadro mostrado junta as linhas dos dois campos, e o
+    // campo que le o buffer mais abaixo fica nas linhas de baixo (impares).
+    // Se o campo anterior leu o mesmo buffer (mesma origem ou uma linha de
+    // diferenca), a posicao de leitura dos dois (origem mais y_off) decide a
+    // ordem e as linhas dele ficam. Se leu outro buffer, o jogo desenha uma
+    // imagem por campo e juntar as duas criaria listras em tudo que se move:
+    // as linhas do outro campo saem do buffer atual, uma linha acima ou
+    // abaixo, como o proprio jogo faz; ai o campo 0 e o de baixo (os jogos o
+    // apontam uma linha abaixo do campo 1). A saida de cada campo e a mesma;
+    // muda so o que fica nas linhas do outro.
+    const uint32_t stride = fb_w * bpp;
+    const uint32_t odiff = origin > vi_prev_origin_ ? origin - vi_prev_origin_ : vi_prev_origin_ - origin;
+    const bool same_buf = odiff == 0 || odiff == stride;
+    j.synth = interlaced && !same_buf;
+    uint32_t own_par = vi_.field ? 0u : 1u;  // paridade das linhas deste campo
+    if (interlaced && same_buf) {
+        const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_);
+        if (d > 0) own_par = 1;
+        else if (d < 0) own_par = 0;
+    }
+    vi_prev_origin_ = origin;
+    vi_prev_yoff_ = y_off;
+    j.own_par = own_par;
+    j.other_origin = own_par ? (origin >= stride ? origin - stride : origin) : origin + stride;
+    // Copia do que a montagem pode ler: as linhas de origem a partir da origem
+    // (e da do outro campo, quando sintetizado), sem passar do fim da RDRAM.
+    j.rdram_size = uint32_t(rdram_.size());
+    j.ram.clear();
+    j.hid.clear();
+    j.lo = 0;
+    if (fb_w && j.src_rows) {
+        const uint32_t b0 = j.synth ? std::min(origin, j.other_origin) : origin;
+        const uint32_t b1 = j.synth ? std::max(origin, j.other_origin) : origin;
+        const uint32_t hi = uint32_t(std::min<uint64_t>(rdram_.size(), uint64_t(b1) + uint64_t(j.src_rows) * stride));
+        j.lo = std::min(b0, hi);
+        j.ram.assign(rdram_.begin() + j.lo, rdram_.begin() + hi);
+        if (bpp == 2) {
+            const uint8_t* hid = rdp_.hidden();
+            j.hid.assign(hid + (j.lo >> 1), hid + ((hi + 1) >> 1));
+        }
+    }
+    vi_submit();
+}
+
+// Monta o campo do pedido em out (scr_w x scr_h, com o campo anterior nas
+// linhas que este nao escreve). Le so o pedido: roda em qualquer thread.
+void PandoraCore::vi_render(const ViJob& j, std::vector<uint32_t>& frame, uint32_t& frame_w, uint32_t& frame_h, bool parallel) {
+    const uint32_t scr_w = j.scr_w, scr_h = j.scr_h;
+    if (frame_w != scr_w || frame_h != scr_h || frame.size() != size_t(scr_w) * scr_h) {
+        frame_w = scr_w;
+        frame_h = scr_h;
+        frame.assign(size_t(scr_w) * scr_h, 0);
+    }
+    if (j.blank) {
+        std::fill(frame.begin(), frame.end(), 0u);
+        return;
+    }
+    const uint32_t w = j.w, h = j.h, fb_w = j.fb_w, origin = j.origin, bpp = j.bpp;
+    const uint32_t xs = j.xs, ys = j.ys, x_off = j.x_off, y_off = j.y_off;
+    const bool interlaced = j.interlaced, aa_on = j.aa_on, divot_on = j.divot_on, dither_on = j.dither_on;
+    const int32_t vis_start = j.vis_start, vis_line = j.vis_line;
+    const uint32_t src_rows = j.src_rows, gamma_mode = j.gamma_mode, noise_seed = j.noise_seed;
+    const uint32_t blank_l = j.blank_l, blank_r = j.blank_r;
+    // Linhas da tela fora da janela ficam pretas.
+    {
+        const int32_t lines = int32_t(scr_h >> (interlaced ? 1 : 0));
+        const int32_t top = std::clamp(vis_line, 0, lines), bot = std::clamp(vis_line + int32_t(h), 0, lines);
+        const uint32_t k = interlaced ? 2 : 1;
+        std::fill(frame.begin(), frame.begin() + size_t(top) * k * scr_w, 0u);
+        std::fill(frame.begin() + size_t(bot) * k * scr_w, frame.end(), 0u);
+    }
     static const std::array<uint8_t, 16384> gamma_tab = [] {
         std::array<uint8_t, 16384> t{};
         uint32_t r = 0;
@@ -483,32 +591,32 @@ void PandoraCore::render_field() {
         }
         return t;
     }();
-    const uint32_t noise_seed = uint32_t(sys_.now) ^ uint32_t(sys_.now >> 32);
-    const uint8_t* hid = rdp_.hidden();
-    const uint32_t src_rows = uint32_t(std::min<uint64_t>(((uint64_t(y_off) + uint64_t(h - 1) * ys) >> 10) + 3,
-                                                          fb_w ? (rdram_.size() - std::min<size_t>(origin, rdram_.size())) / (uint64_t(fb_w) * bpp) : 0));
     // Linha de origem decodificada: cor 0xRRGGBB (16 bits: 5 bits << 3) e
     // cobertura de 3 bits (16 bits: o bit do pixel e os 2 ocultos), com 2
     // pixels de margem de cada lado repetindo a borda.
     struct SrcRow { std::vector<uint32_t> c; std::vector<uint8_t> v; };
+    const uint8_t* const ram = j.ram.data();
+    const uint8_t* const hid = j.hid.data();
+    const uint32_t lo = j.lo, hlo = j.lo >> 1;
     auto decode = [&](uint32_t base, int32_t sy, SrcRow& r) {
         sy = std::clamp<int32_t>(sy, 0, int32_t(src_rows) - 1);
         r.c.resize(fb_w + 4);
         r.v.resize(fb_w + 4);
         uint32_t a0 = base + uint32_t(sy) * fb_w * bpp;
-        if (a0 + fb_w * bpp > rdram_.size()) a0 = origin + uint32_t(sy) * fb_w * bpp;
+        if (a0 + fb_w * bpp > j.rdram_size) a0 = origin + uint32_t(sy) * fb_w * bpp;
+        const uint8_t* const row = ram + (a0 - lo);
         if (bpp == 4) {
             for (uint32_t x = 0; x < fb_w; ++x) {
-                const uint32_t p = be32(&rdram_[a0 + x * 4]);
+                const uint32_t p = be32(row + x * 4);
                 r.c[x + 2] = p >> 8;
                 r.v[x + 2] = uint8_t((p >> 5) & 7);
             }
         } else {
             for (uint32_t x = 0; x < fb_w; ++x) {
                 const uint32_t a = a0 + x * 2;
-                const uint32_t p = (uint32_t(rdram_[a]) << 8) | rdram_[a + 1];
+                const uint32_t p = (uint32_t(row[x * 2]) << 8) | row[x * 2 + 1];
                 r.c[x + 2] = (((p >> 11) & 31) << 19) | (((p >> 6) & 31) << 11) | (((p >> 1) & 31) << 3);
-                r.v[x + 2] = uint8_t(((p & 1) << 2) | hid[a >> 1]);
+                r.v[x + 2] = uint8_t(((p & 1) << 2) | hid[(a >> 1) - hlo]);
             }
         }
         r.c[0] = r.c[1] = r.c[2];
@@ -555,33 +663,72 @@ void PandoraCore::render_field() {
         }
         return out;
     };
-    const bool filters = type >= 2 && fb_w > 0 && src_rows > 0;
-    // Entrelacado: o quadro mostrado junta as linhas dos dois campos, e o
-    // campo que le o buffer mais abaixo fica nas linhas de baixo (impares).
-    // Se o campo anterior leu o mesmo buffer (mesma origem ou uma linha de
-    // diferenca), a posicao de leitura dos dois (origem mais y_off) decide a
-    // ordem e as linhas dele ficam. Se leu outro buffer, o jogo desenha uma
-    // imagem por campo e juntar as duas criaria listras em tudo que se move:
-    // as linhas do outro campo saem do buffer atual, uma linha acima ou
-    // abaixo, como o proprio jogo faz; ai o campo 0 e o de baixo (os jogos o
-    // apontam uma linha abaixo do campo 1). A saida de cada campo e a mesma;
-    // muda so o que fica nas linhas do outro.
-    const uint32_t stride = fb_w * bpp;
-    const uint32_t odiff = origin > vi_prev_origin_ ? origin - vi_prev_origin_ : vi_prev_origin_ - origin;
-    const bool same_buf = odiff == 0 || odiff == stride;
-    const bool synth = interlaced && !same_buf;
-    const uint32_t field = vi_.field;
-    uint32_t own_par = field ? 0u : 1u;  // paridade das linhas deste campo
-    if (interlaced && same_buf) {
-        const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_);
-        if (d > 0) own_par = 1;
-        else if (d < 0) own_par = 0;
-    }
-    vi_prev_origin_ = origin;
-    vi_prev_yoff_ = y_off;
-    const uint32_t other_origin = own_par ? (origin >= stride ? origin - stride : origin) : origin + stride;
-    // Cada linha so le a RDRAM e grava a sua linha do quadro.
-    rdp_.for_rows(int(synth ? h * 2 : h), [&](int yi) {
+    const bool filters = fb_w > 0 && src_rows > 0;
+    const bool synth = j.synth;
+    const uint32_t own_par = j.own_par, other_origin = j.other_origin;
+    // Linhas de origem decodificadas e filtradas ficam num cache por thread:
+    // linhas de saida vizinhas usam quase as mesmas (3 ou 4 cada), e cada
+    // thread pega blocos de linhas seguidas. A chave inclui um numero unico
+    // por campo (de todos os cores do processo), entao nada vaza de um campo
+    // para outro.
+    static std::atomic<uint64_t> vi_serial{0};
+    const uint64_t gen = vi_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+    struct CacheRow { uint64_t gen = 0, used = 0; uint32_t base = 0; int32_t sy = 0; };
+    struct DecEntry : CacheRow { SrcRow r; };
+    struct ProcEntry : CacheRow { std::vector<uint32_t> v; };
+    // Entrada mais antiga a ser trocada (as recem-usadas nunca saem).
+    auto victim = [](auto& tab) -> auto& {
+        auto* e = &tab[0];
+        for (auto& t : tab) if (t.used < e->used) e = &t;
+        return *e;
+    };
+    auto decoded = [&](uint32_t b, int32_t sy) -> const SrcRow& {
+        thread_local DecEntry tab[8];
+        thread_local uint64_t clock = 0;
+        sy = std::clamp<int32_t>(sy, 0, int32_t(src_rows) - 1);
+        for (auto& t : tab)
+            if (t.gen == gen && t.base == b && t.sy == sy) { t.used = ++clock; return t.r; }
+        auto& e = victim(tab);
+        decode(b, sy, e.r);
+        e.gen = gen; e.base = b; e.sy = sy; e.used = ++clock;
+        return e.r;
+    };
+    // Linha de origem sy filtrada e com o divot (mediana com os vizinhos
+    // filtrados onde algum dos tres tem cobertura parcial).
+    auto processed = [&](uint32_t b, int32_t sy) -> const std::vector<uint32_t>& {
+        thread_local ProcEntry tab[6];
+        thread_local uint64_t clock = 0;
+        thread_local std::vector<uint32_t> line;
+        for (auto& t : tab)
+            if (t.gen == gen && t.base == b && t.sy == sy) { t.used = ++clock; return t.v; }
+        auto& e = victim(tab);
+        e.gen = 0;
+        const SrcRow& u = decoded(b, sy - 1);
+        const SrcRow& m = decoded(b, sy);
+        const SrcRow& d = decoded(b, sy + 1);
+        line.resize(fb_w);
+        e.v.resize(fb_w);
+        for (uint32_t x = 0; x < fb_w; ++x) line[x] = filtered(u, m, d, x);
+        const uint8_t* lcvg = m.v.data() + 2;
+        for (uint32_t x = 0; x < fb_w; ++x) {
+            uint32_t c = line[x];
+            if (divot_on && x > 0 && x + 1 < fb_w && (lcvg[x - 1] & lcvg[x] & lcvg[x + 1]) != 7) {
+                auto med = [](uint32_t a, uint32_t b, uint32_t d) { return std::max(std::min(a, b), std::min(std::max(a, b), d)); };
+                uint32_t r = 0;
+                for (int sh = 16; sh >= 0; sh -= 8)
+                    r |= med((line[x - 1] >> sh) & 0xFF, (c >> sh) & 0xFF, (line[x + 1] >> sh) & 0xFF) << sh;
+                c = r;
+            }
+            e.v[x] = c;
+        }
+        e.gen = gen; e.base = b; e.sy = sy; e.used = ++clock;
+        return e.v;
+    };
+    // Cada linha so le a RDRAM e grava a sua linha do quadro; as linhas vao
+    // em blocos de 8 seguidas, para o cache acima valer.
+    const int out_rows = int(synth ? h * 2 : h);
+    constexpr int kBlock = 8;
+    auto one_row = [&](int yi) {
         uint32_t y, row, base = origin;
         if (synth) {
             row = uint32_t(yi);
@@ -594,7 +741,7 @@ void PandoraCore::render_field() {
         // Linha da tela: a da janela deslocada pela posicao dela.
         const int64_t srow = int64_t(row) + int64_t(vis_line) * (interlaced ? 2 : 1);
         if (srow < 0 || srow >= int64_t(scr_h)) return;
-        uint32_t* const scr = &frame_[size_t(srow) * scr_w];
+        uint32_t* const scr = &frame[size_t(srow) * scr_w];
         thread_local std::vector<uint32_t> win;
         win.assign(w, 0u);
         uint32_t* const out = win.data();
@@ -611,34 +758,10 @@ void PandoraCore::render_field() {
             put();
             return;
         }
-        // Linha de origem filtrada e com o divot (mediana com os vizinhos
-        // filtrados onde algum dos tres tem cobertura parcial).
-        thread_local std::vector<uint32_t> line, rowa, rowb;
-        thread_local SrcRow src[4];
-        auto proc_line = [&](std::vector<uint32_t>& dst, const SrcRow& u, const SrcRow& m, const SrcRow& d) {
-            line.resize(fb_w);
-            dst.resize(fb_w);
-            for (uint32_t x = 0; x < fb_w; ++x) line[x] = filtered(u, m, d, x);
-            const uint8_t* lcvg = m.v.data() + 2;
-            for (uint32_t x = 0; x < fb_w; ++x) {
-                uint32_t c = line[x];
-                if (divot_on && x > 0 && x + 1 < fb_w && (lcvg[x - 1] & lcvg[x] & lcvg[x + 1]) != 7) {
-                    auto med = [](uint32_t a, uint32_t b, uint32_t d) { return std::max(std::min(a, b), std::min(std::max(a, b), d)); };
-                    uint32_t r = 0;
-                    for (int sh = 16; sh >= 0; sh -= 8)
-                        r |= med((line[x - 1] >> sh) & 0xFF, (c >> sh) & 0xFF, (line[x + 1] >> sh) & 0xFF) << sh;
-                    c = r;
-                }
-                dst[x] = c;
-            }
-        };
-        // Modos 0 a 2 reamostram com interpolacao bilinear (fracao de 5
-        // bits); o modo 3 repete o pixel.
-        const bool lerp = ((vi_.ctrl >> 8) & 3) != 3;
+        const bool lerp = j.lerp;
         const uint32_t yfrac = lerp ? uint32_t(pos >> 5) & 31 : 0;
-        for (int k = 0; k < (yfrac ? 4 : 3); ++k) decode(base, int32_t(fy) - 1 + k, src[k]);
-        proc_line(rowa, src[0], src[1], src[2]);
-        if (yfrac) proc_line(rowb, src[1], src[2], src[3]);
+        const std::vector<uint32_t>& rowa = processed(base, int32_t(fy));
+        const std::vector<uint32_t>& rowb = yfrac ? processed(base, int32_t(fy) + 1) : rowa;
         auto mix = [](uint32_t a, uint32_t b, uint32_t l) {
             uint32_t r = 0;
             for (int sh = 16; sh >= 0; sh -= 8) {
@@ -679,10 +802,79 @@ void PandoraCore::render_field() {
         for (uint32_t x = 0; x < blank_l && x < w; ++x) out[x] = 0;
         for (uint32_t x = w > blank_r ? w - blank_r : 0; x < w; ++x) out[x] = 0;
         put();
-    });
+    };
+    auto block = [&](int blk) {
+        for (int yi = blk * kBlock, ye = std::min(out_rows, yi + kBlock); yi < ye; ++yi) one_row(yi);
+    };
+    const int blocks = (out_rows + kBlock - 1) / kBlock;
+    if (parallel) rdp_.for_rows(blocks, block);
+    else
+        for (int b = 0; b < blocks; ++b) block(b);
+}
+
+// Pedido pronto: monta ja (modo normal) ou entrega a thread do VI.
+void PandoraCore::vi_submit() {
+    if (!vi_async_) {
+        vi_render(*vi_job_, frame_, frame_w_, frame_h_, true);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(vi_mu_);
+        vi_state_ = ViState::Queued;
+    }
+    vi_cv_.notify_all();
+}
+
+// Espera a thread do VI terminar o campo pedido e passa ele para a frente.
+void PandoraCore::vi_collect() {
+    if (!vi_thread_.joinable()) return;
+    std::unique_lock<std::mutex> lk(vi_mu_);
+    vi_cv_.wait(lk, [&] { return vi_state_ != ViState::Queued; });
+    if (vi_state_ == ViState::Done) {
+        frame_.swap(vi_back_);
+        std::swap(frame_w_, vi_back_w_);
+        std::swap(frame_h_, vi_back_h_);
+        vi_state_ = ViState::Idle;
+    }
+}
+
+void PandoraCore::vi_loop() {
+    std::unique_lock<std::mutex> lk(vi_mu_);
+    for (;;) {
+        vi_cv_.wait(lk, [&] { return vi_quit_ || vi_state_ == ViState::Queued; });
+        if (vi_state_ != ViState::Queued) return;
+        lk.unlock();
+        // Comeca do quadro mostrado: no entrelacado as linhas do outro campo ficam.
+        vi_back_ = frame_;
+        vi_back_w_ = frame_w_;
+        vi_back_h_ = frame_h_;
+        vi_render(*vi_job_, vi_back_, vi_back_w_, vi_back_h_, false);
+        lk.lock();
+        vi_state_ = ViState::Done;
+        vi_cv_.notify_all();
+    }
+}
+
+void PandoraCore::set_vi_async(bool on) {
+    if (on == vi_async_) return;
+    if (!on) {
+        vi_collect();
+        {
+            std::lock_guard<std::mutex> lk(vi_mu_);
+            vi_quit_ = true;
+        }
+        vi_cv_.notify_all();
+        if (vi_thread_.joinable()) vi_thread_.join();
+        vi_quit_ = false;
+        vi_end_line_ = 0;
+    } else {
+        vi_thread_ = std::thread([this] { vi_loop(); });
+    }
+    vi_async_ = on;
 }
 
 const uint32_t* PandoraCore::get_framebuffer(uint32_t& width, uint32_t& height) const {
+    const_cast<PandoraCore*>(this)->vi_collect();
     width = frame_w_;
     height = frame_h_;
     return frame_.empty() ? nullptr : frame_.data();

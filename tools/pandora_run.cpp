@@ -9,6 +9,7 @@
 //   --no-rsp-jit RSP so no interpretador
 //   --no-cpu-jit CPU so no interpretador
 //   --rdp-gpu    RDP em Vulkan compute (sem GPU adequada, avisa e segue no software)
+//   --vi-async   VI em outra thread (cada quadro termina um quarto de campo depois do vblank)
 //   --emux       mostra o texto das extensoes de emulador (XLOG) do homebrew
 //   --regs       imprime registradores da CPU e do VI no fim
 //   --rdram MB   tamanho da RDRAM (4 ou 8, padrao 8)
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
     uint64_t dump_from = 0, dump_to = 0;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
     int eeprom = -1;
+    bool vi_async = false;
     bool regs = false, hash = false, timing = false, sweep = false, pak = false;
     const char* input_path = nullptr;
     for (int i = 2; i < argc; ++i) {
@@ -106,6 +108,7 @@ int main(int argc, char** argv) {
         else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
         else if (a == "--no-rsp-jit") rsp_jit = false;
         else if (a == "--rdp-gpu") rdp_gpu = true;
+        else if (a == "--vi-async") vi_async = true;
         else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
         else if (a == "--save" && i + 1 < argc) save_path = argv[++i];
         else if (a == "--no-cpu-jit") cpu_jit = false;
@@ -132,6 +135,7 @@ int main(int argc, char** argv) {
         else std::fprintf(stderr, "RDP GPU indisponivel (%s): segue no software\n", info.c_str());
     }
     core.set_cpu_jit(cpu_jit);
+    core.set_vi_async(vi_async);
     // Texto que o homebrew manda pelas extensoes de emulador (XLOG) vai para a saida.
     if (emux) core.set_debug_log([](void*, const char* t, size_t n) { std::fwrite(t, 1, n, stdout); }, nullptr);
     if (rdp_threads >= 0) core.set_rdp_threads(unsigned(rdp_threads));

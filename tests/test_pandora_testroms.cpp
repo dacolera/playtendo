@@ -1,5 +1,7 @@
 // Pandora: ROMs de teste do PeterLemon (N64) contra o baseline conferido com
-// as capturas de console, mais o determinismo do save state. ROMs de teste
+// as capturas de console, mais o determinismo do save state. Cada ROM roda
+// tambem com o VI em outra thread (set_vi_async), que tem de dar a mesma
+// imagem em todos os quadros. ROMs de teste
 // nao ficam no repositorio: PLAYTENDO_TESTROMS aponta para a pasta. Sem ela,
 // o teste e pulado (codigo 77).
 #include <algorithm>
@@ -69,14 +71,25 @@ int main() {
                 std::printf("SKIP %s (nao achei)\n", j.rom.c_str());
                 continue;
             }
-            PandoraCore core;
-            if (!core.load_rom(rom)) {
+            PandoraCore core, async;
+            async.set_vi_async(true);
+            if (!core.load_rom(rom) || !async.load_rom(rom)) {
                 std::lock_guard<std::mutex> g(out);
                 std::printf("FAIL %s (nao carregou)\n", j.rom.c_str());
                 ++fails;
                 continue;
             }
-            for (int i = 0; i < 120; ++i) core.run_frame(in, true);
+            int diff_at = -1;
+            for (int i = 0; i < 120; ++i) {
+                core.run_frame(in, true);
+                async.run_frame(in, true);
+                if (diff_at < 0 && frame_crc(core) != frame_crc(async)) diff_at = i;
+            }
+            if (diff_at >= 0) {
+                std::lock_guard<std::mutex> g(out);
+                std::printf("FAIL %s: VI em outra thread difere no quadro %d\n", j.rom.c_str(), diff_at);
+                ++fails;
+            }
             char got[9];
             std::snprintf(got, sizeof got, "%08X", frame_crc(core));
             ++runs;

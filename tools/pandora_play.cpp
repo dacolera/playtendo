@@ -241,6 +241,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nao consegui carregar a ROM %s\n", rom_path.c_str());
         return 3;
     }
+    // VI em outra thread: a montagem do quadro sai da thread da emulacao e
+    // corre junto com o comeco do campo seguinte (a tela recebe o quadro um
+    // quarto de campo depois do vblank, como a varredura de uma TV).
+    core.set_vi_async(true);
     if (rdp_gpu) {
         // O dispositivo Vulkan e criado em segundo plano; ate ficar pronto o
         // RDP segue no software.
