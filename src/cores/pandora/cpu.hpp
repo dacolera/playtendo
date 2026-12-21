@@ -235,6 +235,7 @@ private:
     void emux(uint32_t op);
     const uint8_t* code_lines_ = nullptr;
     bool jit_on_ = true;
+    bool jit_resumed_ = false;  // o proximo pc e a retomada de um bloco que parou no meio
     bool slow_mem_ = false;
 };
 

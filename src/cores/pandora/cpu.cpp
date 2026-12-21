@@ -814,16 +814,22 @@ uint32_t Cpu::run(uint32_t budget) {
                     const uint64_t to_compare = (k ? uint64_t(k) : (1ull << 32)) * 2 - s.count_half;
                     uint64_t cap = budget - used;
                     if (to_compare < cap) cap = to_compare;
-                    const uint32_t c = jit_->run(uint32_t(cap), pa, mapped);
+                    const uint32_t c = jit_->run(uint32_t(cap), pa, mapped, jit_resumed_);
                     if (c) {
                         advance(jctx_.instrs, c);
                         used += c;
+                        // Fim do orcamento ou pedido de saida: o bloco pode ter
+                        // parado no meio, e o pc seguinte e uma retomada.
+                        jit_resumed_ = c >= cap || jctx_.exit;
                         continue;
                     }
                 }
             }
         }
         used += step();
+        // Depois de um desvio (e do delay slot dele) o pc volta a ser um comeco
+        // natural de bloco.
+        if (s.branch) jit_resumed_ = false;
     }
     return used;
 }
