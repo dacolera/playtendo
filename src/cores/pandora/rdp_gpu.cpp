@@ -21,7 +21,7 @@ std::unique_ptr<RdpGpu> RdpGpu::create(std::string* err) {
     gfx::VkCompute& vk = *g->vk_;
     if (!vk.alloc_host(sizeof(GpuState) * kMaxStates, g->states_buf_) ||
         !vk.alloc_host(sizeof(GpuItem) * kMaxItems, g->items_buf_) ||
-        !vk.alloc_host(sizeof(uint32_t) * kMaxRows, g->rows_buf_)) {
+        !vk.alloc_host(sizeof(uint32_t) * kMaxRows, g->rows_buf_) || !vk.alloc_host(4096, g->tmem_buf_)) {
         if (err) *err = "sem memoria para as listas do RDP";
         return nullptr;
     }
@@ -32,7 +32,7 @@ RdpGpu::~RdpGpu() {
     if (!vk_) return;
     vk_->wait();
     vk_->destroy(pipe_);
-    for (auto* b : {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_}) vk_->release(*b);
+    for (auto* b : {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_}) vk_->release(*b);
 }
 
 bool RdpGpu::bind(uint8_t* rdram, uint32_t rdram_size, size_t rdram_bytes, uint8_t* hidden, uint32_t hidden_size,
@@ -45,7 +45,7 @@ bool RdpGpu::bind(uint8_t* rdram, uint32_t rdram_size, size_t rdram_bytes, uint8
         return false;
     rdram_size_ = rdram_size;
     hidden_size_ = hidden_size;
-    return vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv, {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_},
+    return vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv, {&rdram_buf_, &hidden_buf_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_},
                                 sizeof(Push), pipe_);
 }
 
@@ -104,6 +104,7 @@ void RdpGpu::upload_and_dispatch() {
     vk_->wait();  // os buffers das listas ainda podem estar com a GPU
     std::memcpy(states_buf_.map, states_.data(), states_.size() * sizeof(GpuState));
     std::memcpy(items_buf_.map, items_.data(), items_.size() * sizeof(GpuItem));
+    if (tmem_) std::memcpy(tmem_buf_.map, tmem_, 4096);
     rows_.clear();
     struct Disp { Push p; };
     std::vector<Disp> disps;

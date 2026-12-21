@@ -5,12 +5,17 @@
 // que no RDP em software (rdp.cpp, que e a referencia).
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x = 64) in;
 
 struct State {
     uint ci_addr, ci_width, ci_size, fill_color;
-    uint cycle, s0_only, pad0, pad1;
+    uint cycle, s0_only, om_lo, om_hi;
+    uint tile[17];
+    int ddx[3];
+    uint flags;
+    uint pad0, pad1, pad2;
 };
 struct Item {
     int y, x0, x1;
@@ -19,13 +24,21 @@ struct Item {
     uint valid;
     int in_lo, in_hi;
     uint full;
+    uint kind;
+    int p[15];
 };
+const uint kTex = 1u, kPersp = 2u, kGroupCopy = 4u;
+const uint kTri = 0u, kRect = 1u;
+// Campos do tile (RdpTile).
+const int T_FORMAT = 0, T_SIZE = 1, T_LINE = 2, T_TMEM = 3, T_PALETTE = 4, T_CT = 5, T_MT = 6, T_MASK_T = 7,
+          T_SHIFT_T = 8, T_CS = 9, T_MS = 10, T_MASK_S = 11, T_SHIFT_S = 12, T_SL = 13, T_TL = 14, T_SH = 15, T_TH = 16;
 
 layout(std430, binding = 0) buffer Rdram { uint8_t rdram[]; };
 layout(std430, binding = 1) buffer Hidden { uint8_t hidden[]; };
 layout(std430, binding = 2) readonly buffer States { State st[]; };
 layout(std430, binding = 3) readonly buffer Items { Item it[]; };
 layout(std430, binding = 4) readonly buffer Rows { uint rows[]; };
+layout(std430, binding = 5) readonly buffer Tmem { uint8_t tmem[]; };
 
 layout(push_constant) uniform Push {
     uint row_base;   // inicio desta faixa em rows: nrows pares (inicio, quantos), depois os indices
@@ -68,6 +81,107 @@ void fill_pixel(State s, int x, int y) {
     }
 }
 
+int sext(uint v, int bits) { return int(v << (32 - bits)) >> (32 - bits); }
+uint tm(uint a) { return uint(tmem[a & 0xFFFu]); }
+
+// ---------------------------------------------------------------- textura (Rdp::wrap, tex_coord, raw_texel)
+
+int wrap(State s, int c, bool is_t) {
+    const uint mask = s.tile[is_t ? T_MASK_T : T_MASK_S];
+    const uint mirror = s.tile[is_t ? T_MT : T_MS];
+    if (mask == 0u) return c;
+    const int m = (1 << min(mask, 10u)) - 1;
+    if (mirror != 0u && (c & (m + 1)) != 0) c = ~c;
+    return c & m;
+}
+
+// Modo copia: sem clamp.
+int tex_coord_copy(State s, int c, bool is_t) {
+    const uint shift = s.tile[is_t ? T_SHIFT_T : T_SHIFT_S];
+    if (shift < 11u) c = sext(uint(c), 16) >> shift;
+    else c = sext(uint(c) << (16u - shift), 16);
+    const int lo = int(s.tile[is_t ? T_TL : T_SL]);
+    c -= lo << 3;
+    return c >> 5;
+}
+
+uint raw_texel(State s, int x, int y) {
+    const bool tlut = ((s.om_hi >> 15) & 1u) != 0u;  // bit 47
+    const uint base = s.tile[T_TMEM] * 8u + uint(y) * s.tile[T_LINE] * 8u;
+    const uint swp = (y & 1) != 0 ? 4u : 0u;
+    const uint amask = tlut ? 0x7FFu : 0xFFFu;
+    const uint size = s.tile[T_SIZE];
+    if (size == 0u) {
+        const uint b = tm(((base + uint(x) / 2u) ^ swp) & amask);
+        return (x & 1) != 0 ? (b & 0xFu) : (b >> 4);
+    }
+    if (size == 1u) return tm(((base + uint(x)) ^ swp) & amask);
+    if (size == 2u) {
+        const uint a = ((base + uint(x) * 2u) ^ swp) & amask;
+        return (tm(a) << 8) | tm(a + 1u);
+    }
+    const uint a = ((base + uint(x) * 2u) ^ swp) & 0x7FFu;
+    return (tm(a) << 24) | (tm(a + 1u) << 16) | (tm(a | 0x800u) << 8) | tm((a + 1u) | 0x800u);
+}
+
+// Divisao de perspectiva (Rdp::persp_raw + tc_sat).
+int rcp_point(int i) {
+    if (i == 6) return 14979;
+    return (2 * (1 << 14) * 64 + (64 + i)) / (2 * (64 + i));
+}
+int persp_one(int c, int rcp, int shift, int oob_mask, bool w_carry) {
+    const int prod = sext(uint(c), 16) * rcp;
+    const int oob = prod & oob_mask;
+    int flags = 0;
+    if (oob != 0 && oob != oob_mask) flags = (prod & (1 << 29)) != 0 ? 0x20000 : 0x40000;
+    if (w_carry) flags |= 0x40000;
+    const int r = shift != 14 ? prod >> (13 - shift) : int(uint(prod) << 1);
+    const int raw = (r & 0x1FFFF) | flags;
+    if ((raw & 0x40000) != 0) return 0x7FFF;
+    if ((raw & 0x20000) != 0) return -0x8000;
+    return clamp(sext(uint(raw) & 0x1FFFFu, 17), -0x8000, 0x7FFF);
+}
+ivec2 persp_div(int ss, int st, int sw) {
+    const bool w_carry = sext(uint(sw), 16) <= 0;
+    const uint w = uint(sw) & 0x7FFFu;
+    const int shift = w != 0u ? min(14, 15 - (findMSB(w) + 1)) : 14;
+    const uint norm = (w << shift) & 0x3FFFu;
+    const int idx = int(norm >> 8);
+    const int wn = int((norm & 0xFFu) << 2);
+    const int p0 = rcp_point(idx), p1 = rcp_point(idx + 1);
+    const int rcp = ((((p1 - p0) * wn) >> 10) + p0) & 0x7FFF;
+    const int oob_mask = ((1 << 30) - 1) & -((1 << 29) >> shift);
+    return ivec2(persp_one(ss, rcp, shift, oob_mask, w_carry), persp_one(st, rcp, shift, oob_mask, w_carry));
+}
+
+// Rdp::copy_pixel
+void copy_pixel(State s, int x, int y, int s105, int t105, int texel) {
+    const int tx = wrap(s, tex_coord_copy(s, s105, false) + texel, false);
+    const int ty = wrap(s, tex_coord_copy(s, t105, true), true);
+    uint v = raw_texel(s, tx, ty);
+    const bool tlut = ((s.om_hi >> 15) & 1u) != 0u;
+    const uint size = s.tile[T_SIZE];
+    if (tlut && size <= 1u) {
+        const uint idx = size == 0u ? ((s.tile[T_PALETTE] << 4) | v) : v;
+        const uint a = 0x800u + idx * 8u;
+        v = (tm(a) << 8) | tm(a + 1u);
+    } else if (size == 0u) {
+        v = v * 0x11u;
+    }
+    const bool alpha_cmp = (s.om_lo & 1u) != 0u;
+    if (s.ci_size == 2u) {
+        if (size <= 1u && !tlut) v = (v << 8) | v;
+        if (alpha_cmp && (v & 1u) == 0u) return;
+        const uint ca = s.ci_addr + (uint(y) * s.ci_width + uint(x)) * 2u;
+        wr16(ca, v);
+        hid_wr(ca, (v & 1u) != 0u ? 3u : 0u);
+    } else if (s.ci_size == 1u) {
+        wr8(s.ci_addr + uint(y) * s.ci_width + uint(x), tlut && size <= 1u ? v >> 8 : v);
+    } else if (s.ci_size == 3u) {
+        wr32(s.ci_addr + (uint(y) * s.ci_width + uint(x)) * 4u, v);
+    }
+}
+
 // Cobertura do pixel x no item (mesmas contas de Rdp::tri_row).
 uint coverage(Item r, State s, int x) {
     if (x >= r.in_lo && x <= r.in_hi) return s.s0_only != 0u ? ((r.valid & 1u) != 0u ? 8u : 0u) : r.full;
@@ -94,9 +208,61 @@ void main() {
         const State s = st[r.state];
         // Primeiro x desta thread dentro do item.
         int x = r.x0 + ((t - r.x0) & 63);
+        if (r.kind == kRect) {
+            // Retangulo (Rdp::rectangle): todos os pixels da faixa cortada.
+            for (; x <= r.x1; x += 64) {
+                if (s.cycle == 3u) {
+                    fill_pixel(s, x, y);
+                    continue;
+                }
+                const int dx = x - r.p[0], dy = y - r.p[1];
+                int sc, tc;
+                if (r.p[6] != 0) {
+                    sc = r.p[2] + ((r.p[4] * dy) >> 5);
+                    tc = r.p[3] + ((r.p[5] * dx) >> 7);
+                } else {
+                    sc = r.p[2] + ((r.p[4] * dx) >> 7);
+                    tc = r.p[3] + ((r.p[5] * dy) >> 5);
+                }
+                copy_pixel(s, x, y, sc, tc, 0);
+            }
+            continue;
+        }
+        if ((s.flags & kGroupCopy) != 0u) {
+            // Copia em triangulo com a aresta maior a esquerda (Rdp::tri_row):
+            // sem cobertura, coordenada a cada grupo de 4 pixels do inicio da span.
+            for (; x <= r.x1; x += 64) {
+                const int g = (x - r.x0) >> 2;
+                int sc = int((int64_t(r.p[6]) + int64_t(s.ddx[0]) * g) >> 16);
+                int tc = int((int64_t(r.p[7]) + int64_t(s.ddx[1]) * g) >> 16);
+                if ((s.flags & kPersp) != 0u) {
+                    const ivec2 q = persp_div(sc, tc, int((int64_t(r.p[8]) + int64_t(s.ddx[2]) * g) >> 16));
+                    sc = q.x;
+                    tc = q.y;
+                }
+                copy_pixel(s, x, y, sc, tc, (x - r.x0) & 3);
+            }
+            continue;
+        }
         for (; x <= r.x1; x += 64) {
             if (coverage(r, s, x) == 0u) continue;
-            if (s.cycle == 3u) fill_pixel(s, x, y);
+            if (s.cycle == 3u) {
+                fill_pixel(s, x, y);
+                continue;
+            }
+            if ((s.flags & kTex) == 0u) continue;
+            // Atributos no x: o do inicio mais o passo vezes a distancia.
+            const int64_t n = int64_t(x - r.x0);
+            const int64_t vs = (int64_t(uint64_t(uint(r.p[0])) | (uint64_t(uint(r.p[1])) << 32))) + int64_t(s.ddx[0]) * n;
+            const int64_t vt = (int64_t(uint64_t(uint(r.p[2])) | (uint64_t(uint(r.p[3])) << 32))) + int64_t(s.ddx[1]) * n;
+            int sc = int(vs >> 16), tc = int(vt >> 16);
+            if ((s.flags & kPersp) != 0u) {
+                const int64_t vw = (int64_t(uint64_t(uint(r.p[4])) | (uint64_t(uint(r.p[5])) << 32))) + int64_t(s.ddx[2]) * n;
+                const ivec2 q = persp_div(sc, tc, int(vw >> 16));
+                sc = q.x;
+                tc = q.y;
+            }
+            copy_pixel(s, x, y, sc, tc, 0);
         }
     }
 }

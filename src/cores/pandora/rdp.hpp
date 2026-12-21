@@ -313,7 +313,7 @@ private:
     bool use_gpu() const { return gpu_ && !hook_; }
     bool gpu_takes(const uint64_t* w, uint32_t op) const;  // o comando pode seguir com trabalho na GPU
     void bind_gpu();
-    GpuState gpu_state(uint32_t cycle) const;
+    GpuState gpu_state(uint32_t cycle, uint32_t tile) const;
     bool s0_only_ = false;
     // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
     static void persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);

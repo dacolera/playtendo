@@ -63,6 +63,14 @@ Nesses casos a GPU termina o que tem na fila e a primitiva roda no software.
 Cada etapa compara a GPU com o software nos jogos do jitcheck e do benchmark
 (hash do VI igual com e sem `--rdp-gpu`).
 
+Andamento: etapa 1 no #155. Etapa 2: a TMEM vai inteira (4 KB) para a GPU a
+cada envio; as cargas da TMEM ja esperam a GPU, entao ela nao muda dentro de um
+lote. O registro de estado leva o tile e o other_modes; o item do retangulo
+leva o canto, S, T, DsDx, DtDy e flip, e o do triangulo leva s, t e w no
+primeiro x e no inicio da span (copia em grupos de 4 pixels). Para ver se um
+caminho roda na GPU, desligar a gravacao dele no shader e conferir que hashes
+passam a diferir (na copia: 18 ROMs de teste e 2 jogos do jitcheck).
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os
