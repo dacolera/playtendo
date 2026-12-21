@@ -1345,10 +1345,11 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     }
     if (!fillcopy) prepare_plan();
     if (use_gpu() && !fillcopy) {
-        if (gpu_pixel_ok(textured)) {
+        if (gpu_pixel_ok()) {
             if (cx0 > cx1 || cy0 > cy1) return;
-            GpuState gs = gpu_state(cycle, 0);
+            GpuState gs = gpu_state(cycle, textured ? tile : 0);
             gpu_pixel_state(gs);
+            if (textured) gs.flags |= GpuState::kTex;
             const uint32_t st = gpu_->state(gs);
             const uint32_t width = uint32_t(cx1 - cx0 + 1);
             const uint32_t noise0 = s.noise;
@@ -1359,6 +1360,13 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
             it.state = st;
             it.p[0] = x0;
             it.p[1] = y0;
+            if (textured) {
+                it.p[2] = int16_t(w[1] >> 48);
+                it.p[3] = int16_t(w[1] >> 32);
+                it.p[4] = int16_t(w[1] >> 16);
+                it.p[5] = int16_t(w[1]);
+                it.p[6] = flip;
+            }
             for (int y = cy0; y <= cy1; ++y) {
                 it.y = y;
                 it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, uint32_t(y - cy0) * width));
@@ -1668,10 +1676,19 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     };
 
     if (use_gpu() && cycle < 2) {
-        if (gpu_pixel_ok(tex)) {
+        if (gpu_pixel_ok()) {
             GpuState gs = gpu_state(cycle, t.tile);
             gpu_pixel_state(gs);
             gs.dzpix = t.dzpix;
+            if (t.tex) gs.flags |= GpuState::kTex;
+            if (t.persp) gs.flags |= GpuState::kPersp;
+            gs.ddx[0] = t.ddx[4];
+            gs.ddx[1] = t.ddx[5];
+            gs.ddx[2] = t.ddx[6];
+            gs.max_level = t.max_level;
+            gs.lod_bits = (t.lod_en ? GpuState::kLodEn : 0) | (t.sharpen ? GpuState::kSharpen : 0) |
+                          (t.detail ? GpuState::kDetail : 0) | (t.lft ? GpuState::kLft : 0) | (t.dolod ? GpuState::kDoLod : 0);
+            for (int k = 0; k < 3; ++k) gs.dsdy[k] = t.dsdy[k];
             for (int k = 0; k < 5; ++k) {
                 const int a = k < 4 ? k : 7;
                 gs.sddx[k] = t.ddx[a];
@@ -1681,7 +1698,7 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             uint32_t at = 0;
             const uint32_t noise0 = s.noise;
             for (int y = yfirst; y <= ylast; ++y) {
-                TriRow r;
+                TriRow r{};
                 if (!setup_row(y, r)) continue;
                 const uint32_t n = tri_row_count(r);
                 if (!n) continue;
@@ -1703,6 +1720,14 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
                     it.p[9 + 2 * k] = int32_t(uint32_t(v));
                     it.p[9 + 2 * k + 1] = int32_t(uint32_t(v >> 32));
                 }
+                for (int k = 0; k < 3; ++k) {
+                    const uint64_t v = uint64_t(r.v0[4 + k]);
+                    it.p[2 * k] = int32_t(uint32_t(v));
+                    it.p[2 * k + 1] = int32_t(uint32_t(v >> 32));
+                    it.p[GpuItem::kNsp + k] = r.nsp[k];
+                }
+                it.p[GpuItem::kUnscrx] = r.unscrx;
+                it.p[GpuItem::kNValid] = r.nvalid;
                 it.p[GpuItem::kNoiseAt] = int32_t(lcg_jump(noise0, at));
                 at += n;
                 gpu_->item(it);
@@ -2300,6 +2325,7 @@ GpuState Rdp::gpu_state(uint32_t cycle, uint32_t tile) const {
     g.s0_only = s0_only_;
     g.om_lo = uint32_t(s.other_modes);
     g.om_hi = uint32_t(s.other_modes >> 32);
+    g.prim_tile = tile & 7;
     const RdpTile& t = s.tile[tile & 7];
     const uint32_t f[17] = {t.format, t.size, t.line, t.tmem, t.palette, t.ct, t.mt, t.mask_t, t.shift_t,
                             t.cs, t.ms, t.mask_s, t.shift_s, t.sl, t.tl, t.sh, t.th};
@@ -2307,8 +2333,7 @@ GpuState Rdp::gpu_state(uint32_t cycle, uint32_t tile) const {
     return g;
 }
 
-bool Rdp::gpu_pixel_ok(bool tex) const {
-    if (tex) return false;
+bool Rdp::gpu_pixel_ok() const {
     const int sy1 = int((s.sc_yl + 3) >> 2) - 1;
     return sy1 >= 0 && parallel_ok(0, sy1);
 }
@@ -2326,6 +2351,14 @@ void Rdp::gpu_pixel_state(GpuState& g) const {
                                 uint32_t(idx[k][h * 4 + 2]) << 16 | uint32_t(idx[k][h * 4 + 3]) << 24;
     std::copy(std::begin(plan_.slot), std::end(plan_.slot), g.slot);
     if (plan_uses_noise()) g.flags |= GpuState::kNoise;
+    for (int i = 0; i < 8; ++i) {
+        const RdpTile& t = s.tile[i];
+        const uint32_t f[17] = {t.format, t.size, t.line, t.tmem, t.palette, t.ct, t.mt, t.mask_t, t.shift_t,
+                                t.cs, t.ms, t.mask_s, t.shift_s, t.sl, t.tl, t.sh, t.th};
+        std::copy(std::begin(f), std::end(f), g.tiles + i * 17);
+    }
+    for (int i = 0; i < 4; ++i) g.kconv[i] = s.k[i];
+    g.min_level = s.min_level;
 }
 
 // Comandos que podem rodar com trabalho ainda na GPU: os que so mudam estado

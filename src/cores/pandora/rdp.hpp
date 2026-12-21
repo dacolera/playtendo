@@ -314,9 +314,9 @@ private:
     bool gpu_takes(const uint64_t* w, uint32_t op) const;  // o comando pode seguir com trabalho na GPU
     void bind_gpu();
     GpuState gpu_state(uint32_t cycle, uint32_t tile) const;
-    // Primitiva de 1 ou 2 ciclos na GPU: sem textura (etapa 3) e nas
-    // condicoes do caminho paralelo, conferidas ate o fim do scissor.
-    bool gpu_pixel_ok(bool tex) const;
+    // Primitiva de 1 ou 2 ciclos na GPU: nas condicoes do caminho paralelo,
+    // conferidas ate o fim do scissor.
+    bool gpu_pixel_ok() const;
     void gpu_pixel_state(GpuState& g) const;
     void gpu_wait() {
         if (gpu_ && gpu_->pending()) gpu_->finish();

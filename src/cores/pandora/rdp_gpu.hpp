@@ -31,8 +31,16 @@ struct GpuState {
     uint32_t plan[8];
     int32_t slot[56];
     int32_t sddx[5], sddy[5];  // passos do shade (r, g, b, a) e do Z em x e em y
-    uint32_t pad_[3];
+    // Textura em 1 e 2 ciclos: os 8 tiles (mesma ordem de tile), K0 a K3 do
+    // conversor, nivel minimo e maximo, bits de LOD (kLod*) e DsDy, DtDy e
+    // DwDy sem os 15 bits baixos.
+    uint32_t tiles[8 * 17];
+    uint32_t kconv[4];
+    uint32_t min_level, max_level, lod_bits;
+    int32_t dsdy[3];
+    uint32_t prim_tile;  // numero do tile da primitiva
     static constexpr uint32_t kTex = 1, kPersp = 2, kGroupCopy = 4, kNoise = 8;
+    static constexpr uint32_t kLodEn = 1, kSharpen = 2, kDetail = 4, kLft = 8, kDoLod = 16;
 };
 struct GpuItem {
     int32_t y, x0, x1;
@@ -47,11 +55,13 @@ struct GpuItem {
     // e w no inicio da span (copia em grupos de 4, p[6..8]), shade r, g, b, a
     // (p[9..16]) e Z (p[17..18]) no primeiro x.
     // Os dois: estado do gerador de ruido no primeiro pixel da linha (p[19]).
-    int32_t p[23];
+    // Triangulo com LOD: x do inicio da span (p[20]), linha seguinte valida
+    // (p[21]) e s, t e w no inicio da span da linha seguinte (p[22..24]).
+    int32_t p[27];
     static constexpr uint32_t kTri = 0, kRect = 1;
-    static constexpr int kNoiseAt = 19;
+    static constexpr int kNoiseAt = 19, kUnscrx = 20, kNValid = 21, kNsp = 22;
 };
-static_assert(sizeof(GpuState) == 448 && sizeof(GpuItem) == 160);
+static_assert(sizeof(GpuState) == 1024 && sizeof(GpuItem) == 176);
 
 class RdpGpu {
 public:
