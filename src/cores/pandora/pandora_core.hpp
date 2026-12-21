@@ -179,7 +179,8 @@ private:
     void vi_submit();
     void vi_collect();
     void vi_loop();
-    uint32_t vi_prev_origin_ = 0, vi_prev_yoff_ = 0;  // leitura do campo anterior (so para montar o quadro mostrado)
+    uint32_t vi_prev_origin_ = 0, vi_prev_yoff_ = 0, vi_prev_vstart_ = 0;  // leitura e inicio do campo anterior (so para montar o quadro mostrado)
+    uint32_t vi_prev_par_ = 2;  // paridade do campo entrelacado anterior (2: nenhum)
     void pi_dma(bool to_rdram);
     void si_dma(bool to_pif);
     void sp_dma(bool to_sp, uint32_t reg);

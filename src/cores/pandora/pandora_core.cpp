@@ -460,6 +460,7 @@ void PandoraCore::render_field() {
     j.scr_w = 640;
     j.scr_h = (pal ? 288u : 240u) * (interlaced ? 2u : 1u);
     j.blank = type < 2 || w == 0 || h == 0;
+    if (j.blank || !interlaced) vi_prev_par_ = 2;
     if (j.blank) {
         vi_submit();
         return;
@@ -515,7 +516,12 @@ void PandoraCore::render_field() {
     // campo que le o buffer mais abaixo fica nas linhas de baixo (impares).
     // Se o campo anterior leu o mesmo buffer (mesma origem ou uma linha de
     // diferenca), a posicao de leitura dos dois (origem mais y_off) decide a
-    // ordem e as linhas dele ficam. Se leu outro buffer, o jogo desenha uma
+    // ordem e as linhas dele ficam. O inicio da janela (V_START, em meias
+    // linhas, que no entrelacado valem uma linha do quadro) desconta: um
+    // campo que comeca uma linha do campo abaixo e le uma linha abaixo no
+    // buffer mostra as mesmas linhas no mesmo lugar (Killer Instinct Gold
+    // alterna V_START 0x23 e 0x25 com a origem uma linha abaixo no segundo,
+    // e o de 0x23 e o de baixo). Se leu outro buffer, o jogo desenha uma
     // imagem por campo e juntar as duas criaria listras em tudo que se move:
     // as linhas do outro campo saem do buffer atual, uma linha acima ou
     // abaixo, como o proprio jogo faz; ai o campo 0 e o de baixo (os jogos o
@@ -525,14 +531,21 @@ void PandoraCore::render_field() {
     const uint32_t odiff = origin > vi_prev_origin_ ? origin - vi_prev_origin_ : vi_prev_origin_ - origin;
     const bool same_buf = odiff == 0 || odiff == stride;
     j.synth = interlaced && !same_buf;
-    uint32_t own_par = vi_.field ? 0u : 1u;  // paridade das linhas deste campo
+    // Paridade das linhas deste campo. Na TV os campos se alternam sempre:
+    // depois de um campo entrelacado, este fica nas linhas do outro (a fase
+    // que a posicao de leitura decidiu continua quando o buffer troca).
+    uint32_t own_par = vi_.field ? 0u : 1u;
+    if (interlaced && vi_prev_par_ < 2) own_par = vi_prev_par_ ^ 1u;
     if (interlaced && same_buf) {
-        const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_);
+        const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_) -
+                          (int64_t(v_start) - int64_t(vi_prev_vstart_)) * 1024;
         if (d > 0) own_par = 1;
         else if (d < 0) own_par = 0;
     }
     vi_prev_origin_ = origin;
     vi_prev_yoff_ = y_off;
+    vi_prev_vstart_ = v_start;
+    vi_prev_par_ = interlaced ? own_par : 2u;
     j.own_par = own_par;
     j.other_origin = own_par ? (origin >= stride ? origin - stride : origin) : origin + stride;
     // Copia do que a montagem pode ler: as linhas de origem a partir da origem
