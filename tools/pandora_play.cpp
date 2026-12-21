@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
         while (sdl.SDL_PollEvent(ev)) {
             uint32_t type;
             std::memcpy(&type, ev, 4);
-            if (type == kEvQuit) quit = true;
+            if (type == kEvQuit) { quit = true; std::fprintf(stderr, "saindo: pedido do sistema (SDL_QUIT)\n"); }
             else if (type == kEvKeyDown) {
                 int32_t sc;
                 std::memcpy(&sc, ev + 16, 4);
@@ -376,7 +376,10 @@ int main(int argc, char** argv) {
         if (pad) {
             auto btn = [&](int b, uint32_t n64) { if (sdl.SDL_GameControllerGetButton(pad, b)) p.buttons |= n64; };
             btn(kBtA, BTN_A); btn(kBtX, BTN_B); btn(kBtB, BTN_C_DOWN); btn(kBtY, BTN_C_UP);
-            if (sdl.SDL_GameControllerGetButton(pad, kBtBack) && sdl.SDL_GameControllerGetButton(pad, kBtStart)) break;
+            if (sdl.SDL_GameControllerGetButton(pad, kBtBack) && sdl.SDL_GameControllerGetButton(pad, kBtStart)) {
+                std::fprintf(stderr, "saindo: Select + Start\n");
+                break;
+            }
             btn(kBtStart, BTN_START); btn(kBtLB, BTN_L); btn(kBtRB, BTN_R);
             btn(kBtUp, BTN_UP); btn(kBtDown, BTN_DOWN); btn(kBtLeft, BTN_LEFT); btn(kBtRight, BTN_RIGHT);
             if (sdl.SDL_GameControllerGetAxis(pad, kAxTL) > 12000 || sdl.SDL_GameControllerGetAxis(pad, kAxTR) > 12000) p.buttons |= BTN_Z;
@@ -461,5 +464,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "RDP GPU indisponivel (%s): rodou no software\n", core.rdp_gpu_error().c_str());
     if (pad) sdl.SDL_GameControllerClose(pad);
     sdl.SDL_Quit();
+    std::fprintf(stderr, "fim, saves gravados\n");
     return 0;
 }
