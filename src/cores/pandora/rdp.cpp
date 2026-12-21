@@ -1420,7 +1420,7 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     // podem ir para as threads nas mesmas condicoes dos triangulos.
     if (pool_ && cycle < 2 && cx0 <= cx1 && cy1 - cy0 + 1 >= 4 &&
         uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1) >= 256 && parallel_ok(cy0, cy1)) {
-        const uint32_t width = uint32_t(cx1 - cx0 + 1), rows = uint32_t(cy1 - cy0 + 1);
+        const uint32_t width = uint32_t(cx1 - cx0 + 1) * noise_steps(), rows = uint32_t(cy1 - cy0 + 1);
         const uint32_t noise0 = s.noise;
         std::atomic<uint32_t> next{0};
         int32_t last_comb[4] = {};
@@ -1840,10 +1840,11 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     // ruido de cada uma sai do gerador avancado ate ela.
     if (pool_ && cycle < 2 && rows_.size() >= 4 && area >= 256 && parallel_ok(int(rows_.front().y), int(rows_.back().y))) {
         uint32_t total = 0;
+        const uint32_t steps = noise_steps();
         for (TriRow& r : rows_) {
             r.noise_at = total;
             r.count = tri_row_count(r);
-            total += r.count;
+            total += r.count * steps;
         }
         const uint32_t noise0 = s.noise;
         std::atomic<size_t> next{0};
@@ -1992,8 +1993,22 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
 // O caminho paralelo so vale quando nenhum pixel depende do anterior: um
 // passo do ruido por pixel, combiner sem a entrada COMBINED no primeiro ciclo
 // e imagens de cor e Z sem sobreposicao nas linhas y0 a y1.
+// Passos do gerador por pixel com cobertura: um do combiner e, com o dither
+// da cor em ruido, outro na gravacao. O segundo so e fixo se nenhum pixel com
+// cobertura pode parar antes de gravar: sem teste de alpha, sem teste de Z e
+// sem a cobertura vezes alpha zerando a cobertura com antialias. Devolve 0
+// quando o numero de passos depende do pixel.
+uint32_t Rdp::noise_steps() const {
+    const uint64_t om = s.other_modes;
+    if (((om >> 38) & 3) != 2) return 1;
+    const bool alpha_cmp = om & 1, z_cmp = (om >> 4) & 1, aa = (om >> 3) & 1, cvg_x_alpha = (om >> 12) & 1;
+    if (alpha_cmp || z_cmp || (aa && cvg_x_alpha)) return 0;
+    return 2;
+}
+
 bool Rdp::plan_uses_noise() const {
     if (((s.other_modes >> 36) & 3) == 2) return true;  // dither do alpha com ruido
+    if (((s.other_modes >> 38) & 3) == 2) return true;  // dither da cor com ruido
     const bool two = ((s.other_modes >> 52) & 3) == 1;
     for (int cyc = two ? 0 : 1; cyc < 2; ++cyc)
         for (int ch = 0; ch < 4; ++ch)
@@ -2005,7 +2020,7 @@ bool Rdp::plan_uses_noise() const {
 bool Rdp::parallel_ok(int y0, int y1) const {
     const uint64_t om = s.other_modes;
     if ((om & 1) && ((om >> 1) & 1)) return false;                     // alpha compare com limite aleatorio
-    if (((om >> 38) & 3) == 2) return false;                            // dither com ruido (sorteio extra)
+    if (((om >> 38) & 3) == 2 && noise_steps() == 0) return false;      // dither com ruido sem passos fixos
     const bool two = ((om >> 52) & 3) == 1;
     const int cyc = two ? 0 : 1;
     for (int ch = 0; ch < 4; ++ch)
@@ -2413,6 +2428,7 @@ uint64_t Rdp::load_hi(uint64_t w, uint32_t op) const {
 
 bool Rdp::gpu_pixel_ok() const {
     const int sy1 = int((s.sc_yl + 3) >> 2) - 1;
+    if (((s.other_modes >> 38) & 3) == 2) return false;  // o shader nao faz o dither com ruido
     return sy1 >= 0 && parallel_ok(0, sy1);
 }
 
