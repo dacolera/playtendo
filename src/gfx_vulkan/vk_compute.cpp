@@ -127,6 +127,26 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
         p2.pNext = &hp;
         f.vkGetPhysicalDeviceProperties2(phys, &p2);
         c->name_ = p2.properties.deviceName;
+        // Wave32 quando o tamanho do subgrupo e escolhivel (RDNA): o shader do
+        // RDP gasta registradores demais para wave64 render bem ali.
+        uint32_t ne = 0;
+        f.vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
+        std::vector<VkExtensionProperties> ext(ne);
+        f.vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, ext.data());
+        bool ssc = false;
+        for (const auto& e : ext) ssc |= std::strcmp(e.extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0;
+        if (ssc) {
+            auto sp = vk_init<VkPhysicalDeviceSubgroupSizeControlPropertiesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT);
+            auto q2 = vk_init<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+            q2.pNext = &sp;
+            f.vkGetPhysicalDeviceProperties2(phys, &q2);
+            auto sf = vk_init<VkPhysicalDeviceSubgroupSizeControlFeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT);
+            auto g2 = vk_init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+            g2.pNext = &sf;
+            f.vkGetPhysicalDeviceFeatures2(phys, &g2);
+            c->wave32_ = sf.subgroupSizeControl && sp.minSubgroupSize <= 32 && sp.maxSubgroupSize > 32 &&
+                         (sp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        }
         c->ts_period_ = double(p2.properties.limits.timestampPeriod);
         c->import_align_ = size_t(hp.minImportedHostPointerAlignment);
     }
@@ -159,12 +179,19 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
     f2.features.shaderInt64 = VK_TRUE;
     f2.features.shaderInt16 = VK_TRUE;
     f2.pNext = &v11;
-    const char* exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME};
+    const char* exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+                          VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
+    auto ssf = vk_init<VkPhysicalDeviceSubgroupSizeControlFeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT);
+    ssf.subgroupSizeControl = VK_TRUE;
+    if (c->wave32_) {
+        ssf.pNext = f2.pNext;
+        f2.pNext = &ssf;
+    }
     auto dci = vk_init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 2;
+    dci.enabledExtensionCount = c->wave32_ ? 3 : 2;
     dci.ppEnabledExtensionNames = exts;
     VkDevice dev = VK_NULL_HANDLE;
     if (f.vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) return fail("vkCreateDevice falhou");
@@ -388,6 +415,10 @@ bool VkCompute::create_pipeline(const uint32_t* spv, size_t bytes, const std::ve
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = sm;
     cpi.stage.pName = "main";
+    auto rss = vk_init<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT>(
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT);
+    rss.requiredSubgroupSize = 32;
+    if (wave32_) cpi.stage.pNext = &rss;
     cpi.layout = pl;
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult r = f.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
