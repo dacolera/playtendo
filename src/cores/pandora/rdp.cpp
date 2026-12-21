@@ -1318,20 +1318,27 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     const int cx0 = std::max(x0, sx0), cy0 = std::max(y0, sy0);
     const int cx1 = std::min({x1, sx1, int(s.ci_width) - 1}), cy1 = std::min(y1, sy1);
     const uint32_t tile = textured ? bits(w[0], 24, 3) : ~0u;
-    if (use_gpu() && cycle == 3) {
-        // Preenchimento: cobertura cheia em todo o retangulo cortado.
-        if (cx0 > cx1) return;
-        const uint32_t st = gpu_->state(gpu_state(cycle));
+    if (use_gpu() && fillcopy) {
+        // Preenchimento e copia: todos os pixels do retangulo cortado (a
+        // copia sem textura nao desenha nada).
+        if (cx0 > cx1 || (cycle == 2 && !textured)) return;
+        const uint32_t st = gpu_->state(gpu_state(cycle, textured ? tile : 0));
+        GpuItem it{};
+        it.kind = GpuItem::kRect;
+        it.x0 = cx0;
+        it.x1 = cx1;
+        it.state = st;
+        it.p[0] = x0;
+        it.p[1] = y0;
+        if (textured) {
+            it.p[2] = int16_t(w[1] >> 48);
+            it.p[3] = int16_t(w[1] >> 32);
+            it.p[4] = int16_t(w[1] >> 16);
+            it.p[5] = int16_t(w[1]);
+            it.p[6] = flip;
+        }
         for (int y = cy0; y <= cy1; ++y) {
-            GpuItem it{};
             it.y = y;
-            it.x0 = cx0;
-            it.x1 = cx1;
-            it.state = st;
-            it.valid = 0xF;
-            it.in_lo = cx0;
-            it.in_hi = cx1;
-            it.full = 8;
             gpu_->item(it);
         }
         return;
@@ -1683,8 +1690,15 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
         }
     }
 
-    if (use_gpu() && cycle == 3) {
-        const uint32_t st = gpu_->state(gpu_state(cycle));
+    if (use_gpu() && cycle >= 2) {
+        GpuState gs = gpu_state(cycle, t.tile);
+        gs.ddx[0] = t.ddx[4];
+        gs.ddx[1] = t.ddx[5];
+        gs.ddx[2] = t.ddx[6];
+        if (t.tex) gs.flags |= GpuState::kTex;
+        if (t.persp) gs.flags |= GpuState::kPersp;
+        if (cycle == 2 && t.tex && t.lft && s.ci_size == 2) gs.flags |= GpuState::kGroupCopy;
+        const uint32_t st = gpu_->state(gs);
         for (int y = yfirst; y <= ylast; ++y) {
             TriRow r;
             if (!setup_row(y, r)) continue;
@@ -1701,6 +1715,11 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
             it.in_lo = int32_t(std::clamp<int64_t>(r.in_lo, INT32_MIN, INT32_MAX));
             it.in_hi = int32_t(std::clamp<int64_t>(r.in_hi, INT32_MIN, INT32_MAX));
             it.full = r.full;
+            for (int k = 0; k < 3; ++k) {
+                it.p[2 * k] = int32_t(uint32_t(uint64_t(r.v0[4 + k])));
+                it.p[2 * k + 1] = int32_t(uint32_t(uint64_t(r.v0[4 + k]) >> 32));
+                it.p[6 + k] = r.sp[k];
+            }
             gpu_->item(it);
         }
         return;
@@ -2185,6 +2204,7 @@ bool Rdp::set_gpu(bool on, std::string* info) {
     }
     if (info) *info = gpu_->device_name();
     if (rdram_) bind_gpu();
+    if (gpu_) gpu_->set_tmem(s.tmem);
     if (!gpu_ && info) *info = "a GPU nao importou a RDRAM";
     return gpu_ != nullptr;
 }
@@ -2196,7 +2216,7 @@ void Rdp::bind_gpu() {
         gpu_.reset();
 }
 
-GpuState Rdp::gpu_state(uint32_t cycle) const {
+GpuState Rdp::gpu_state(uint32_t cycle, uint32_t tile) const {
     GpuState g{};
     g.ci_addr = s.ci_addr;
     g.ci_width = s.ci_width;
@@ -2204,6 +2224,12 @@ GpuState Rdp::gpu_state(uint32_t cycle) const {
     g.fill_color = s.fill_color;
     g.cycle = cycle;
     g.s0_only = s0_only_;
+    g.om_lo = uint32_t(s.other_modes);
+    g.om_hi = uint32_t(s.other_modes >> 32);
+    const RdpTile& t = s.tile[tile & 7];
+    const uint32_t f[17] = {t.format, t.size, t.line, t.tmem, t.palette, t.ct, t.mt, t.mask_t, t.shift_t,
+                            t.cs, t.ms, t.mask_s, t.shift_s, t.sl, t.tl, t.sh, t.th};
+    std::copy(std::begin(f), std::end(f), g.tile);
     return g;
 }
 
@@ -2215,7 +2241,7 @@ bool Rdp::gpu_takes(const uint64_t*, uint32_t op) const {
     switch (op) {
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
     case 0x24: case 0x25: case 0x36:
-        return cycle == 3;
+        return cycle >= 2;  // preenchimento e copia
     case 0x30: case 0x33: case 0x34:
         return false;
     default:
