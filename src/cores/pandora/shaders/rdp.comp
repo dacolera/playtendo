@@ -15,6 +15,12 @@ struct State {
     uint tile[17];
     int ddx[3];
     uint flags;
+    uint zi_addr, prim_z, prim_dz;
+    int dzpix;
+    uint blend, fog;
+    uint plan[8];
+    int slot[56];
+    int sddx[5], sddy[5];
     uint pad0, pad1, pad2;
 };
 struct Item {
@@ -25,9 +31,10 @@ struct Item {
     int in_lo, in_hi;
     uint full;
     uint kind;
-    int p[15];
+    int p[23];
 };
-const uint kTex = 1u, kPersp = 2u, kGroupCopy = 4u;
+const uint kTex = 1u, kPersp = 2u, kGroupCopy = 4u, kNoise = 8u;
+const int kNoiseAt = 19;
 const uint kTri = 0u, kRect = 1u;
 // Campos do tile (RdpTile).
 const int T_FORMAT = 0, T_SIZE = 1, T_LINE = 2, T_TMEM = 3, T_PALETTE = 4, T_CT = 5, T_MT = 6, T_MASK_T = 7,
@@ -39,6 +46,8 @@ layout(std430, binding = 2) readonly buffer States { State st[]; };
 layout(std430, binding = 3) readonly buffer Items { Item it[]; };
 layout(std430, binding = 4) readonly buffer Rows { uint rows[]; };
 layout(std430, binding = 5) readonly buffer Tmem { uint8_t tmem[]; };
+// COMBINED do ultimo pixel de 1 ou 2 ciclos de cada item (-1: nenhum).
+layout(std430, binding = 6) writeonly buffer CombOut { ivec4 comb_out[]; };
 
 layout(push_constant) uniform Push {
     uint row_base;   // inicio desta faixa em rows: nrows pares (inicio, quantos), depois os indices
@@ -61,6 +70,16 @@ void wr16(uint a, uint v) {
 void wr32(uint a, uint v) {
     wr16(a, v >> 16);
     wr16(a + 2u, v);
+}
+uint rd8(uint a) {
+    a &= 0xFFFFFFu;
+    return a < pc.rdram_size ? uint(rdram[a]) : 0u;
+}
+uint rd16(uint a) { return (rd8(a) << 8) | rd8(a + 1u); }
+uint rd32(uint a) { return (rd16(a) << 16) | rd16(a + 2u); }
+uint hid_rd(uint a) {
+    a = (a & 0xFFFFFFu) >> 1;
+    return a < pc.hidden_size ? uint(hidden[a]) : 3u;
 }
 void hid_wr(uint a, uint v) {
     a = (a & 0xFFFFFFu) >> 1;
@@ -182,8 +201,247 @@ void copy_pixel(State s, int x, int y, int s105, int t105, int texel) {
     }
 }
 
+// ---------------------------------------------------------------- ciclos 1 e 2 (Rdp::span_pixel_t, sem textura)
+
+const int kComb = 0, kTex0 = 4, kShadeS = 16, kNoiseS = 32;
+const uint kMagic[16] = uint[16](0u, 6u, 1u, 7u, 4u, 2u, 5u, 3u, 3u, 5u, 2u, 4u, 7u, 1u, 6u, 0u);
+const uint kBayer[16] = uint[16](0u, 4u, 1u, 5u, 4u, 0u, 5u, 1u, 3u, 7u, 2u, 6u, 7u, 3u, 6u, 2u);
+const uint kZBase[8] = uint[8](0x00000u, 0x20000u, 0x30000u, 0x38000u, 0x3C000u, 0x3E000u, 0x3F000u, 0x3F800u);
+const uint kZShift[8] = uint[8](6u, 5u, 4u, 3u, 2u, 1u, 0u, 0u);
+
+int clamp9(int v) {
+    v &= 0x1FF;
+    if ((v & 0x100) != 0) return (v & 0x80) != 0 ? 0 : 255;
+    return v;
+}
+int ext9a(uint v) {
+    v &= 0x1FFu;
+    return v >= 0x180u ? int(v) - 0x200 : int(v);
+}
+uint z_compress(uint z) {
+    uint e = 0u;
+    while (e < 7u && z >= kZBase[e + 1u]) ++e;
+    return (e << 11) | (((z - kZBase[e]) >> kZShift[e]) & 0x7FFu);
+}
+uint z_decompress(uint c) {
+    const uint e = (c >> 11) & 7u;
+    return kZBase[e] + ((c & 0x7FFu) << kZShift[e]);
+}
+uint dz_encode(uint dz) {
+    return ((dz & 0xFF00u) != 0u ? 8u : 0u) | ((dz & 0xF0F0u) != 0u ? 4u : 0u) | ((dz & 0xCCCCu) != 0u ? 2u : 0u) |
+           ((dz & 0xAAAAu) != 0u ? 1u : 0u);
+}
+// Divisor do blender sem force (a tabela kBlendDiv do rdp.cpp, calculada).
+int blend_div(uint i) {
+    const uint d = (i >> 11) & 15u, n = i & 0x7FFu;
+    uint rem = ((n >> 8) - d) & 7u, q = 0u;
+    bool sub = false;
+    for (int bit = 7; bit >= 0; --bit) {
+        const uint t = (rem << 1) + ((n >> uint(bit)) & 1u) + (sub ? 16u - d : d);
+        rem = t & 7u;
+        sub = (t & 16u) != 0u;
+        if (sub) q |= 1u << uint(bit);
+    }
+    return int(q);
+}
+ivec4 unpack_c(uint v) { return ivec4(int(v >> 24), int((v >> 16) & 0xFFu), int((v >> 8) & 0xFFu), int(v & 0xFFu)); }
+uint plan_idx(State s, int which, int cyc, int ch) { return (s.plan[which * 2 + cyc] >> uint(8 * ch)) & 0xFFu; }
+
+int g_raw[4];  // saida do combiner do ultimo pixel (sem saturar)
+
+ivec4 blend_cycle(State s, int cyc, ivec4 pix, ivec4 mem, ivec4 bl, ivec4 fog, int pa, int shade_a, uint mem_cvg,
+                  uint shift_a, uint shift_b, bool apply, bool divide) {
+    const uint om = s.om_lo;
+    const uint m1a = cyc != 0 ? (om >> 28) & 3u : (om >> 30) & 3u;
+    const uint m1b = cyc != 0 ? (om >> 24) & 3u : (om >> 26) & 3u;
+    const uint m2a = cyc != 0 ? (om >> 20) & 3u : (om >> 22) & 3u;
+    const uint m2b = cyc != 0 ? (om >> 16) & 3u : (om >> 18) & 3u;
+    const ivec4 P = m1a == 0u ? pix : m1a == 1u ? mem : m1a == 2u ? bl : fog;
+    const ivec4 M = m2a == 0u ? pix : m2a == 1u ? mem : m2a == 2u ? bl : fog;
+    if (!apply) return P;
+    if (divide && m1b == 0u && m2b == 0u && pa >= 255) return P;
+    const int A = m1b == 0u ? pa : m1b == 1u ? fog.a : m1b == 2u ? shade_a : 0;
+    const int B = m2b == 0u ? (255 - A) : m2b == 1u ? int(mem_cvg << 5) : m2b == 2u ? 255 : 0;
+    int a5 = A >> 3, b5 = B >> 3;
+    if (m2b == 1u) {
+        a5 = (a5 >> shift_a) & 0x3C;
+        b5 = (b5 >> shift_b) | 3;
+    }
+    const uint dsel = uint((((a5 & ~3) + (b5 & ~3) + 4) >> 2) & 15) << 11;
+    const bool div = divide && ((om >> 14) & 1u) == 0u;
+    ivec4 o;
+    for (int c = 0; c < 3; ++c) {
+        const int sum = P[c] * a5 + M[c] * (b5 + 1);
+        o[c] = div ? blend_div(dsel | (uint(sum >> 2) & 0x7FFu)) : (sum >> 5) & 0xFF;
+    }
+    o.a = pix.a;
+    return o;
+}
+
+// nstate: estado do gerador antes do sorteio deste pixel.
+void span_pixel(State s, int x, int y, ivec4 shade, uint pz, uint cvg, uint nstate) {
+    const uint om = s.om_lo, omh = s.om_hi;
+    const bool two = s.cycle == 1u;
+    const bool aa = ((om >> 3) & 1u) != 0u;
+    if (!aa) cvg = 8u;
+    const ivec4 bl = unpack_c(s.blend), fog = unpack_c(s.fog);
+    int sl[56];
+    for (int i = 0; i < 56; ++i) sl[i] = s.slot[i];
+    for (int i = 0; i < 8; ++i) sl[kTex0 + i] = 0;
+    for (int i = 0; i < 4; ++i) sl[kShadeS + i] = shade[i];
+    nstate = nstate * 1103515245u + 12345u;
+    const uint nz = ((nstate >> 16) & 0x1FFu) & 7u;
+    const int noise = ext9a((nz << 6) | 0x20u);
+    for (int i = 0; i < 4; ++i) sl[kNoiseS + i] = noise;
+    const uint didx = (uint(y) & 3u) * 4u + (uint(x) & 3u);
+    const uint dither = (omh >> 6) & 3u, alpha_dither = (omh >> 4) & 3u;
+    const uint pat = (dither & 1u) == 0u ? kMagic[didx] : kBayer[didx];
+    int adith = alpha_dither == 0u ? int(pat) : alpha_dither == 1u ? int(~pat & 7u) : alpha_dither == 2u ? int(nz) : 0;
+    for (int i = 0; i < 4; ++i) sl[kComb + i] = 0;  // o primeiro ciclo nao le COMBINED (Rdp::parallel_ok)
+
+    int raw[4];
+    for (int cyc = two ? 0 : 1; cyc < 2; ++cyc) {
+        int r[4];
+        for (int ch = 0; ch < 4; ++ch) {
+            const int v = ((sl[plan_idx(s, 0, cyc, ch)] - sl[plan_idx(s, 1, cyc, ch)]) * sl[plan_idx(s, 2, cyc, ch)] +
+                           (sl[plan_idx(s, 3, cyc, ch)] << 8) + 0x80) >> 8;
+            r[ch] = v & 0x1FF;
+        }
+        for (int ch = 0; ch < 4; ++ch) {
+            sl[kComb + ch] = sext(uint(r[ch]), 9);
+            raw[ch] = r[ch];
+        }
+    }
+    g_raw = raw;
+    const ivec4 combined = ivec4(clamp9(raw[0]), clamp9(raw[1]), clamp9(raw[2]), clamp9(raw[3]));
+
+    int alpha = combined.a == 255 ? 256 : combined.a;
+    const bool cvg_x_alpha = ((om >> 12) & 1u) != 0u;
+    uint pcvg = cvg;
+    const int ta = (alpha * int(cvg) + 4) >> 3;
+    if (cvg_x_alpha) pcvg = uint(ta >> 5) & 0xFu;
+    if (((om >> 13) & 1u) == 0u) {
+        alpha += adith;
+        if ((alpha & 0x100) != 0) alpha = 255;
+    } else {
+        alpha = min(cvg_x_alpha ? ta : int(cvg) << 5, 255);
+    }
+    int shade_a = shade.a + adith;
+    if ((shade_a & 0x100) != 0) shade_a = 255;
+    if ((om & 1u) != 0u && alpha < bl.a) return;  // limite aleatorio fica no software
+
+    const bool b32 = s.ci_size == 3u;
+    const uint ca = s.ci_addr + (uint(y) * s.ci_width + uint(x)) * (b32 ? 4u : 2u);
+    ivec4 mem;
+    uint mem_cvg;
+    if (b32) {
+        const uint v = rd32(ca);
+        mem = unpack_c(v);
+        mem_cvg = (v >> 5) & 7u;
+    } else {
+        const uint v = rd16(ca);
+        mem = ivec4(int(((v >> 11) & 31u) << 3), int(((v >> 6) & 31u) << 3), int(((v >> 1) & 31u) << 3), (v & 1u) != 0u ? 0xE0 : 0);
+        mem_cvg = ((v & 1u) << 2) | hid_rd(ca);
+    }
+    if (((om >> 6) & 1u) == 0u) mem_cvg = 7u;
+
+    const bool zcmp = ((om >> 4) & 1u) != 0u, zupd = ((om >> 5) & 1u) != 0u, z_prim = ((om >> 2) & 1u) != 0u;
+    uint z = z_prim ? s.prim_z : pz;
+    const uint za = s.zi_addr + (uint(y) * s.ci_width + uint(x)) * 2u;
+    const int dz = z_prim ? int(s.prim_dz) : max(s.dzpix, 1);
+    const uint dzc = dz_encode(uint(dz));
+    const bool overflow = pcvg + mem_cvg >= 8u;
+    bool farther = true;
+    uint shift_a = 0u, shift_b = min(15u - dzc, 4u);
+    if (zcmp) {
+        const uint zw = rd16(za);
+        const uint zc = zw >> 2;
+        const uint mdzc = ((zw & 3u) << 2) | hid_rd(za);
+        const int oz = int(z_decompress(zc));
+        int mdz = 1 << mdzc;
+        shift_a = uint(clamp(int(dzc) - int(mdzc), 0, 4));
+        shift_b = uint(clamp(int(mdzc) - int(dzc), 0, 4));
+        const uint prec = (zc >> 11) & 0xFu;
+        bool coplanar = false;
+        if (prec < 3u) {
+            if (mdz != 0x8000) mdz = max(mdz << 1, 16 >> prec);
+            else { coplanar = true; mdz = 0xFFFF; }
+        }
+        const uint both = uint(dz | mdz);
+        const int cdz16 = both != 0u ? int(1u << uint(findMSB(both))) : 0;
+        const int cdz = cdz16 << 3;
+        const int zi = int(z);
+        farther = coplanar || zi + cdz >= oz;
+        const bool max_z = oz == 0x3FFFF;
+        const bool front = zi < oz;
+        const bool nearer = coplanar || zi - cdz <= oz;
+        const uint zmode = (om >> 10) & 3u;
+        bool pass;
+        if (zmode == 0u) {
+            pass = max_z || (overflow ? front : nearer);
+        } else if (zmode == 1u) {
+            if (!front || !farther || !overflow) {
+                pass = max_z || (overflow ? front : nearer);
+            } else {
+                const uint sh = dz_encode(uint(cdz16) & 0xFFFFu);
+                const uint k = uint((oz >> sh) - (zi >> sh)) & 0xFu;
+                pcvg = ((k * pcvg) >> 3) & 0xFu;
+                pass = true;
+            }
+        } else if (zmode == 2u) {
+            pass = front || max_z;
+        } else {
+            pass = farther && nearer && !max_z;
+        }
+        if (!pass) return;
+    }
+    if (aa && pcvg == 0u) return;
+
+    const bool force = ((om >> 14) & 1u) != 0u;
+    const bool blend_on = force || (!overflow && aa && farther);
+    ivec4 o;
+    if (two) {
+        const ivec4 first = blend_cycle(s, 0, combined, mem, bl, fog, alpha, shade_a, mem_cvg, shift_a, shift_b, true, false);
+        o = blend_cycle(s, 1, first, mem, bl, fog, alpha, shade_a, mem_cvg, shift_a, shift_b, blend_on, true);
+    } else {
+        o = blend_cycle(s, 0, combined, mem, bl, fog, alpha, shade_a, mem_cvg, shift_a, shift_b, blend_on, true);
+    }
+    if (((om >> 7) & 1u) != 0u && !overflow) {
+        const uint m2a = two ? (om >> 20) & 3u : (om >> 22) & 3u;
+        o = m2a == 0u ? combined : m2a == 1u ? mem : m2a == 2u ? bl : fog;
+    }
+
+    uint new_cvg;
+    const uint cvg_dest = (om >> 8) & 3u;
+    if (cvg_dest == 0u) new_cvg = blend_on ? min(pcvg + mem_cvg, 7u) : (pcvg - 1u) & 7u;
+    else if (cvg_dest == 1u) new_cvg = (pcvg + mem_cvg) & 7u;
+    else if (cvg_dest == 2u) new_cvg = 7u;
+    else new_cvg = mem_cvg;
+
+    int r = o.r, g = o.g, b = o.b;
+    if (dither != 3u) {  // o dither com ruido fica no software
+        if (pat < uint(r & 7)) r = r > 247 ? 255 : (r & 0xF8) + 8;
+        if (pat < uint(g & 7)) g = g > 247 ? 255 : (g & 0xF8) + 8;
+        if (pat < uint(b & 7)) b = b > 247 ? 255 : (b & 0xF8) + 8;
+    }
+    if (b32) {
+        wr32(ca, (uint(r) << 24) | (uint(g) << 16) | (uint(b) << 8) | (new_cvg << 5));
+    } else {
+        wr16(ca, ((uint(r) >> 3) << 11) | ((uint(g) >> 3) << 6) | ((uint(b) >> 3) << 1) | (new_cvg >> 2));
+        hid_wr(ca, new_cvg);
+    }
+    if (zupd) {
+        wr16(za, (z_compress(z) << 2) | (dzc >> 2));
+        hid_wr(za, dzc);
+    }
+}
+
 // Cobertura do pixel x no item (mesmas contas de Rdp::tri_row).
-uint coverage(Item r, State s, int x) {
+// Cobertura como em Rdp::tri_row; offx e offy: primeira amostra coberta
+// (quartos de pixel e de linha), -1 em offy quando nao ha correcao.
+uint coverage(Item r, State s, int x, out int offx, out int offy) {
+    offx = 0;
+    offy = -1;
     if (x >= r.in_lo && x <= r.in_hi) return s.s0_only != 0u ? ((r.valid & 1u) != 0u ? 8u : 0u) : r.full;
     if (s.s0_only != 0u) return ((r.valid & 1u) != 0u && (x << 16) >= r.left[0] && (x << 16) < r.right[0]) ? 8u : 0u;
     uint cvg = 0u;
@@ -191,11 +449,66 @@ uint coverage(Item r, State s, int x) {
         if ((r.valid & (1u << i)) == 0u) continue;
         for (int j = 0; j < 2; ++j) {
             const int sx = (x << 16) + (kCvgX[i * 2 + j] << 13);
-            if (sx >= r.left[i] && sx < r.right[i]) ++cvg;
+            if (sx >= r.left[i] && sx < r.right[i]) {
+                ++cvg;
+                if (offy < 0) {
+                    offy = i;
+                    offx = kCvgX[i * 2 + j] >> 1;
+                }
+            }
         }
     }
     return cvg;
 }
+
+int64_t i64(int lo, int hi) { return int64_t(uint64_t(uint(lo)) | (uint64_t(uint(hi)) << 32)); }
+
+// Gerador de ruido avancado k passos (lcg_jump do rdp.cpp).
+uint lcg_jump(uint x, uint k) {
+    uint A = 1u, C = 0u, a = 1103515245u, c = 12345u;
+    while (k != 0u) {
+        if ((k & 1u) != 0u) {
+            A *= a;
+            C = C * a + c;
+        }
+        c = c * a + c;
+        a *= a;
+        k >>= 1;
+    }
+    return A * x + C;
+}
+
+// Pixel de triangulo em 1 ou 2 ciclos: shade e Z no x, com a correcao da
+// primeira amostra coberta nos pixels de cobertura parcial (Rdp::tri_row).
+void tri_pixel(Item r, State s, int x, int y, uint cvg, int offx, int offy, uint nstate) {
+    const int64_t n = int64_t(x - r.x0);
+    const bool corr = cvg < 8u && offy >= 0;
+    ivec4 shade;
+    for (int k = 0; k < 4; ++k) {
+        const int64_t v = i64(r.p[9 + 2 * k], r.p[10 + 2 * k]) + int64_t(s.sddx[k]) * n;
+        if (!corr) {
+            shade[k] = clamp9(int(v >> 16));
+        } else {
+            const int dx = sext(uint(s.sddx[k] >> 14), 13), dy = sext(uint(s.sddy[k] >> 14), 13);
+            shade[k] = clamp9(((int(v >> 14) << 2) + offx * dx + offy * dy) >> 4);
+        }
+    }
+    const int64_t vz = i64(r.p[17], r.p[18]) + int64_t(s.sddx[4]) * n;
+    const int sz = int((vz >> 10) & 0x3FFFFF);
+    int zr;
+    if (!corr) {
+        zr = sz >> 3;
+    } else {
+        const int dx = sext(uint(s.sddx[4] >> 10), 22), dy = sext(uint(s.sddy[4] >> 10), 22);
+        zr = ((sz << 2) + offx * dx + offy * dy) >> 5;
+    }
+    const uint zs = uint(zr >> 17) & 3u;
+    const uint z = zs == 2u ? 0x3FFFFu : zs == 3u ? 0u : uint(zr) & 0x3FFFFu;
+    span_pixel(s, x, y, shade, z, cvg, nstate);
+}
+
+shared int sh_last[3];   // maior x desenhado em 1 ou 2 ciclos no item (rodizio de 3)
+shared uint sh_mask[2];  // pixels cobertos do bloco de 64 (prefixo do ruido)
 
 void main() {
     const uint row = gl_WorkGroupID.x;
@@ -203,9 +516,17 @@ void main() {
     const int y = pc.y0 + int(row);
     const uint first = rows[pc.row_base + row * 2u], count = rows[pc.row_base + row * 2u + 1u];
     const int t = int(gl_LocalInvocationID.x);
+    if (t < 3) sh_last[t] = -1;
+    barrier();
     for (uint k = 0u; k < count; ++k) {
-        const Item r = it[rows[first + k]];
+        const uint idx = rows[first + k];
+        const Item r = it[idx];
         const State s = st[r.state];
+        // A vaga do item seguinte foi lida ate a barreira anterior.
+        if (t == 0) sh_last[(k + 1u) % 3u] = -1;
+        const bool pix12 = s.cycle < 2u;
+        int mylast = -1;
+        ivec4 myraw = ivec4(0);
         // Primeiro x desta thread dentro do item.
         int x = r.x0 + ((t - r.x0) & 63);
         if (r.kind == kRect) {
@@ -213,22 +534,25 @@ void main() {
             for (; x <= r.x1; x += 64) {
                 if (s.cycle == 3u) {
                     fill_pixel(s, x, y);
-                    continue;
-                }
-                const int dx = x - r.p[0], dy = y - r.p[1];
-                int sc, tc;
-                if (r.p[6] != 0) {
-                    sc = r.p[2] + ((r.p[4] * dy) >> 5);
-                    tc = r.p[3] + ((r.p[5] * dx) >> 7);
+                } else if (pix12) {
+                    const uint ns = lcg_jump(uint(r.p[kNoiseAt]), uint(x - r.x0));
+                    span_pixel(s, x, y, ivec4(0), s.prim_z, 8u, ns);
+                    mylast = x;
+                    myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
                 } else {
-                    sc = r.p[2] + ((r.p[4] * dx) >> 7);
-                    tc = r.p[3] + ((r.p[5] * dy) >> 5);
+                    const int dx = x - r.p[0], dy = y - r.p[1];
+                    int sc, tc;
+                    if (r.p[6] != 0) {
+                        sc = r.p[2] + ((r.p[4] * dy) >> 5);
+                        tc = r.p[3] + ((r.p[5] * dx) >> 7);
+                    } else {
+                        sc = r.p[2] + ((r.p[4] * dx) >> 7);
+                        tc = r.p[3] + ((r.p[5] * dy) >> 5);
+                    }
+                    copy_pixel(s, x, y, sc, tc, 0);
                 }
-                copy_pixel(s, x, y, sc, tc, 0);
             }
-            continue;
-        }
-        if ((s.flags & kGroupCopy) != 0u) {
+        } else if ((s.flags & kGroupCopy) != 0u) {
             // Copia em triangulo com a aresta maior a esquerda (Rdp::tri_row):
             // sem cobertura, coordenada a cada grupo de 4 pixels do inicio da span.
             for (; x <= r.x1; x += 64) {
@@ -242,27 +566,71 @@ void main() {
                 }
                 copy_pixel(s, x, y, sc, tc, (x - r.x0) & 3);
             }
-            continue;
+        } else if (pix12 && (s.flags & kNoise) != 0u) {
+            // O ruido de cada pixel e o da linha avancado pelos pixels cobertos
+            // antes dele: blocos de 64 x com o prefixo em memoria compartilhada.
+            const int lane = (t - r.x0) & 63;
+            const int nblk = (r.x1 - r.x0) / 64 + 1;
+            uint at = 0u;
+            for (int b = 0; b < nblk; ++b) {
+                const int xx = r.x0 + 64 * b + lane;
+                int offx, offy;
+                const uint cvg = xx <= r.x1 ? coverage(r, s, xx, offx, offy) : 0u;
+                barrier();
+                if (t < 2) sh_mask[t] = 0u;
+                barrier();
+                if (cvg != 0u) atomicOr(sh_mask[lane >> 5], 1u << uint(lane & 31));
+                barrier();
+                const uint m0 = sh_mask[0], m1 = sh_mask[1];
+                const uint before = lane < 32 ? bitCount(m0 & ((1u << uint(lane)) - 1u))
+                                              : uint(bitCount(m0)) + bitCount(m1 & ((1u << uint(lane - 32)) - 1u));
+                if (cvg != 0u) {
+                    tri_pixel(r, s, xx, y, cvg, offx, offy, lcg_jump(uint(r.p[kNoiseAt]), at + before));
+                    mylast = xx;
+                    myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
+                }
+                at += uint(bitCount(m0) + bitCount(m1));
+            }
+        } else {
+            for (; x <= r.x1; x += 64) {
+                int offx, offy;
+                const uint cvg = coverage(r, s, x, offx, offy);
+                if (cvg == 0u) continue;
+                if (s.cycle == 3u) {
+                    fill_pixel(s, x, y);
+                    continue;
+                }
+                if (pix12) {
+                    // Sem ruido no resultado: o estado do gerador nao importa.
+                    tri_pixel(r, s, x, y, cvg, offx, offy, 0u);
+                    mylast = x;
+                    myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
+                    continue;
+                }
+                if ((s.flags & kTex) == 0u) continue;
+                // Atributos no x: o do inicio mais o passo vezes a distancia.
+                const int64_t n = int64_t(x - r.x0);
+                const int64_t vs = i64(r.p[0], r.p[1]) + int64_t(s.ddx[0]) * n;
+                const int64_t vt = i64(r.p[2], r.p[3]) + int64_t(s.ddx[1]) * n;
+                int sc = int(vs >> 16), tc = int(vt >> 16);
+                if ((s.flags & kPersp) != 0u) {
+                    const int64_t vw = i64(r.p[4], r.p[5]) + int64_t(s.ddx[2]) * n;
+                    const ivec2 q = persp_div(sc, tc, int(vw >> 16));
+                    sc = q.x;
+                    tc = q.y;
+                }
+                copy_pixel(s, x, y, sc, tc, 0);
+            }
         }
-        for (; x <= r.x1; x += 64) {
-            if (coverage(r, s, x) == 0u) continue;
-            if (s.cycle == 3u) {
-                fill_pixel(s, x, y);
-                continue;
-            }
-            if ((s.flags & kTex) == 0u) continue;
-            // Atributos no x: o do inicio mais o passo vezes a distancia.
-            const int64_t n = int64_t(x - r.x0);
-            const int64_t vs = (int64_t(uint64_t(uint(r.p[0])) | (uint64_t(uint(r.p[1])) << 32))) + int64_t(s.ddx[0]) * n;
-            const int64_t vt = (int64_t(uint64_t(uint(r.p[2])) | (uint64_t(uint(r.p[3])) << 32))) + int64_t(s.ddx[1]) * n;
-            int sc = int(vs >> 16), tc = int(vt >> 16);
-            if ((s.flags & kPersp) != 0u) {
-                const int64_t vw = (int64_t(uint64_t(uint(r.p[4])) | (uint64_t(uint(r.p[5])) << 32))) + int64_t(s.ddx[2]) * n;
-                const ivec2 q = persp_div(sc, tc, int(vw >> 16));
-                sc = q.x;
-                tc = q.y;
-            }
-            copy_pixel(s, x, y, sc, tc, 0);
+        // COMBINED do item: o do pixel coberto de maior x (o ultimo na ordem
+        // do software), gravado pela thread dona dele.
+        if (mylast >= 0) atomicMax(sh_last[k % 3u], mylast);
+        barrier();
+        const int last = sh_last[k % 3u];
+        if (last >= 0) {
+            if (mylast == last) comb_out[idx] = myraw;
+        } else if (t == 0) {
+            comb_out[idx] = ivec4(-1);
         }
     }
 }
