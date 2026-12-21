@@ -536,6 +536,12 @@ void PandoraCore::render_field() {
     // que a posicao de leitura decidiu continua quando o buffer troca).
     uint32_t own_par = vi_.field ? 0u : 1u;
     if (interlaced && vi_prev_par_ < 2) own_par = vi_prev_par_ ^ 1u;
+    // Buffer novo com V_START diferente do campo anterior: a fase sai da
+    // geometria, como no mesmo buffer (o campo que comeca acima, com a
+    // origem uma linha acima no buffer dele, fica nas linhas de baixo). Sem
+    // isso um jogo que troca de buffer a cada campo (tela de continue do
+    // Killer Instinct Gold) ficava com a fase do bit de campo, a errada.
+    if (interlaced && !same_buf && vi_prev_par_ < 2 && v_start != vi_prev_vstart_) own_par = v_start < vi_prev_vstart_ ? 1u : 0u;
     if (interlaced && same_buf) {
         const int64_t d = (origin == vi_prev_origin_ ? 0 : origin > vi_prev_origin_ ? 1024 : -1024) + int64_t(y_off) - int64_t(vi_prev_yoff_) -
                           (int64_t(v_start) - int64_t(vi_prev_vstart_)) * 1024;
