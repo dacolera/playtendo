@@ -40,8 +40,10 @@ public:
     bool available() const { return code_ != nullptr; }
     // Roda a partir de s.pc, que o chamador ja traduziu para `paddr` (mapped:
     // o pc passou pela TLB); devolve os ciclos gastos, 0 quando esse ponto
-    // fica com o interpretador.
-    uint32_t run(uint32_t budget, uint32_t paddr, bool mapped);
+    // fica com o interpretador. resumed: o pc e a retomada de um bloco que
+    // parou no meio (fim do orcamento); sem bloco pronto ali, so compila
+    // depois de kResumeVisits visitas ao ponto.
+    uint32_t run(uint32_t budget, uint32_t paddr, bool mapped, bool resumed);
     // A linha de 256 bytes foi escrita: descarta os blocos que podem cobri-la.
     void invalidate_line(uint32_t line);
     void flush();
@@ -54,7 +56,7 @@ private:
 
     void build_trampoline();
     const uint8_t* compile(uint64_t pc, uint32_t paddr);  // nullptr: sem espaco
-    const uint8_t* find_or_compile(uint64_t pc, uint32_t paddr, bool mapped);
+    const uint8_t* find_or_compile(uint64_t pc, uint32_t paddr, bool mapped, bool resumed);
 
     Cpu& cpu_;
     uint8_t* code_ = nullptr;
@@ -92,6 +94,13 @@ private:
     MPage** mtbl_ = nullptr;       // [Cpu::kVtlbPages]
     std::vector<uint32_t> mused_;  // paginas virtuais alocadas
     bool csr_ok_ = false;  // jctx.host_csr lido neste quadro
+    // Pontos de retomada (pc, por hash) e quantas vezes apareceram: o
+    // orcamento acaba em qualquer instrucao, e compilar cada ponto criaria um
+    // bloco quase sem uso por instrucao de cada laco quente, ate encher o
+    // cache de codigo (o flush custa dezenas de ms).
+    static constexpr uint32_t kResumeBits = 12, kResumeVisits = 64;
+    uint32_t resume_pc_[1u << kResumeBits] = {};
+    uint8_t resume_n_[1u << kResumeBits] = {};
 };
 
 } // namespace playtendo::pandora
