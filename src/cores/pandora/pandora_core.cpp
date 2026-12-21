@@ -534,9 +534,13 @@ void PandoraCore::render_field() {
     // vezes escala vertical) quando isso da ao menos uma linha mostrada. Com
     // escala 2 e uma linha do buffer (Rev B do Killer Instinct Gold, largura
     // 640); a revisao original declara largura 1280 com escala 1 e os campos
-    // ficam a meia largura (0x500 bytes). Senao, uma linha do buffer.
+    // ficam a meia largura (0x500 bytes). A linha mostrada e o que a escala
+    // horizontal le do buffer: a tela de titulo do Indiana Jones declara
+    // largura 1024 com escala 0,8 (512 pixels por linha) e os campos a meia
+    // largura (0x400 bytes). Senao, uma linha do buffer.
     const uint64_t half_adv = uint64_t(stride) * ys;
-    const uint32_t line_step = half_adv % 2048 == 0 && half_adv / 2048 >= uint64_t(w) * bpp ? uint32_t(half_adv / 2048) : stride;
+    const uint64_t shown = (uint64_t(j.x_off) + uint64_t(w) * j.xs) >> 10;
+    const uint32_t line_step = half_adv % 2048 == 0 && half_adv / 2048 >= shown * bpp ? uint32_t(half_adv / 2048) : stride;
     const bool same_buf = odiff == 0 || odiff == stride || odiff == line_step;
     j.synth = interlaced && !same_buf;
     // Paridade das linhas deste campo. Na TV os campos se alternam sempre:
