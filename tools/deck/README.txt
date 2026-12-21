@@ -27,4 +27,9 @@ Saves: ~/Emulation/saves/playtendo/n64 com EmuDeck, senao
 RDP: por padrao na GPU (Vulkan). PLAYTENDO_RDP=software nas opcoes de
 inicializacao usa o RDP em software.
 
+Clock: nos trechos pesados o player espera o audio acordado, para o Deck
+manter a CPU em 3,5 GHz (dormindo, ele cai para 2,4 GHz e o som corta). Isso
+gasta de 1 a 2,5 W a mais. PLAYTENDO_POWERSAVE=1 nas opcoes de inicializacao
+volta a dormir sempre.
+
 Desinstalar: ~/Applications/playtendo/install.sh --uninstall
