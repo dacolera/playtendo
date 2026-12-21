@@ -2106,10 +2106,25 @@ void Rdp::async_loop() {
             }
         }
         if (gpu_) {
+            // Mais listas na fila e ninguem esperando: o lote vai para a GPU e
+            // a proxima lista ja roda aqui enquanto isso; o progresso das duas
+            // sai quando a GPU acabar. Fila vazia ou alguem esperando: espera.
+            bool more;
+            {
+                std::lock_guard<std::mutex> lk(qm_);
+                more = !queue_.empty();
+            }
+            if (more && !waiting_.load(std::memory_order_seq_cst)) {
+                gpu_->flush();
+                deferred_done_ += work_.size();
+                work_.clear();
+                continue;
+            }
             gpu_->finish();
             done_seq_.store(exec_seq_, std::memory_order_seq_cst);
         }
-        done_.fetch_add(work_.size(), std::memory_order_release);
+        done_.fetch_add(work_.size() + deferred_done_, std::memory_order_release);
+        deferred_done_ = 0;
         work_.clear();
         if (waiting_.load(std::memory_order_seq_cst)) {
             { std::lock_guard<std::mutex> lk(qm_); }
@@ -2333,6 +2348,26 @@ GpuState Rdp::gpu_state(uint32_t cycle, uint32_t tile) const {
     return g;
 }
 
+// Faixa de RDRAM que uma carga da TMEM le (conservadora; a conta em 64 bits
+// passa de 2^24 quando daria a volta, e a GPU entao conta como sobreposta).
+uint64_t Rdp::load_lo(uint64_t w, uint32_t op) const {
+    const uint64_t sl = bits(w, 44, 12) >> 2, tl = bits(w, 32, 12) >> 2;
+    const uint64_t sz = s.ti_size, width = s.ti_width, base = s.ti_addr & 0xFFFFFF;
+    if (op == 0x33) return base + (((uint64_t(bits(w, 32, 12)) * width + bits(w, 44, 12)) << sz) >> 1);
+    return base + (((tl * width + sl) << sz) >> 1);
+}
+
+uint64_t Rdp::load_hi(uint64_t w, uint32_t op) const {
+    const uint64_t sz = s.ti_size;
+    if (op == 0x33) {
+        const uint64_t texels = uint64_t((bits(w, 12, 12) - bits(w, 44, 12) + 1) & 0xFFFFFFFFu);
+        return load_lo(w, op) + (((texels << sz) / 2 + 7) / 8) * 8 + 8;
+    }
+    if (op == 0x30) return load_lo(w, op) + 0x1000 * 8 + 16;  // ate 4096 passos de 8 bytes
+    const uint64_t sh = bits(w, 12, 12) >> 2, th = bits(w, 0, 12) >> 2;
+    return (s.ti_addr & 0xFFFFFF) + (((th * s.ti_width + sh) << sz) >> 1) + 8;
+}
+
 bool Rdp::gpu_pixel_ok() const {
     const int sy1 = int((s.sc_yl + 3) >> 2) - 1;
     return sy1 >= 0 && parallel_ok(0, sy1);
@@ -2364,7 +2399,7 @@ void Rdp::gpu_pixel_state(GpuState& g) const {
 // Comandos que podem rodar com trabalho ainda na GPU: os que so mudam estado
 // e as primitivas que a GPU faz. Os demais (cargas da TMEM, primitivas no
 // software) leem ou gravam a RDRAM e esperam a GPU antes.
-bool Rdp::gpu_takes(const uint64_t*, uint32_t op) const {
+bool Rdp::gpu_takes(const uint64_t* w, uint32_t op) const {
     const uint32_t cycle = (s.other_modes >> 52) & 3;
     switch (op) {
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
@@ -2374,7 +2409,9 @@ bool Rdp::gpu_takes(const uint64_t*, uint32_t op) const {
         (void)cycle;
         return true;
     case 0x30: case 0x33: case 0x34:
-        return false;
+        // Cargas da TMEM: a TMEM tem versoes por lote (RdpGpu::state); so
+        // esperam se leem RDRAM que a GPU ainda vai escrever.
+        return !gpu_->writes(load_lo(w[0], op), load_hi(w[0], op));
     default:
         return true;
     }

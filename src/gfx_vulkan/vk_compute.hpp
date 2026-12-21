@@ -68,7 +68,7 @@ private:
     size_t import_align_ = 4096;
     bool recording_ = false, pending_ = false;
     std::string name_;
-    uint32_t memory_type(uint32_t bits, uint32_t want) const;
+    uint32_t memory_type(uint32_t bits, uint32_t want, uint32_t avoid = 0) const;
 };
 
 } // namespace playtendo::gfx

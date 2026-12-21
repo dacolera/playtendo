@@ -1,5 +1,7 @@
 #include "gfx_vulkan/vk_compute.hpp"
 
+#include <chrono>
+
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 
@@ -33,7 +35,7 @@ template <class T> static T vk_init(VkStructureType type) {
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool)          \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                \
     X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch)   \
-    X(vkCmdPipelineBarrier) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)
+    X(vkCmdPipelineBarrier) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus)
 
 struct VkCompute::Fns {
 #define PT_DECL(n) PFN_##n n = nullptr;
@@ -205,11 +207,12 @@ VkCompute::~VkCompute() {
     if (lib_) dlclose(lib_);
 }
 
-uint32_t VkCompute::memory_type(uint32_t bits, uint32_t want) const {
+uint32_t VkCompute::memory_type(uint32_t bits, uint32_t want, uint32_t avoid) const {
     VkPhysicalDeviceMemoryProperties mp;
     f_->vkGetPhysicalDeviceMemoryProperties(H<VkPhysicalDevice>(phys_), &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want && !(mp.memoryTypes[i].propertyFlags & avoid))
+            return i;
     return ~0u;
 }
 
@@ -259,8 +262,12 @@ bool VkCompute::alloc_host(size_t size, Buffer& out) {
     if (f.vkCreateBuffer(dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
     VkMemoryRequirements req;
     f.vkGetBufferMemoryRequirements(dev, buf, &req);
-    const uint32_t type =
-        memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    // Memoria do sistema (cacheada quando houver), nao a da placa vista pela
+    // BAR: a CPU escreve as listas a cada envio e le o COMBINED de volta.
+    const uint32_t hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = memory_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == ~0u) type = memory_type(req.memoryTypeBits, hv, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == ~0u) type = memory_type(req.memoryTypeBits, hv);
     auto mai = vk_init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = type;
@@ -417,6 +424,12 @@ void VkCompute::wait() {
     if (!pending_) return;
     VkDevice dev = H<VkDevice>(device_);
     VkFence fence = H<VkFence>(fence_);
+    // Lotes pequenos acabam em dezenas de microssegundos: consultar a fence
+    // por ate 250 us sai bem mais cedo que dormir em vkWaitForFences.
+    const auto t0 = std::chrono::steady_clock::now();
+    while (f_->vkGetFenceStatus(dev, fence) == VK_NOT_READY &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(250)) {
+    }
     f_->vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     f_->vkResetFences(dev, 1, &fence);
     pending_ = false;

@@ -103,6 +103,30 @@ com ate 67 envios por quadro, porque toda carga da TMEM espera a GPU. A etapa
 5 troca isso por versoes da TMEM e so espera quando a carga le memoria que a
 GPU ainda vai escrever.
 
+Etapa 5 (primeira parte):
+- Versoes da TMEM: cada registro de estado aponta para uma copia da TMEM no
+  lote, tirada quando ela mudou desde a ultima (ate 256 por lote). As cargas
+  (0x30, 0x33, 0x34) nao esperam a GPU, a nao ser que a faixa de RDRAM lida
+  cruze o que o trabalho pendente escreve (RdpGpu::writes: cor e Z de cada
+  trecho nas linhas usadas, conservador; em 4 e 8 bits a faixa comeca com 1
+  byte por pixel e termina com 2; faixa que da a volta nos 24 bits conta
+  como sobreposta).
+- O RDP assincrono so espera a GPU no fim de uma lista se a fila estiver
+  vazia ou a CPU estiver esperando; senao envia o lote e segue com a
+  proxima, publicando o progresso das duas quando a GPU acabar.
+- A espera consulta a fence por ate 250 us antes de dormir, e os buffers das
+  listas ficam na memoria do sistema (cacheada), nao na da placa pela BAR.
+- O teste diferencial compara tambem a TMEM e sorteia cargas entre as
+  primitivas, inclusive da imagem de cor e de Z.
+
+Resultado (900 quadros, software contra --rdp-gpu): F-Zero X 2,35 s contra
+1,24 s; Pokemon Snap 6,05 s contra 3,91 s; Super Mario 64 2,62 s contra
+2,82 s; Conker 2,19 s contra 2,34 s. Nos dois ultimos sobra o custo de cada
+sincronizacao (o jogo faz a CPU esperar o RDP varias vezes por quadro e a
+GPU leva dezenas de microssegundos por lote); o proximo passo e encurtar o
+shader (sem o vetor local de 56 entradas e sem copiar o registro de estado
+inteiro por item).
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os
