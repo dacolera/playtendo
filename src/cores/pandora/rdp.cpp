@@ -249,7 +249,11 @@ bool Rdp::execute(const uint64_t* w, uint32_t op) {
 void Rdp::load_tile(const uint64_t w) {
     RdpTile& t = s.tile[bits(w, 24, 3)];
     t.sl = bits(w, 44, 12); t.tl = bits(w, 32, 12); t.sh = bits(w, 12, 12); t.th = bits(w, 0, 12);
-    const int s0 = int(t.sl >> 2), t0 = int(t.tl >> 2), s1 = int(t.sh >> 2), t1 = int(t.th >> 2);
+    const int s0 = int(t.sl >> 2), t0 = int(t.tl >> 2), t1 = int(t.th >> 2);
+    // A TMEM recebe palavras de 64 bits inteiras: a linha vai ate o fim da
+    // palavra em que termina (16, 8, 4 ou 2 texels por palavra).
+    const int per_word = 16 >> s.ti_size;
+    const int s1 = s0 + ((int(t.sh >> 2) - s0) / per_word + 1) * per_word - 1;
     const uint32_t base = t.tmem * 8, stride = t.line * 8;
     for (int y = t0; y <= t1; ++y) {
         const uint32_t row = base + uint32_t(y - t0) * stride;
