@@ -587,13 +587,22 @@ void PandoraCore::vi_render(const ViJob& j, std::vector<uint32_t>& frame, uint32
     const int32_t vis_start = j.vis_start, vis_line = j.vis_line;
     const uint32_t src_rows = j.src_rows, gamma_mode = j.gamma_mode, noise_seed = j.noise_seed;
     const uint32_t blank_l = j.blank_l, blank_r = j.blank_r;
-    // Linhas da tela fora da janela ficam pretas.
+    // Linhas da tela fora da janela ficam pretas. No entrelacado so as deste
+    // campo: as do outro sao dele e ficam (com V_START diferente entre os
+    // campos, apagar as duas fazia a primeira e a ultima linha piscarem).
     {
         const int32_t lines = int32_t(scr_h >> (interlaced ? 1 : 0));
         const int32_t top = std::clamp(vis_line, 0, lines), bot = std::clamp(vis_line + int32_t(h), 0, lines);
-        const uint32_t k = interlaced ? 2 : 1;
-        std::fill(frame.begin(), frame.begin() + size_t(top) * k * scr_w, 0u);
-        std::fill(frame.begin() + size_t(bot) * k * scr_w, frame.end(), 0u);
+        if (!interlaced) {
+            std::fill(frame.begin(), frame.begin() + size_t(top) * scr_w, 0u);
+            std::fill(frame.begin() + size_t(bot) * scr_w, frame.end(), 0u);
+        } else {
+            for (int32_t l = 0; l < lines; ++l) {
+                if (l >= top && l < bot) continue;
+                const size_t r = size_t(l) * 2 + j.own_par;
+                if (r < scr_h) std::fill_n(frame.begin() + r * scr_w, scr_w, 0u);
+            }
+        }
     }
     static const std::array<uint8_t, 16384> gamma_tab = [] {
         std::array<uint8_t, 16384> t{};
@@ -746,7 +755,12 @@ void PandoraCore::vi_render(const ViJob& j, std::vector<uint32_t>& frame, uint32
         if (synth) {
             row = uint32_t(yi);
             y = row >> 1;
-            if ((row & 1) != own_par) base = other_origin;
+            if ((row & 1) != own_par) {
+                base = other_origin;
+                // Linha do outro campo acima da primeira ou abaixo da ultima
+                // deste: fica com o que o outro campo deixou.
+                if (row < own_par || row > 2 * h - 2 + own_par) return;
+            }
         } else {
             y = uint32_t(yi);
             row = interlaced ? y * 2 + own_par : y;

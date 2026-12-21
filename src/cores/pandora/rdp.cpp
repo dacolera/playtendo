@@ -2001,13 +2001,15 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
 // O caminho paralelo so vale quando nenhum pixel depende do anterior: um
 // passo do ruido por pixel, combiner sem a entrada COMBINED no primeiro ciclo
 // e imagens de cor e Z sem sobreposicao nas linhas y0 a y1.
-// Passos do gerador por pixel com cobertura: um do combiner e, com o dither
-// da cor em ruido, outro na gravacao. O segundo so e fixo se nenhum pixel com
-// cobertura pode parar antes de gravar: sem teste de alpha, sem teste de Z e
-// sem a cobertura vezes alpha zerando a cobertura com antialias. Devolve 0
-// quando o numero de passos depende do pixel.
+// Passos do gerador por pixel com cobertura: um do combiner e outro no teste
+// de alpha com limite aleatorio (todo pixel coberto chega ate ele) ou, com o
+// dither da cor em ruido, na gravacao. O do dither so e fixo se nenhum pixel
+// com cobertura pode parar antes de gravar: sem teste de alpha, sem teste de
+// Z e sem a cobertura vezes alpha zerando a cobertura com antialias. Devolve
+// 0 quando o numero de passos depende do pixel.
 uint32_t Rdp::noise_steps() const {
     const uint64_t om = s.other_modes;
+    if ((om & 1) && ((om >> 1) & 1)) return ((om >> 38) & 3) == 2 ? 0 : 2;
     if (((om >> 38) & 3) != 2) return 1;
     const bool alpha_cmp = om & 1, z_cmp = (om >> 4) & 1, aa = (om >> 3) & 1, cvg_x_alpha = (om >> 12) & 1;
     if (alpha_cmp || z_cmp || (aa && cvg_x_alpha)) return 0;
@@ -2017,6 +2019,7 @@ uint32_t Rdp::noise_steps() const {
 bool Rdp::plan_uses_noise() const {
     if (((s.other_modes >> 36) & 3) == 2) return true;  // dither do alpha com ruido
     if (((s.other_modes >> 38) & 3) == 2) return true;  // dither da cor com ruido
+    if ((s.other_modes & 3) == 3) return true;          // teste de alpha com limite aleatorio
     const bool two = ((s.other_modes >> 52) & 3) == 1;
     for (int cyc = two ? 0 : 1; cyc < 2; ++cyc)
         for (int ch = 0; ch < 4; ++ch)
@@ -2027,8 +2030,7 @@ bool Rdp::plan_uses_noise() const {
 
 bool Rdp::parallel_ok(int y0, int y1) const {
     const uint64_t om = s.other_modes;
-    if ((om & 1) && ((om >> 1) & 1)) return false;                     // alpha compare com limite aleatorio
-    if (((om >> 38) & 3) == 2 && noise_steps() == 0) return false;      // dither com ruido sem passos fixos
+    if (noise_steps() == 0) return false;  // sorteios por pixel que dependem do pixel
     const bool two = ((om >> 52) & 3) == 1;
     const int cyc = two ? 0 : 1;
     for (int ch = 0; ch < 4; ++ch)
