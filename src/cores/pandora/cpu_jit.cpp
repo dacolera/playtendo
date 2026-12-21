@@ -56,6 +56,16 @@ bool is_branch(uint32_t op) {
     }
 }
 bool is_cop0(uint32_t op) { return (op >> 26) == 0x10; }
+// MFC0/MTC0 (e as de 64 bits) que podem ficar no meio do bloco: os registros
+// que nao dependem da contagem de ciclos e instrucoes (Random, Count, Wired e
+// Compare dependem; EntryHi troca o ASID e com ele a traducao do codigo).
+// Dentro de uma entrada Count nao alcanca Compare (o limite para antes),
+// entao Cause le o mesmo que leria passo a passo.
+bool cop0_inline(uint32_t op) {
+    const uint32_t rs = (op >> 21) & 31, rd = (op >> 11) & 31;
+    if (rs != 0 && rs != 1 && rs != 4 && rs != 5) return false;
+    return rd != 1 && rd != 6 && rd != 9 && rd != 10 && rd != 11;
+}
 bool is_cop1_branch(uint32_t op) { return (op >> 26) == 0x11 && ((op >> 21) & 31) == 8; }
 bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
 
@@ -74,6 +84,18 @@ struct CpuJitHelpers {
         c->exc_taken_ = false;
         c->execute(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
+    }
+    // COP0 no meio do bloco (cop0_inline): depois de uma escrita, a entrada
+    // termina se uma interrupcao ficou pronta (o passo a passo a tomaria na
+    // instrucao seguinte) ou se Status mudou fora de IE e da mascara (modo,
+    // EXL/ERL, CU, FR: o que o bloco e o despacho supoem).
+    static uint32_t exec_cop0(Cpu* c, uint32_t op, uint64_t pc) {
+        CpuState& s = c->s;
+        const uint32_t old = uint32_t(s.status);
+        const uint32_t r = exec(c, op, pc);
+        if ((uint32_t(s.status) ^ old) & ~0xFF01u) c->jctx_.exit = 1;
+        if ((s.status & 7) == 1 && (s.cause & s.status & 0xFF00)) c->jctx_.exit = 1;
+        return r;
     }
     // Delay slot: s.pc ja traz o destino escolhido pelo desvio.
     static uint32_t exec_delay(Cpu* c, uint32_t op, uint64_t pc) {
@@ -202,6 +224,10 @@ void CpuJit::build_trampoline() {
     while (e.size() & 15) e.byte(0xCC);
     thunk_exec_delay_ = code_ + e.size();
     e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::exec_delay)));
+    e.jmp_r(RAX);
+    while (e.size() & 15) e.byte(0xCC);
+    thunk_exec_cop0_ = code_ + e.size();
+    e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::exec_cop0)));
     e.jmp_r(RAX);
     tramp_end_ = (e.size() + 63) & ~size_t(63);
     code_used_ = tramp_end_;
@@ -352,6 +378,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     for (uint32_t pa = paddr0; len < kMaxBlock && pa + 4 <= page_end && pa + 4 <= ram_size; pa += 4) {
         if ((pa == paddr0 || !(pa & 31)) && stale(pc0 + 4 * len, pa)) break;
         const uint32_t op = word(pa);
+        if (is_cop0(op) && cop0_inline(op)) {
+            ++len;
+            continue;
+        }
         if (is_cop0(op)) {
             // COP0 so no comeco do bloco: Count e Random ficam em dia.
             if (len == 0) {
@@ -459,6 +489,20 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.mov_r_imm(RSI, op);
         e.mov64_r_imm32(RDX, int32_t(uint32_t(pc)));
         e.call_to(delay ? thunk_exec_delay_ : thunk_exec_);
+        e.test_r_r(RAX, RAX);
+        e.jcc(S, exc[i]);
+        e.alu_r_r(ADD, R14, RAX);
+        e.alu_r_r(SUB, RBP, RAX);
+        e.cmp8_m_imm(R15, kExit, 0);
+        e.jcc(NE, after[i]);
+    };
+    auto helper_cop0 = [&](uint32_t op, uint32_t i, uint64_t pc) {
+        cycles_so_far(i);
+        e.mov_m_r(R15, kPending, RAX);
+        e.mov_r64_r64(RDI, R12);
+        e.mov_r_imm(RSI, op);
+        e.mov64_r_imm32(RDX, int32_t(uint32_t(pc)));
+        e.call_to(thunk_exec_cop0_);
         e.test_r_r(RAX, RAX);
         e.jcc(S, exc[i]);
         e.alu_r_r(ADD, R14, RAX);
@@ -1110,7 +1154,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             break;
         }
         if (!br) {
-            plain(op, i, pc, false);
+            if (is_cop0(op)) helper_cop0(op, i, pc);
+            else plain(op, i, pc, false);
             continue;
         }
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;

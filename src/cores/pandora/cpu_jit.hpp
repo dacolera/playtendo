@@ -66,6 +66,7 @@ private:
     const uint8_t* ret_ = nullptr;       // volta com os ciclos ja acumulados (r14d)
     const uint8_t* thunk_exec_ = nullptr;        // salto para CpuJitHelpers::exec (alcancavel por rel32)
     const uint8_t* thunk_exec_delay_ = nullptr;
+    const uint8_t* thunk_exec_cop0_ = nullptr;
     const uint8_t* dispatch_ = nullptr;  // rax = proximo pc: salta para o bloco dele ou volta
     uint8_t code_line_[kLines] = {};
     uint32_t last_bytes_ = 0;  // tamanho do ultimo bloco compilado
