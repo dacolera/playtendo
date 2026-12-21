@@ -102,13 +102,9 @@ public:
     // Threads auxiliares do RDP (0: so serial); o resultado nao muda.
     void set_rdp_threads(unsigned helpers) { rdp_.set_threads(helpers); rdp_async(); }
     // VI em outra thread: o campo e copiado no vblank e montado enquanto a
-    // emulacao segue; run_frame termina um quarto de campo depois do vblank
+    // emulacao segue; run_frame termina meio campo depois do vblank
     // e get_framebuffer espera a montagem. A imagem e a mesma do modo normal.
     void set_vi_async(bool on);
-    // Para o player: o ultimo quadro pronto, sem esperar a thread do VI. Um
-    // campo ainda em montagem aparece na chamada seguinte (no maximo um
-    // quadro depois); get_framebuffer, que espera, segue para os testes.
-    const uint32_t* ready_framebuffer(uint32_t& width, uint32_t& height);
     const RspState& rsp_state() const { return rsp_.s; }
     void set_rdram_size(uint32_t bytes) { rdram_size_ = bytes; }
     // RDP em Vulkan compute; false (motivo em info) sem GPU adequada.

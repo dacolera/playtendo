@@ -256,9 +256,10 @@ void PandoraCore::vi_line() {
         if (vi_.ctrl & 0x40) vi_.field ^= 1;  // entrelacado
         else vi_.field = 0;
         if (render_) render_field();
-        // VI em outra thread: o quadro termina um quarto de campo depois, e
-        // a montagem corre junto com a emulacao desse trecho.
-        if (vi_async_ && render_) vi_end_line_ = std::max(1u, vi_lines() / 4);
+        // VI em outra thread: o quadro termina meio campo depois, e a
+        // montagem corre junto com a emulacao desse trecho (com um quarto, um
+        // campo de 640x480 nao ficava pronto a tempo no Steam Deck).
+        if (vi_async_ && render_) vi_end_line_ = std::max(1u, vi_lines() / 2);
         else sys_.frame_done = 1;
     } else if (vi_.line == vi_end_line_) {
         vi_end_line_ = 0;
@@ -908,21 +909,6 @@ void PandoraCore::set_vi_async(bool on) {
 
 const uint32_t* PandoraCore::get_framebuffer(uint32_t& width, uint32_t& height) const {
     const_cast<PandoraCore*>(this)->vi_collect();
-    width = frame_w_;
-    height = frame_h_;
-    return frame_.empty() ? nullptr : frame_.data();
-}
-
-const uint32_t* PandoraCore::ready_framebuffer(uint32_t& width, uint32_t& height) {
-    if (vi_thread_.joinable()) {
-        std::lock_guard<std::mutex> lk(vi_mu_);
-        if (vi_state_ == ViState::Done) {
-            frame_.swap(vi_back_);
-            std::swap(frame_w_, vi_back_w_);
-            std::swap(frame_h_, vi_back_h_);
-            vi_state_ = ViState::Idle;
-        }
-    }
     width = frame_w_;
     height = frame_h_;
     return frame_.empty() ? nullptr : frame_.data();
