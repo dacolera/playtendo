@@ -55,12 +55,20 @@ private:
                                  const void* body);
 
     void build_trampoline();
+    void build_mem_stubs(uint32_t ram_size);
     const uint8_t* compile(uint64_t pc, uint32_t paddr);  // nullptr: sem espaco
     const uint8_t* find_or_compile(uint64_t pc, uint32_t paddr, bool mapped, bool resumed);
 
     Cpu& cpu_;
     uint8_t* code_ = nullptr;
     size_t code_cap_ = 0, code_used_ = 0, tramp_end_ = 0;
+    // Loads e stores (indice: opcode): o caminho rapido de cada tipo fica num
+    // so lugar, e o bloco so chama (ver build_mem_stubs). Dependem do tamanho
+    // da RDRAM, entao vao depois dos trampolins e refazem com ele.
+    const uint8_t* mem_stub_[64] = {};
+    const uint8_t* fpu_stub_[3] = {};  // ADD.S, SUB.S, MUL.S
+    uint32_t stub_ram_ = 0;
+    size_t tramp_base_ = 0;
     EnterFn enter_ = nullptr;
     const uint8_t* epilogue_ = nullptr;  // eax = ciclos; restaura e volta
     const uint8_t* ret_ = nullptr;       // volta com os ciclos ja acumulados (r14d)
@@ -68,6 +76,8 @@ private:
     const uint8_t* thunk_exec_delay_ = nullptr;
     const uint8_t* thunk_exec_cop0_ = nullptr;
     const uint8_t* dispatch_ = nullptr;  // rax = proximo pc: salta para o bloco dele ou volta
+    // rax = proximo pc, ecx = instrucoes do bloco: conta, grava pc/npc e despacha.
+    const uint8_t* dispatch_n_ = nullptr;
     uint8_t code_line_[kLines] = {};
     uint32_t last_bytes_ = 0;  // tamanho do ultimo bloco compilado
     // Blocos por [kseg0/kseg1][pagina] -> 1024 entradas (uma por instrucao).

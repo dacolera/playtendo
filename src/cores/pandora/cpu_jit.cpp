@@ -151,6 +151,18 @@ void CpuJit::build_trampoline() {
     const size_t ret = e.size();
     e.mov_r_r(RAX, R14);
     e.jmp_to(code_ + epi);
+    // Fim de bloco com o proximo pc conhecido: rax = pc (estendido de 32
+    // bits), ecx = instrucoes do bloco. Conta, grava pc e npc (npc com a
+    // conta em 32 bits, como a constante que o bloco gravaria) e despacha.
+    const size_t dispn = e.size();
+    e.alu_m_r(ADD, R15, kInstrs, RCX);
+    e.alu_r_r(ADD, R14, RCX);
+    e.alu_r_r(SUB, RBP, RCX);
+    e.mov64_m_r(RBX, kPc, RAX);
+    e.mov_r_r(RDX, RAX);
+    e.alu_r_imm(ADD, RDX, 4);
+    e.movsxd(RDX, RDX);
+    e.mov64_m_r(RBX, kNpc, RDX);
     // Despacho: rax = proximo pc (s.pc e s.npc ja gravados).
     const size_t disp = e.size();
     Label fail;
@@ -215,6 +227,7 @@ void CpuJit::build_trampoline() {
     epilogue_ = code_ + epi;
     ret_ = code_ + ret;
     dispatch_ = code_ + disp;
+    dispatch_n_ = code_ + dispn;
     // Saltos para os helpers: os blocos chamam por rel32 em vez de carregar
     // o endereco de 64 bits a cada chamada.
     while (e.size() & 15) e.byte(0xCC);
@@ -230,7 +243,215 @@ void CpuJit::build_trampoline() {
     e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::exec_cop0)));
     e.jmp_r(RAX);
     tramp_end_ = (e.size() + 63) & ~size_t(63);
+    tramp_base_ = tramp_end_;
     code_used_ = tramp_end_;
+}
+
+// Caminho rapido de cada load e store, compartilhado pelos blocos: o mesmo
+// que o bloco faria no lugar (kseg0/kseg1 direto, kuseg pela copia da TLB,
+// alinhamento, fim da RDRAM, marcas de codigo e do RDP, cache de dados e o
+// ciclo do acerto), num lugar so. O codigo gerado inteiro de um quadro passa
+// de muitos MB e nao cabia nos caches do processador: com o caminho num
+// lugar so, cada acesso no bloco vira uma chamada curta.
+// Entrada: rax = endereco virtual, r10 = valor (stores). Saida: ZF ligado no
+// caminho rapido (rax = valor lido nos loads); desligado se o acesso fica
+// com o interpretador, antes de qualquer mudanca de estado.
+void CpuJit::build_mem_stubs(uint32_t ram_size) {
+    flush();
+    Emitter e(code_ + tramp_base_, code_cap_ - tramp_base_);
+    auto mark_check = [&](const uint8_t* arr) {
+        const int64_t d = int64_t(reinterpret_cast<intptr_t>(arr) - reinterpret_cast<intptr_t>(&cpu_));
+        if (d == int64_t(int32_t(d))) {
+            e.cmp8_mid_imm(R12, RDX, int32_t(d), 0);
+        } else {
+            e.mov_r64_imm(R8, uint64_t(arr));
+            e.cmp8_mi_imm(R8, RDX, 0);
+        }
+    };
+    auto dcheck = [&](Label& slow, bool write) {
+        Label uncached;
+        e.mov_r_r(RDX, RAX);
+        e.alu_r_imm(CMP, RDX, 0xA0000000u);
+        e.jcc(AE, uncached);
+        e.shift_imm(SHR, RDX, 2);
+        e.alu_r_imm(AND, RDX, 0x7FC);
+        e.mov_r_r(R8, RCX);
+        e.alu_r_imm(AND, R8, 0x1FFFF000);
+        e.alu_r_imm(OR, R8, 1);
+        e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
+        e.jcc(NE, slow);
+        if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
+        Label done;
+        e.mov_r64_r64(R9, RBX);
+        e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
+        e.mov_r_r(RCX, RAX);
+        e.alu_r_imm(AND, RCX, 0x1FFF);
+        e.jmp(done);
+        e.bind(uncached);
+        e.mov_r64_r64(R9, R13);
+        e.bind(done);
+    };
+    static constexpr uint32_t kinds[] = {0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x37, 0x31, 0x35,
+                                         0x28, 0x29, 0x2B, 0x3F, 0x39, 0x3D};
+    for (uint32_t kind : kinds) {
+        while (e.size() & 15) e.byte(0xCC);
+        mem_stub_[kind] = code_ + tramp_base_ + e.size();
+        const bool is_store = kind == 0x28 || kind == 0x29 || kind == 0x2B || kind == 0x3F || kind == 0x39 || kind == 0x3D;
+        uint32_t size;
+        switch (kind) {
+        case 0x20: case 0x24: case 0x28: size = 1; break;
+        case 0x21: case 0x25: case 0x29: size = 2; break;
+        case 0x37: case 0x3F: case 0x35: case 0x3D: size = 8; break;
+        default: size = 4; break;
+        }
+        Label slow, mapped, translated;
+        e.mov_r64_r64(RCX, RAX);
+        e.alu64_r_imm(SUB, RCX, int32_t(0x80000000u));
+        e.alu64_r_imm(CMP, RCX, 0x40000000);
+        e.jcc(AE, mapped);
+        e.bind(translated);
+        if (size > 1) {
+            e.test_r_imm(RAX, size - 1);
+            e.jcc(NE, slow);
+        }
+        e.alu_r_imm(AND, RCX, 0x1FFFFFFF);
+        e.alu_r_imm(CMP, RCX, ram_size - size);
+        e.jcc(A, slow);
+        if (is_store) {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, kLineShift);
+            mark_check(code_line_);
+            e.jcc(NE, slow);
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            mark_check(cpu_.rdp_st_);
+            e.jcc(NE, slow);
+            dcheck(slow, true);
+            e.mov_r64_r64(RAX, R10);
+            switch (size) {
+            case 1: e.mov_mi_r8(R9, RCX, RAX); break;
+            case 2: e.rol16(RAX, 8); e.mov_mi_r16(R9, RCX, RAX); break;
+            case 4: e.bswap(RAX); e.mov_mi_r(R9, RCX, RAX); break;
+            default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
+            }
+        } else {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            mark_check(cpu_.rdp_ld_);
+            e.jcc(NE, slow);
+            dcheck(slow, false);
+            switch (kind) {
+            case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
+            case 0x24: e.movzx8_r_mi(RAX, R9, RCX); break;
+            case 0x21: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movsx16_r_r(RAX, RAX); e.movsxd(RAX, RAX); break;
+            case 0x25: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movzx16_r_r(RAX, RAX); break;
+            case 0x23: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); e.movsxd(RAX, RAX); break;
+            case 0x27: case 0x31: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); break;
+            default: e.mov64_r_mi(RAX, R9, RCX); e.bswap64(RAX); break;
+            }
+        }
+        e.alu_r_r(XOR, RDX, RDX);  // ZF: caminho rapido
+        e.ret();
+        // kuseg pela copia da TLB (Cpu::vtlb): rcx = fisico, ou o lento.
+        e.bind(mapped);
+        e.mov_r64_r64(RDX, RAX);
+        e.shift64_imm(SHR, RDX, 31);
+        e.jcc(NE, slow);
+        e.mov_r_r(RDX, RAX);
+        e.shift_imm(SHR, RDX, 10);
+        e.alu_r_imm(AND, RDX, ~3u);
+        e.mov_r64_imm(R8, uint64_t(reinterpret_cast<uintptr_t>(cpu_.vtlb())));
+        e.mov_r_mi(RDX, R8, RDX);
+        e.test_r_imm(RDX, is_store ? 2 : 1);
+        e.jcc(E, slow);
+        e.alu_r_imm(AND, RDX, ~0xFFFu);
+        e.mov_r_r(RCX, RAX);
+        e.alu_r_imm(AND, RCX, 0xFFF);
+        e.alu_r_r(OR, RCX, RDX);
+        e.jmp(translated);
+        e.bind(slow);
+        e.alu_r_imm(OR, RDX, 1);  // ZF desligado: interpretador
+        e.ret();
+    }
+    // ADD.S, SUB.S e MUL.S: o caminho nativo inteiro (ver fpu_s), com o
+    // retorno empilhado (o slot do MXCSR fica 8 bytes acima).
+    // Entrada: eax = fs, edx = ft. Saida: ZF ligado e rax = fd (FCR31 e os
+    // ciclos ja em dia); desligado se fica com o interpretador, antes de
+    // qualquer mudanca.
+    for (uint32_t fn = 0; fn < 3; ++fn) {
+        while (e.size() & 15) e.byte(0xCC);
+        fpu_stub_[fn] = code_ + tramp_base_ + e.size();
+        Label slow, normal, no_trap;
+        e.mov_r_r(R10, RDX);
+        auto bad_in = [&] {
+            Label ok;
+            e.mov_r_r(RCX, RAX);
+            e.alu_r_imm(AND, RCX, 0x7FFFFFFF);
+            e.alu_r_imm(CMP, RCX, 0x7F800000);
+            e.jcc(A, slow);
+            e.alu_r_imm(CMP, RCX, 0x00800000);
+            e.jcc(AE, ok);
+            e.test_r_r(RCX, RCX);
+            e.jcc(NE, slow);
+            e.bind(ok);
+        };
+        bad_in();
+        e.movd_x_r(0, RAX);
+        e.mov_r_r(RAX, R10);
+        bad_in();
+        e.movd_x_r(1, RAX);
+        e.mov_r_m(RAX, RBX, kFcr31);
+        e.neg_r(RAX);  // FCR31 0, 1, 2, 3 -> RC 0, 3, 2, 1
+        e.alu_r_imm(AND, RAX, 3);
+        e.shift_imm(SHL, RAX, 13);
+        e.alu_r_m(OR, RAX, R15, kHostCsr);
+        e.mov_m_r(RSP, kCsrSlot + 8, RAX);
+        e.ldmxcsr(RSP, kCsrSlot + 8);
+        e.sse_ss(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 0, 1);
+        e.stmxcsr(RSP, kCsrSlot + 8);
+        e.ldmxcsr(R15, kHostCsr);
+        e.mov_r_m(RCX, RSP, kCsrSlot + 8);
+        e.test_r_imm(RCX, 0x1D);  // invalido, divisao por zero, overflow, underflow
+        e.jcc(NE, slow);
+        e.movd_r_x(RAX, 0);
+        e.mov_r_r(RDX, RAX);
+        e.alu_r_imm(AND, RDX, 0x7F800000);
+        e.jcc(NE, normal);
+        e.mov_r_r(RDX, RAX);
+        e.alu_r_imm(AND, RDX, 0x007FFFFF);
+        e.jcc(NE, slow);  // resultado denormal
+        e.bind(normal);
+        e.shift_imm(SHR, RCX, 5);
+        e.alu_r_imm(AND, RCX, 1);
+        // Causa = inexato (bit 12), flag no bit 2; com a excecao ligada, lento.
+        e.mov_r_m(RDX, RBX, kFcr31);
+        e.test_r_r(RCX, RCX);
+        e.jcc(E, no_trap);
+        e.test_r_imm(RDX, 0x80);
+        e.jcc(NE, slow);
+        e.bind(no_trap);
+        e.alu_r_imm(AND, RDX, ~0x3F000u);
+        e.mov_r_r(R8, RCX);
+        e.shift_imm(SHL, R8, 12);
+        e.alu_r_r(OR, RDX, R8);
+        e.shift_imm(SHL, RCX, 2);
+        e.alu_r_r(OR, RDX, RCX);
+        e.mov_m_r(RBX, kFcr31, RDX);
+        // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na multiplicacao.
+        const uint32_t extra = fn == 2 ? 4 : 2;
+        e.alu_r_imm(ADD, R14, extra);
+        e.alu_r_imm(SUB, RBP, extra);
+        e.alu_r_r(XOR, RDX, RDX);
+        e.ret();
+        e.bind(slow);
+        e.alu_r_imm(OR, RDX, 1);
+        e.ret();
+    }
+    tramp_end_ = (tramp_base_ + e.size() + 63) & ~size_t(63);
+    code_used_ = tramp_end_;
+    stub_ram_ = ram_size;
 }
 
 void CpuJit::flush() {
@@ -357,6 +578,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     last_bytes_ = 0;
     const uint8_t* ram = cpu_.fast_ram_;
     const uint32_t ram_size = cpu_.fast_ram_size_;
+    if (stub_ram_ != ram_size) build_mem_stubs(ram_size);
     if (!fits32(pc0) || !fits32(pc0 + 4 * kMaxBlock + 8)) return ret_;  // enderecos de 64 bits: interpretador
     const uint32_t page_end = (paddr0 | 0xFFF) + 1;
     auto word = [&](uint32_t pa) {
@@ -454,27 +676,37 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     // slot; o interpretador entao para depois do desvio e o delay slot fica
     // para a proxima fatia. Aqui o desvio vai pelo interpretador e o bloco sai.
     std::function<void(uint32_t, uint32_t, uint64_t)> branch_alone;
+    std::vector<std::function<void()>> deferred;  // codigo frio emitido no fim do bloco
+    std::deque<Label> cold_labels;
+    auto cold_label = [&]() -> Label& { return cold_labels.emplace_back(); };
     auto icheck = [&](uint64_t pc, uint32_t pa, bool br = false, uint32_t op = 0, uint32_t i = 0) {
         const int32_t off = int32_t(offsetof(CpuState, itag) + 4 * ((uint32_t(pc) >> 5) & 0x1FF));
         const uint32_t tag = (pa & ~0xFFFu) | 1;
-        Label hit;
+        Label& miss = cold_label();
+        Label& hit = cold_label();
         e.alu_m_imm(CMP, RBX, off, tag);
-        e.jcc(E, hit);
-        e.mov_m_imm(RBX, off, tag);
-        // A linha entra no cache: os 32 bytes da RDRAM (o bloco saiu dela).
-        const int32_t doff = int32_t(offsetof(CpuState, idata) + (uint32_t(pc) & 0x3FE0));
-        for (int32_t k = 0; k < 32; k += 8) {
-            e.mov64_r_m(RAX, R13, int32_t(pa & ~31u) + k);
-            e.mov64_m_r(RBX, doff + k, RAX);
-        }
-        e.alu_r_imm(ADD, R14, Cpu::kIcacheMiss);
-        e.alu_r_imm(SUB, RBP, Cpu::kIcacheMiss);
-        if (br) {
-            e.alu_r_imm(CMP, RBP, i + 1);
-            e.jcc(G, hit);
-            branch_alone(op, i, pc);
-        }
+        e.jcc(NE, miss);
         e.bind(hit);
+        // A falta (rara) fica fora da linha, no fim do bloco.
+        deferred.push_back([&, off, tag, pc, pa, br, op, i] {
+            e.bind(miss);
+            e.mov_m_imm(RBX, off, tag);
+            // A linha entra no cache: os 32 bytes da RDRAM (o bloco saiu dela).
+            const int32_t doff = int32_t(offsetof(CpuState, idata) + (uint32_t(pc) & 0x3FE0));
+            for (int32_t k = 0; k < 32; k += 8) {
+                e.mov64_r_m(RAX, R13, int32_t(pa & ~31u) + k);
+                e.mov64_m_r(RBX, doff + k, RAX);
+            }
+            e.alu_r_imm(ADD, R14, Cpu::kIcacheMiss);
+            e.alu_r_imm(SUB, RBP, Cpu::kIcacheMiss);
+            if (br) {
+                e.alu_r_imm(CMP, RBP, i + 1);
+                e.jcc(G, hit);
+                branch_alone(op, i, pc);
+                return;
+            }
+            e.jmp(hit);
+        });
     };
 
     // Instrucao pelo interpretador. delay: s.pc recebe o destino guardado na pilha.
@@ -517,14 +749,12 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
 
     // Caminhos lentos fora da linha: o rapido segue direto e o lento (no fim
     // do bloco) chama o interpretador e volta para depois da instrucao.
-    std::deque<Label> cold_labels;
     struct Cold { Label* slow; Label* back; uint32_t op, i; uint64_t pc; bool delay; };
     std::vector<Cold> colds;
     // Acesso a kuseg pela copia da TLB (Cpu::vtlb), fora da linha: rcx = fisico
     // e volta para o caminho de kseg0; sem entrada, para o lento.
     struct MappedPath { Label* entry; Label* back; Label* slow; bool store; };
     std::vector<MappedPath> mapped_paths;
-    auto cold_label = [&]() -> Label& { return cold_labels.emplace_back(); };
     auto cold = [&](Label& slow, uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         Label& back = cold_labels.emplace_back();
         e.bind(back);
@@ -678,161 +908,38 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.mov_r_m(RAX, RSP, kCsrSlot + 4);
             arith_s_store(fd, RAX);
-        } else {  // ADD.S, SUB.S, MUL.S
+        } else {  // ADD.S, SUB.S, MUL.S: o caminho nativo fica no stub (build_mem_stubs)
             arith_s_load(RAX, fs);
-            bad_in(RAX, false, true);
-            e.movd_x_r(0, RAX);
-            e.mov_r_m(RAX, RBX, fpr_off(ft));  // ft: indice cru
-            bad_in(RAX, false, true);
-            e.movd_x_r(1, RAX);
-            with_round([&] { e.sse_ss(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 0, 1); });
-            e.test_r_imm(RCX, 0x1D);  // invalido, divisao por zero, overflow, underflow
+            e.mov_r_m(RDX, RBX, fpr_off(ft));  // ft: indice cru
+            e.call_to(fpu_stub_[fn]);
             e.jcc(NE, slow);
-            e.movd_r_x(RAX, 0);
-            Label normal;
-            e.mov_r_r(RDX, RAX);
-            e.alu_r_imm(AND, RDX, 0x7F800000);
-            e.jcc(NE, normal);
-            e.mov_r_r(RDX, RAX);
-            e.alu_r_imm(AND, RDX, 0x007FFFFF);
-            e.jcc(NE, slow);  // resultado denormal
-            e.bind(normal);
-            e.shift_imm(SHR, RCX, 5);
-            e.alu_r_imm(AND, RCX, 1);
-            check_inexact();
             arith_s_store(fd, RAX);
-            // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na multiplicacao.
-            const uint32_t extra = fn == 2 ? 4 : 2;
-            e.alu_r_imm(ADD, R14, extra);
-            e.alu_r_imm(SUB, RBP, extra);
         }
         cold(slow, op, i, pc, delay);
     };
 
-    // Load/store: caminho nativo para kseg0/kseg1 na RDRAM, alinhado.
-    // Byte de marca [arr + rdx] comparado com 0: relativo a r12 (o Cpu) quando
-    // o deslocamento cabe em 32 bits, senao pelo endereco absoluto.
-    auto mark_check = [&](const uint8_t* arr) {
-        const int64_t d = int64_t(reinterpret_cast<intptr_t>(arr) - reinterpret_cast<intptr_t>(&cpu_));
-        if (d == int64_t(int32_t(d))) {
-            e.cmp8_mid_imm(R12, RDX, int32_t(d), 0);
-        } else {
-            e.mov_r64_imm(R8, uint64_t(arr));
-            e.cmp8_mi_imm(R8, RDX, 0);
-        }
-    };
-    // Cache de dados no caminho nativo (rax = vaddr, rcx = paddr na RDRAM):
-    // kseg0 com a etiqueta certa conta o acerto; falha vai pelo
-    // interpretador, que enche a linha e conta. kseg1 nao custa a mais.
-    auto dcheck = [&](Label& slow, bool write) {
-        Label uncached;
-        e.mov_r_r(RDX, RAX);
-        e.alu_r_imm(CMP, RDX, 0xA0000000u);
-        e.jcc(AE, uncached);
-        // Indice e posicao no cache pelo virtual, etiqueta pelo fisico (em
-        // kseg0 os bits baixos dos dois sao iguais; em kuseg nao).
-        e.shift_imm(SHR, RDX, 2);
-        e.alu_r_imm(AND, RDX, 0x7FC);
-        e.mov_r_r(R8, RCX);
-        e.alu_r_imm(AND, R8, 0x1FFFF000);
-        e.alu_r_imm(OR, R8, 1);
-        e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
-        e.jcc(NE, slow);
-        if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
-        e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
-        e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
-        // Acerto: o dado esta no cache, em ddata + (va & 0x1FFF).
-        Label done;
-        e.mov_r64_r64(R9, RBX);
-        e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
-        e.mov_r_r(RCX, RAX);
-        e.alu_r_imm(AND, RCX, 0x1FFF);
-        e.jmp(done);
-        e.bind(uncached);
-        e.mov_r64_r64(R9, R13);
-        e.bind(done);
-    };
+    // Load/store: o caminho rapido fica nos stubs (build_mem_stubs); o lento,
+    // no interpretador.
     auto mem_op = [&](uint32_t op, uint32_t i, uint64_t pc, bool delay) {
         const uint32_t kind = op >> 26;
         const int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
         const int32_t imm = int32_t(int16_t(op & 0xFFFF));
         const bool is_store = kind == 0x28 || kind == 0x29 || kind == 0x2B || kind == 0x3F || kind == 0x39 || kind == 0x3D;
         const bool fpu = kind == 0x31 || kind == 0x35 || kind == 0x39 || kind == 0x3D;
-        uint32_t size;
-        switch (kind) {
-        case 0x20: case 0x24: case 0x28: size = 1; break;
-        case 0x21: case 0x25: case 0x29: size = 2; break;
-        case 0x37: case 0x3F: case 0x35: case 0x3D: size = 8; break;
-        default: size = 4; break;
-        }
         Label& slow = cold_label();
         if (fpu) cu1_check(slow);
+        if (is_store) {
+            if (kind == 0x39) fpr_s_load(R10, rt);
+            else if (kind == 0x3D) fpr_d_load(R10, rt);
+            else ld(R10, rt);
+        }
         ld(RAX, rs);
         if (imm) e.alu64_r_imm(ADD, RAX, imm);
-        // kseg0/kseg1 com o endereco estendido de 32 bits numa comparacao so:
-        // rcx = vaddr - 0xFFFFFFFF80000000 abaixo de 0x40000000.
-        e.mov_r64_r64(RCX, RAX);
-        e.alu64_r_imm(SUB, RCX, int32_t(0x80000000u));
-        e.alu64_r_imm(CMP, RCX, 0x40000000);
-        Label& mapped = cold_label();
-        Label& translated = cold_label();
-        e.jcc(AE, mapped);
-        mapped_paths.push_back({&mapped, &translated, &slow, is_store});
-        e.bind(translated);
-        if (size > 1) {
-            e.test_r_imm(RAX, size - 1);
-            e.jcc(NE, slow);
-        }
-        e.alu_r_imm(AND, RCX, 0x1FFFFFFF);
-        e.alu_r_imm(CMP, RCX, ram_size - size);
-        e.jcc(A, slow);
-        if (is_store) {
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, kLineShift);
-            mark_check(code_line_);
-            e.jcc(NE, slow);
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            mark_check(cpu_.rdp_st_);
-            e.jcc(NE, slow);
-            dcheck(slow, true);
-            if (kind == 0x39) fpr_s_load(RAX, rt);
-            else if (kind == 0x3D) fpr_d_load(RAX, rt);
-            else ld(RAX, rt);
-            switch (size) {
-            case 1: e.mov_mi_r8(R9, RCX, RAX); break;
-            case 2: e.rol16(RAX, 8); e.mov_mi_r16(R9, RCX, RAX); break;
-            case 4: e.bswap(RAX); e.mov_mi_r(R9, RCX, RAX); break;
-            default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
-            }
-        } else {
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            mark_check(cpu_.rdp_ld_);
-            e.jcc(NE, slow);
-            dcheck(slow, false);
-        }
-        if (is_store) {
-        } else if (kind == 0x31) {
-            e.mov_r_mi(RAX, R9, RCX);
-            e.bswap(RAX);
-            fpr_s_store(rt, RAX);
-        } else if (kind == 0x35) {
-            e.mov64_r_mi(RAX, R9, RCX);
-            e.bswap64(RAX);
-            fpr_d_store(rt, RAX);
-        } else if (rt != 0) {
-            switch (kind) {
-            case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
-            case 0x24: e.movzx8_r_mi(RAX, R9, RCX); break;
-            case 0x21: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movsx16_r_r(RAX, RAX); e.movsxd(RAX, RAX); break;
-            case 0x25: e.movzx16_r_mi(RAX, R9, RCX); e.rol16(RAX, 8); e.movzx16_r_r(RAX, RAX); break;
-            case 0x23: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); e.movsxd(RAX, RAX); break;
-            case 0x27: e.mov_r_mi(RAX, R9, RCX); e.bswap(RAX); break;
-            default: e.mov64_r_mi(RAX, R9, RCX); e.bswap64(RAX); break;
-            }
-            st(rt, RAX);
-        }
+        e.call_to(mem_stub_[kind]);  // ver build_mem_stubs
+        e.jcc(NE, slow);
+        if (kind == 0x31) fpr_s_store(rt, RAX);
+        else if (kind == 0x35) fpr_d_store(rt, RAX);
+        else if (!is_store) st(rt, RAX);
         cold(slow, op, i, pc, delay);
     };
 
@@ -1049,55 +1156,14 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.alu_r_imm(SUB, RBP, n);
         e.jmp_to(dispatch_);
     };
-    // Proximo pc conhecido na compilacao (s.pc e s.npc ja gravados): em vez do
-    // despacho generico, le direto a celula da tabela daquele pc (a mesma que
-    // o despacho consultaria) e salta; celula vazia cai no despacho.
-    auto chain_to = [&](uint32_t n, uint64_t next) {
-        const uint64_t off = next - 0xFFFFFFFF80000000ull;
-        const uint32_t pa = uint32_t(next) & 0x1FFFFFFF;
-        if (next < 0x80000000ull && !(next & 3)) {
-            // kuseg: celula da pagina virtual, valida se a etiqueta e a
-            // traducao atual (copia da TLB).
-            MPage* mp = mpage(uint32_t(next >> 12));
-            e.alu_m_imm(ADD, R15, kInstrs, n);
-            e.alu_r_imm(ADD, R14, n);
-            e.alu_r_imm(SUB, RBP, n);
-            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
-            e.mov_r64_imm(R9, uint64_t(reinterpret_cast<uintptr_t>(cpu_.vtlb() + (next >> 12))));
-            e.mov_r_m(RCX, R9, 0);
-            e.alu_r_imm(AND, RCX, ~2u);
-            e.mov_r64_imm(R8, uint64_t(reinterpret_cast<uintptr_t>(mp)));
-            e.alu_r_m(CMP, RCX, R8, kMPageTag);
-            Label miss;
-            e.jcc(NE, miss);
-            e.mov64_r_m(R8, R8, int32_t(((next & 0xFFF) >> 2) * 8));
-            e.test64_r_r(R8, R8);
-            e.jcc(E, miss);
-            e.jmp_r(R8);
-            e.bind(miss);
-            e.jmp_to(dispatch_);
-            return;
-        }
-        if (off >= 0x40000000ull || (next & 3) || pa > ram_size - 4) {
-            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
-            chain(n);
-            return;
-        }
-        const uint32_t idx = (uint32_t(off >> 29) << 11) | (pa >> 12);
-        if (!tbl_[idx]) tbl_[idx] = new const uint8_t*[1024]();
-        const uint8_t** cell = &tbl_[idx][(pa & 0xFFF) >> 2];
-        e.alu_m_imm(ADD, R15, kInstrs, n);
-        e.alu_r_imm(ADD, R14, n);
-        e.alu_r_imm(SUB, RBP, n);
+    // Proximo pc conhecido na compilacao: o despacho comum (dispatch_n_) conta
+    // as instrucoes, grava pc e npc e segue para o bloco daquele pc. Antes
+    // cada saida trazia a propria busca na tabela; o codigo gerado de um
+    // quadro passava de muitos MB e nao cabia nos caches do processador.
+    auto to_next = [&](uint32_t n, uint64_t next) {
         e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
-        e.mov_r64_imm(R8, uint64_t(cell));
-        e.mov64_r_m(R8, R8, 0);
-        e.test64_r_r(R8, R8);
-        Label miss;
-        e.jcc(E, miss);
-        e.jmp_r(R8);
-        e.bind(miss);
-        e.jmp_to(dispatch_);
+        e.mov_r_imm(RCX, n);
+        e.jmp_to(dispatch_n_);
     };
 
     if (icached) {
@@ -1224,12 +1290,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         pc += 4;
         if (icached && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i);
         plain(word(paddr0 + 4 * i), i, pc, true);
-        auto to_const = [&](uint32_t n, uint64_t next) {
-            e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
-            e.mov64_m_r(RBX, kPc, RAX);
-            e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
-            chain_to(n, next);
-        };
+        auto to_const = [&](uint32_t n, uint64_t next) { to_next(n, next); };
         const uint32_t kind = op >> 26;
         if (kind == 0x02 || kind == 0x03) {  // J, JAL: destino fixo
             to_const(len, jtarget);
@@ -1254,13 +1315,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             to_const(len - 1, dpc + 4);
         }
     }
-    if (!branch_end && !cop0_block) {
-        const uint64_t next = pc0 + 4 * uint64_t(len);
-        e.mov64_r_imm32(RAX, int32_t(uint32_t(next)));
-        e.mov64_m_r(RBX, kPc, RAX);
-        e.mov64_m_imm(RBX, kNpc, int32_t(uint32_t(next + 4)));
-        chain_to(len, next);
-    }
+    if (!branch_end && !cop0_block) to_next(len, pc0 + 4 * uint64_t(len));
     for (const MappedPath& m : mapped_paths) {
         e.bind(*m.entry);
         e.mov_r64_r64(RDX, RAX);
@@ -1284,6 +1339,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         helper(c.op, c.i, c.pc, c.delay);
         e.jmp(*c.back);
     }
+    for (auto& d : deferred) d();
     // Saidas: cada instrucao so poe o seu indice em eax e salta para a cauda
     // comum do bloco, que monta pc/npc e volta ao C++.
     Label common_before, common_finish;
