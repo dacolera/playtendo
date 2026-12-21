@@ -21,7 +21,11 @@ struct State {
     uint plan[8];
     int slot[56];
     int sddx[5], sddy[5];
-    uint pad0, pad1, pad2;
+    uint tiles[136];
+    uint kconv[4];
+    uint min_level, max_level, lod_bits;
+    int dsdy[3];
+    uint prim_tile;
 };
 struct Item {
     int y, x0, x1;
@@ -31,10 +35,11 @@ struct Item {
     int in_lo, in_hi;
     uint full;
     uint kind;
-    int p[23];
+    int p[27];
 };
 const uint kTex = 1u, kPersp = 2u, kGroupCopy = 4u, kNoise = 8u;
-const int kNoiseAt = 19;
+const int kNoiseAt = 19, kUnscrx = 20, kNValid = 21, kNsp = 22;
+const uint kLodEn = 1u, kSharpen = 2u, kDetail = 4u, kLft = 8u, kDoLod = 16u;
 const uint kTri = 0u, kRect = 1u;
 // Campos do tile (RdpTile).
 const int T_FORMAT = 0, T_SIZE = 1, T_LINE = 2, T_TMEM = 3, T_PALETTE = 4, T_CT = 5, T_MT = 6, T_MASK_T = 7,
@@ -155,12 +160,14 @@ int persp_one(int c, int rcp, int shift, int oob_mask, bool w_carry) {
     if (oob != 0 && oob != oob_mask) flags = (prod & (1 << 29)) != 0 ? 0x20000 : 0x40000;
     if (w_carry) flags |= 0x40000;
     const int r = shift != 14 ? prod >> (13 - shift) : int(uint(prod) << 1);
-    const int raw = (r & 0x1FFFF) | flags;
+    return (r & 0x1FFFF) | flags;
+}
+int tc_sat(int raw) {
     if ((raw & 0x40000) != 0) return 0x7FFF;
     if ((raw & 0x20000) != 0) return -0x8000;
     return clamp(sext(uint(raw) & 0x1FFFFu, 17), -0x8000, 0x7FFF);
 }
-ivec2 persp_div(int ss, int st, int sw) {
+ivec2 persp_raw(int ss, int st, int sw) {
     const bool w_carry = sext(uint(sw), 16) <= 0;
     const uint w = uint(sw) & 0x7FFFu;
     const int shift = w != 0u ? min(14, 15 - (findMSB(w) + 1)) : 14;
@@ -171,6 +178,10 @@ ivec2 persp_div(int ss, int st, int sw) {
     const int rcp = ((((p1 - p0) * wn) >> 10) + p0) & 0x7FFF;
     const int oob_mask = ((1 << 30) - 1) & -((1 << 29) >> shift);
     return ivec2(persp_one(ss, rcp, shift, oob_mask, w_carry), persp_one(st, rcp, shift, oob_mask, w_carry));
+}
+ivec2 persp_div(int ss, int st, int sw) {
+    const ivec2 r = persp_raw(ss, st, sw);
+    return ivec2(tc_sat(r.x), tc_sat(r.y));
 }
 
 // Rdp::copy_pixel
@@ -203,7 +214,7 @@ void copy_pixel(State s, int x, int y, int s105, int t105, int texel) {
 
 // ---------------------------------------------------------------- ciclos 1 e 2 (Rdp::span_pixel_t, sem textura)
 
-const int kComb = 0, kTex0 = 4, kShadeS = 16, kNoiseS = 32;
+const int kComb = 0, kTex0 = 4, kShadeS = 16, kNoiseS = 32, kLodS = 52;
 const uint kMagic[16] = uint[16](0u, 6u, 1u, 7u, 4u, 2u, 5u, 3u, 3u, 5u, 2u, 4u, 7u, 1u, 6u, 0u);
 const uint kBayer[16] = uint[16](0u, 4u, 1u, 5u, 4u, 0u, 5u, 1u, 3u, 7u, 2u, 6u, 7u, 3u, 6u, 2u);
 const uint kZBase[8] = uint[8](0x00000u, 0x20000u, 0x30000u, 0x38000u, 0x3C000u, 0x3E000u, 0x3F000u, 0x3F800u);
@@ -247,6 +258,304 @@ int blend_div(uint i) {
 ivec4 unpack_c(uint v) { return ivec4(int(v >> 24), int((v >> 16) & 0xFFu), int((v >> 8) & 0xFFu), int(v & 0xFFu)); }
 uint plan_idx(State s, int which, int cyc, int ch) { return (s.plan[which * 2 + cyc] >> uint(8 * ch)) & 0xFFu; }
 
+// ---------------------------------------------------------------- textura em 1 e 2 ciclos
+// (Rdp::tex_coord, texel, sample_t, sample_conv e pixel_lod). O tile vem dos
+// 8 do registro de estado, lido direto do buffer (si: indice do estado).
+
+uint TF(uint si, uint tile, int f) { return st[si].tiles[(tile & 7u) * 17u + uint(f)]; }
+
+int wrap_i(uint si, uint tile, int c, bool is_t) {
+    const uint mask = TF(si, tile, is_t ? T_MASK_T : T_MASK_S);
+    const uint mirror = TF(si, tile, is_t ? T_MT : T_MS);
+    if (mask == 0u) return c;
+    const int m = (1 << min(mask, 10u)) - 1;
+    if (mirror != 0u && (c & (m + 1)) != 0) c = ~c;
+    return c & m;
+}
+
+int tex_coord_i(uint si, uint tile, int c, bool is_t, out int frac) {
+    const uint shift = TF(si, tile, is_t ? T_SHIFT_T : T_SHIFT_S);
+    if (shift < 11u) c = sext(uint(c), 16) >> shift;
+    else c = sext(uint(c) << (16u - shift), 16);
+    const int lo = int(TF(si, tile, is_t ? T_TL : T_SL)), hi = int(TF(si, tile, is_t ? T_TH : T_SH));
+    const bool maxed = (c >> 3) >= hi;
+    c -= lo << 3;
+    const uint mask = TF(si, tile, is_t ? T_MASK_T : T_MASK_S);
+    if (TF(si, tile, is_t ? T_CT : T_CS) != 0u || mask == 0u) {
+        if (maxed) {
+            frac = 0;
+            return ((hi >> 2) - (lo >> 2)) & 0x3FF;
+        }
+        if (c < 0) {
+            frac = 0;
+            return 0;
+        }
+    }
+    frac = c & 31;
+    return c >> 5;
+}
+
+ivec4 rgba5551(uint e) {
+    const uint r = (e >> 11) & 31u, g = (e >> 6) & 31u, b = (e >> 1) & 31u;
+    return ivec4(int((r << 3) | (r >> 2)), int((g << 3) | (g >> 2)), int((b << 3) | (b >> 2)), (e & 1u) != 0u ? 255 : 0);
+}
+
+// Texel na coordenada ja recortada, decodificado (texel() sem o wrap).
+ivec4 texel_dec(uint si, uint tile, int x, int y) {
+    const uint omh = st[si].om_hi;
+    const bool tlut = ((omh >> 15) & 1u) != 0u;
+    const uint size = TF(si, tile, T_SIZE), format = TF(si, tile, T_FORMAT);
+    const uint base = TF(si, tile, T_TMEM) * 8u + uint(y) * TF(si, tile, T_LINE) * 8u;
+    const uint swp = (y & 1) != 0 ? 4u : 0u;
+    const uint amask = tlut ? 0x7FFu : 0xFFFu;
+    uint v;
+    if (size == 0u) {
+        const uint b = tm(((base + uint(x) / 2u) ^ swp) & amask);
+        v = (x & 1) != 0 ? (b & 0xFu) : (b >> 4);
+    } else if (size == 1u) {
+        v = tm(((base + uint(x)) ^ swp) & amask);
+    } else if (size == 2u) {
+        const uint a = ((base + uint(x) * 2u) ^ swp) & amask;
+        v = (tm(a) << 8) | tm(a + 1u);
+    } else {
+        const uint a = ((base + uint(x) * 2u) ^ swp) & 0x7FFu;
+        v = (tm(a) << 24) | (tm(a + 1u) << 16) | (tm(a | 0x800u) << 8) | tm((a + 1u) | 0x800u);
+    }
+    if (tlut) {
+        uint idx;
+        if (size == 0u) idx = (TF(si, tile, T_PALETTE) << 4) | v;
+        else if (size == 1u) idx = v;
+        else if (size == 2u && format == 1u) idx = tm(((base + uint(x)) ^ swp) & 0x7FFu);
+        else if (size == 2u) idx = v >> 8;
+        else idx = v >> 24;
+        const uint a = 0x800u + idx * 8u;
+        const uint e = (tm(a) << 8) | tm(a + 1u);
+        if (((omh >> 14) & 1u) != 0u) {  // IA16
+            const int i = int(e >> 8);
+            return ivec4(i, i, i, int(e & 0xFFu));
+        }
+        return rgba5551(e);
+    }
+    if (size == 0u) {
+        if (format == 3u) {  // IA4
+            const uint i = v >> 1;
+            const int c = int((i << 5) | (i << 2) | (i >> 1));
+            return ivec4(c, c, c, (v & 1u) != 0u ? 255 : 0);
+        }
+        const int c = int(v * 0x11u);
+        return ivec4(c);
+    }
+    if (size == 1u) {
+        if (format == 3u) {  // IA8
+            const int c = int((v >> 4) * 0x11u);
+            return ivec4(c, c, c, int((v & 0xFu) * 0x11u));
+        }
+        return ivec4(int(v));
+    }
+    if (size == 2u) {
+        if (format == 0u) return rgba5551(v);
+        const int c = int(v >> 8);  // YUV (componentes para o conversor) e IA16
+        return ivec4(c, c, c, int(v & 0xFFu));
+    }
+    return ivec4(int(v >> 24), int((v >> 16) & 0xFFu), int((v >> 8) & 0xFFu), int(v & 0xFFu));
+}
+
+ivec4 texel_i(uint si, uint tile, int x, int y) {
+    return texel_dec(si, tile, wrap_i(si, tile, x, false), wrap_i(si, tile, y, true));
+}
+
+// Rdp::sample_t: amostra pontual ou filtro de tres pontos.
+ivec4 sample_i(uint si, uint tile, int s105, int t105) {
+    const uint omh = st[si].om_hi;
+    int fs, ft;
+    const int x = tex_coord_i(si, tile, s105, false, fs);
+    const int y = tex_coord_i(si, tile, t105, true, ft);
+    if (((omh >> 13) & 1u) == 0u) return texel_i(si, tile, x, y);
+    const int x0 = wrap_i(si, tile, x, false), x1 = wrap_i(si, tile, x + 1, false);
+    const int y0 = wrap_i(si, tile, y, true), y1 = wrap_i(si, tile, y + 1, true);
+    const ivec4 t0 = texel_dec(si, tile, x0, y0), t1 = texel_dec(si, tile, x1, y0);
+    const ivec4 t2 = texel_dec(si, tile, x0, y1), t3 = texel_dec(si, tile, x1, y1);
+    if (fs == 16 && ft == 16 && ((omh >> 12) & 1u) != 0u)
+        return t3 + ((((t1 + t2) << 6) - (t3 << 7) + ((~t3 + t0) << 6) + 0xC0) >> 8);
+    if (fs + ft < 32) return t0 + ((fs * (t1 - t0) + ft * (t2 - t0) + 16) >> 5);
+    const int is = 32 - fs, it_ = 32 - ft;
+    return t3 + ((is * (t2 - t3) + it_ * (t1 - t3) + 16) >> 5);
+}
+
+int kk(uint si, int i) { return sext(st[si].kconv[i], 9) * 2 + 1; }
+ivec4 conv_i(uint si, ivec4 base, ivec4 uv) {
+    return ivec4((base.b + ((kk(si, 0) * uv.g + 0x80) >> 8)) & 0x1FF, (base.b + ((kk(si, 1) * uv.r + kk(si, 2) * uv.g + 0x80) >> 8)) & 0x1FF,
+                 (base.b + ((kk(si, 3) * uv.r + 0x80) >> 8)) & 0x1FF, base.b & 0x1FF);
+}
+
+ivec4 conv_fetch(uint si, uint tile, bool yuv16, int wx, int wy, int uvx) {
+    if (yuv16) {
+        const uint base = TF(si, tile, T_TMEM) * 8u + uint(wy) * TF(si, tile, T_LINE) * 8u;
+        const int yv = int(tm((((base + uint(wx)) ^ ((wy & 1) != 0 ? 4u : 0u)) & 0x7FFu) | 0x800u));
+        const uint h = (((base + uint(uvx)) >> 1) ^ ((wy & 1) != 0 ? 2u : 0u)) & 0x3FFu;
+        return ivec4(int(tm(h * 2u)) - 0x80, int(tm(h * 2u + 1u)) - 0x80, yv, yv);
+    }
+    return texel_i(si, tile, wx, wy);
+}
+
+// Um canal do filtro (o lambda ch de Rdp::sample_conv).
+int conv_ch(int c, bool convert, ivec4 pv, ivec4 t0, ivec4 t1, ivec4 t2, ivec4 t3, bool up, int fr, int ft, bool ctr) {
+    if (!convert) {
+        if (ctr) return t3[c] + ((((t1[c] + t2[c]) << 6) - (t3[c] << 7) + ((~t3[c] + t0[c]) << 6) + 0xC0) >> 8);
+        if (up) return t3[c] + (((0x20 - fr) * (t2[c] - t3[c]) + (0x20 - ft) * (t1[c] - t3[c]) + 0x10) >> 5);
+        return t0[c] + ((fr * (t1[c] - t0[c]) + ft * (t2[c] - t0[c]) + 0x10) >> 5);
+    }
+    if (ctr) return pv.b + ((pv.r * (t2[c] - t3[c]) + pv.g * (t1[c] - t3[c]) + ((~t3[c] + t0[c]) << 6) + 0xC0) >> 8);
+    if (up) return pv.b + ((pv.r * (t2[c] - t3[c]) + pv.g * (t1[c] - t3[c]) + 0x80) >> 8);
+    return pv.b + ((pv.r * (t1[c] - t0[c]) + pv.g * (t2[c] - t0[c]) + 0x80) >> 8);
+}
+
+ivec4 sample_conv_i(uint si, uint tile, int s105, int t105, int cycle, ivec4 prev) {
+    const uint omh = st[si].om_hi;
+    const bool bilerp = ((omh >> (cycle != 0 ? 10u : 11u)) & 1u) != 0u;
+    const bool convert = cycle != 0 && ((omh >> 9) & 1u) != 0u;
+    const bool filt = ((omh >> 13) & 1u) != 0u || ((omh >> 15) & 1u) != 0u;
+    const bool yuv = TF(si, tile, T_FORMAT) == 1u;
+    const bool yuv16 = yuv && TF(si, tile, T_SIZE) == 2u && ((omh >> 15) & 1u) == 0u;
+    const ivec4 pv = ivec4(sext(uint(prev.r), 9), sext(uint(prev.g), 9), sext(uint(prev.b), 9), sext(uint(prev.a), 9));
+    int fs, ft;
+    const int x = tex_coord_i(si, tile, s105, false, fs);
+    const int y = tex_coord_i(si, tile, t105, true, ft);
+    const int x0 = wrap_i(si, tile, x, false), x1 = wrap_i(si, tile, x + 1, false);
+    const int y0 = wrap_i(si, tile, y, true), y1 = wrap_i(si, tile, y + 1, true);
+    const int sd = x1 - x0;
+    if (filt) {
+        const int upper = (fs + ft) & 0x20;
+        const int fsrg = yuv ? ((fs >> 1) | ((x & 1) << 4)) : fs;
+        const int upperrg = yuv ? ((fsrg + ft) & 0x20) : upper;
+        ivec4 t0 = ivec4(0), t1 = ivec4(0), t2 = ivec4(0), t3 = ivec4(0);
+        if (convert && !bilerp) {
+            t0 = pv;
+            t3 = pv;
+        } else {
+            t0 = conv_fetch(si, tile, yuv16, x0, y0, x0);
+            t1 = conv_fetch(si, tile, yuv16, x1, y0, x1 + sd);
+            t2 = conv_fetch(si, tile, yuv16, x0, y1, x0);
+            t3 = conv_fetch(si, tile, yuv16, x1, y1, x1 + sd);
+        }
+        ivec4 c;
+        if (bilerp) {
+            const bool mid = ((omh >> 12) & 1u) != 0u;
+            const bool center = mid && fs == 0x10 && ft == 0x10, centerrg = mid && fsrg == 0x10 && ft == 0x10;
+            c.r = conv_ch(0, convert, pv, t0, t1, t2, t3, upperrg != 0, fsrg, ft, centerrg);
+            c.g = conv_ch(1, convert, pv, t0, t1, t2, t3, upperrg != 0, fsrg, ft, centerrg);
+            c.b = conv_ch(2, convert, pv, t0, t1, t2, t3, upper != 0, fs, ft, center);
+            c.a = conv_ch(3, convert, pv, t0, t1, t2, t3, upper != 0, fs, ft, center);
+        } else {
+            c = conv_i(si, upper != 0 ? t3 : t0, upperrg != 0 ? t3 : t0);
+        }
+        return c & 0x1FF;
+    }
+    if (bilerp) {
+        if (convert) return ivec4(pv.b & 0x1FF);
+        return conv_fetch(si, tile, yuv16, x0, y0, x0) & 0x1FF;
+    }
+    const ivec4 f = convert ? pv : conv_fetch(si, tile, yuv16, x0, y0, x0);
+    return conv_i(si, f, f);
+}
+
+// Rdp::pixel_lod. v: s, t e w (s15.16) no pixel. Devolve lod_frac e os tiles.
+void lod_coord(bool persp, int s32, int t32, int w32, out int rs, out int rt) {
+    if (persp) {
+        const ivec2 r = persp_raw(s32 >> 16, t32 >> 16, w32 >> 16);
+        rs = r.x;
+        rt = r.y;
+    } else {
+        rs = sext(uint(s32 >> 16), 16) & 0x1FFFF;
+        rt = sext(uint(t32 >> 16), 16) & 0x1FFFF;
+    }
+}
+int lod_delta(int c, int n) {
+    int d = sext(uint(n), 17) - sext(uint(c), 17);
+    if ((d & 0x20000) != 0) d = ~d & 0x1FFFF;
+    return d;
+}
+void pixel_lod(uint si, Item r, int x, int vs, int vt, int vw, inout uint tile0, inout uint tile1, out int lod_frac) {
+    const uint lb = st[si].lod_bits;
+    const bool persp = (st[si].flags & kPersp) != 0u, lft = (lb & kLft) != 0u;
+    const int inc0 = lft ? st[si].ddx[0] : -st[si].ddx[0];
+    const int inc1 = lft ? st[si].ddx[1] : -st[si].ddx[1];
+    const int inc2 = lft ? st[si].ddx[2] : -st[si].ddx[2];
+    int lod = 0;
+    bool lodclamp;
+    if (st[si].cycle == 1u) {
+        int cs, ct, xs, xt, ys, yt;
+        lod_coord(persp, vs, vt, vw, cs, ct);
+        lod_coord(persp, int(uint(vs) + uint(inc0)), int(uint(vt) + uint(inc1)), int(uint(vw) + uint(inc2)), xs, xt);
+        lod_coord(persp, int(uint(vs) + uint(st[si].dsdy[0])), int(uint(vt) + uint(st[si].dsdy[1])), int(uint(vw) + uint(st[si].dsdy[2])), ys, yt);
+        lodclamp = ((cs | ct | xs | xt | ys | yt) & 0x60000) != 0;
+        if (!lodclamp) lod = max(max(lod_delta(cs, xs), lod_delta(ct, xt)), max(lod_delta(cs, ys), lod_delta(ct, yt)));
+    } else {
+        const int length = r.x1 - r.x0;
+        const int j = lft ? x - r.x0 : r.x1 - x;
+        const int unscrx = r.p[kUnscrx];
+        const int scdiff = max(0, lft ? r.x0 - unscrx : unscrx - r.x1);
+        const int lodlength = length + scdiff;
+        const bool longspan = lodlength > 7, midspan = lodlength == 7;
+        const bool endspan = j == length, preendspan = j == length - 1;
+        const bool nvalid = r.p[kNValid] != 0;
+        int ns, nt, fs, ft;
+        if (nvalid && endspan && longspan) {
+            const int a = r.p[kNsp], b = r.p[kNsp + 1], c = r.p[kNsp + 2];
+            lod_coord(persp, a, b, c, ns, nt);
+            lod_coord(persp, int(uint(a) + uint(inc0)), int(uint(b) + uint(inc1)), int(uint(c) + uint(inc2)), fs, ft);
+        } else {
+            lod_coord(persp, int(uint(vs) + uint(inc0)), int(uint(vt) + uint(inc1)), int(uint(vw) + uint(inc2)), ns, nt);
+            if (nvalid && ((preendspan && longspan) || (endspan && midspan)))
+                lod_coord(persp, int(uint(vs) - uint(inc0)), int(uint(vt) - uint(inc1)), int(uint(vw) - uint(inc2)), fs, ft);
+            else
+                lod_coord(persp, int(uint(vs) + 2u * uint(inc0)), int(uint(vt) + 2u * uint(inc1)), int(uint(vw) + 2u * uint(inc2)), fs, ft);
+        }
+        lodclamp = ((ns | nt | fs | ft) & 0x60000) != 0;
+        if (!lodclamp) lod = max(lod_delta(ns, fs), lod_delta(nt, ft));
+    }
+    if ((lod & 0x1C000) != 0) lod = (lod & 0x7FFF) | 0x4000;
+    else lod &= 0x7FFF;
+
+    const bool sharpen = (lb & kSharpen) != 0u, detail = (lb & kDetail) != 0u;
+    const uint max_level = st[si].max_level;
+    const int min_level = int(st[si].min_level);
+    uint l_tile = 0u;
+    bool magnify = false, distant;
+    int lf;
+    const bool plain = !sharpen && !detail;
+    if ((lod & 0x4000) != 0 || lodclamp) {
+        distant = true;
+        lf = 0xFF;
+    } else if (lod < min_level || lod < 32) {
+        magnify = true;
+        distant = max_level == 0u;
+        if (plain) lf = distant ? 0xFF : 0;
+        else lf = ((lod < min_level ? min_level : lod) << 3) | (sharpen ? 0x100 : 0);
+    } else {
+        // bit_width - 1; com 0 da 0xFFFFFFFF como no C++ (e o shift usa so 5 bits, como no x86).
+        l_tile = uint(findMSB(uint(lod >> 5) & 0xFFu));
+        distant = max_level == 0u || (lod & 0x6000) != 0 || l_tile >= max_level;
+        lf = (plain && distant) ? 0xFF : ((lod << 3) >> (l_tile & 31u)) & 0xFF;
+    }
+    lod_frac = lf;
+    if ((lb & kLodEn) == 0u) return;
+    if (distant) l_tile = max_level;
+    const uint prim = tile0;  // o tile da primitiva
+    if (st[si].cycle == 1u) {
+        if (!detail) {
+            const uint t1 = (prim + l_tile) & 7u;
+            tile1 = (distant || (!sharpen && magnify)) ? t1 : (t1 + 1u) & 7u;
+            tile0 = t1;
+        } else {
+            tile0 = (prim + l_tile + (magnify ? 0u : 1u)) & 7u;
+            tile1 = (!distant && !magnify) ? (prim + l_tile + 2u) & 7u : (prim + l_tile + 1u) & 7u;
+        }
+    } else {
+        tile0 = (prim + l_tile + ((detail && !magnify) ? 1u : 0u)) & 7u;
+    }
+}
+
 int g_raw[4];  // saida do combiner do ultimo pixel (sem saturar)
 
 ivec4 blend_cycle(State s, int cyc, ivec4 pix, ivec4 mem, ivec4 bl, ivec4 fog, int pa, int shade_a, uint mem_cvg,
@@ -279,7 +588,16 @@ ivec4 blend_cycle(State s, int cyc, ivec4 pix, ivec4 mem, ivec4 bl, ivec4 fog, i
 }
 
 // nstate: estado do gerador antes do sorteio deste pixel.
-void span_pixel(State s, int x, int y, ivec4 shade, uint pz, uint cvg, uint nstate) {
+// Textura do pixel: coordenadas s10.5, tile de cada ciclo e LOD_FRAC (-1: o
+// pixel nao calcula LOD).
+struct TexIn {
+    bool on;
+    int s, t;
+    uint tile0, tile1;
+    int lod_frac;
+};
+
+void span_pixel(uint si, State s, int x, int y, ivec4 shade, uint pz, uint cvg, uint nstate, TexIn tx) {
     const uint om = s.om_lo, omh = s.om_hi;
     const bool two = s.cycle == 1u;
     const bool aa = ((om >> 3) & 1u) != 0u;
@@ -287,7 +605,26 @@ void span_pixel(State s, int x, int y, ivec4 shade, uint pz, uint cvg, uint nsta
     const ivec4 bl = unpack_c(s.blend), fog = unpack_c(s.fog);
     int sl[56];
     for (int i = 0; i < 56; ++i) sl[i] = s.slot[i];
-    for (int i = 0; i < 8; ++i) sl[kTex0 + i] = 0;
+    if (tx.on) {
+        ivec4 t0, t1;
+        const bool tex_conv = ((omh >> 9) & 7u) != 6u;
+        if (tex_conv || TF(si, tx.tile0, T_FORMAT) == 1u || (two && TF(si, tx.tile1, T_FORMAT) == 1u)) {
+            const ivec4 r0 = sample_conv_i(si, tx.tile0, tx.s, tx.t, 0, ivec4(0));
+            const ivec4 r1 = two ? sample_conv_i(si, tx.tile1, tx.s, tx.t, 1, r0) : r0;
+            t0 = ivec4(ext9a(uint(r0.r)), ext9a(uint(r0.g)), ext9a(uint(r0.b)), ext9a(uint(r0.a)));
+            t1 = ivec4(ext9a(uint(r1.r)), ext9a(uint(r1.g)), ext9a(uint(r1.b)), ext9a(uint(r1.a)));
+        } else {
+            t0 = sample_i(si, tx.tile0, tx.s, tx.t);
+            t1 = two ? sample_i(si, tx.tile1, tx.s, tx.t) : t0;
+        }
+        if (tx.lod_frac >= 0) sl[kLodS] = tx.lod_frac;
+        for (int i = 0; i < 4; ++i) {
+            sl[kTex0 + i] = t0[i];
+            sl[kTex0 + 4 + i] = t1[i];
+        }
+    } else {
+        for (int i = 0; i < 8; ++i) sl[kTex0 + i] = 0;
+    }
     for (int i = 0; i < 4; ++i) sl[kShadeS + i] = shade[i];
     nstate = nstate * 1103515245u + 12345u;
     const uint nz = ((nstate >> 16) & 0x1FFu) & 7u;
@@ -480,8 +817,28 @@ uint lcg_jump(uint x, uint k) {
 
 // Pixel de triangulo em 1 ou 2 ciclos: shade e Z no x, com a correcao da
 // primeira amostra coberta nos pixels de cobertura parcial (Rdp::tri_row).
-void tri_pixel(Item r, State s, int x, int y, uint cvg, int offx, int offy, uint nstate) {
+void tri_pixel(uint si, Item r, State s, int x, int y, uint cvg, int offx, int offy, uint nstate) {
     const int64_t n = int64_t(x - r.x0);
+    TexIn tx;
+    tx.on = (s.flags & kTex) != 0u;
+    tx.tile0 = s.prim_tile;
+    tx.tile1 = (s.prim_tile + 1u) & 7u;
+    tx.lod_frac = -1;
+    tx.s = 0;
+    tx.t = 0;
+    if (tx.on || (s.lod_bits & kDoLod) != 0u) {
+        const int64_t vs = i64(r.p[0], r.p[1]) + int64_t(s.ddx[0]) * n;
+        const int64_t vt = i64(r.p[2], r.p[3]) + int64_t(s.ddx[1]) * n;
+        const int64_t vw = i64(r.p[4], r.p[5]) + int64_t(s.ddx[2]) * n;
+        tx.s = int(vs >> 16);
+        tx.t = int(vt >> 16);
+        if (tx.on && (s.flags & kPersp) != 0u) {
+            const ivec2 q = persp_div(tx.s, tx.t, int(vw >> 16));
+            tx.s = q.x;
+            tx.t = q.y;
+        }
+        if ((s.lod_bits & kDoLod) != 0u) pixel_lod(si, r, x, int(vs), int(vt), int(vw), tx.tile0, tx.tile1, tx.lod_frac);
+    }
     const bool corr = cvg < 8u && offy >= 0;
     ivec4 shade;
     for (int k = 0; k < 4; ++k) {
@@ -504,7 +861,7 @@ void tri_pixel(Item r, State s, int x, int y, uint cvg, int offx, int offy, uint
     }
     const uint zs = uint(zr >> 17) & 3u;
     const uint z = zs == 2u ? 0x3FFFFu : zs == 3u ? 0u : uint(zr) & 0x3FFFFu;
-    span_pixel(s, x, y, shade, z, cvg, nstate);
+    span_pixel(si, s, x, y, shade, z, cvg, nstate, tx);
 }
 
 shared int sh_last[3];   // maior x desenhado em 1 ou 2 ciclos no item (rodizio de 3)
@@ -536,7 +893,25 @@ void main() {
                     fill_pixel(s, x, y);
                 } else if (pix12) {
                     const uint ns = lcg_jump(uint(r.p[kNoiseAt]), uint(x - r.x0));
-                    span_pixel(s, x, y, ivec4(0), s.prim_z, 8u, ns);
+                    TexIn tx;
+                    tx.on = (s.flags & kTex) != 0u;
+                    tx.tile0 = s.prim_tile;
+                    tx.tile1 = (s.prim_tile + 1u) & 7u;
+                    tx.lod_frac = -1;
+                    tx.s = 0;
+                    tx.t = 0;
+                    if (tx.on) {
+                        // Rdp::rectangle em 1 e 2 ciclos: os dois passos com 5 bits.
+                        const int dx = x - r.p[0], dy = y - r.p[1];
+                        if (r.p[6] != 0) {
+                            tx.s = r.p[2] + ((r.p[4] * dy) >> 5);
+                            tx.t = r.p[3] + ((r.p[5] * dx) >> 5);
+                        } else {
+                            tx.s = r.p[2] + ((r.p[4] * dx) >> 5);
+                            tx.t = r.p[3] + ((r.p[5] * dy) >> 5);
+                        }
+                    }
+                    span_pixel(r.state, s, x, y, ivec4(0), s.prim_z, 8u, ns, tx);
                     mylast = x;
                     myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
                 } else {
@@ -585,7 +960,7 @@ void main() {
                 const uint before = lane < 32 ? bitCount(m0 & ((1u << uint(lane)) - 1u))
                                               : uint(bitCount(m0)) + bitCount(m1 & ((1u << uint(lane - 32)) - 1u));
                 if (cvg != 0u) {
-                    tri_pixel(r, s, xx, y, cvg, offx, offy, lcg_jump(uint(r.p[kNoiseAt]), at + before));
+                    tri_pixel(r.state, r, s, xx, y, cvg, offx, offy, lcg_jump(uint(r.p[kNoiseAt]), at + before));
                     mylast = xx;
                     myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
                 }
@@ -602,7 +977,7 @@ void main() {
                 }
                 if (pix12) {
                     // Sem ruido no resultado: o estado do gerador nao importa.
-                    tri_pixel(r, s, x, y, cvg, offx, offy, 0u);
+                    tri_pixel(r.state, r, s, x, y, cvg, offx, offy, 0u);
                     mylast = x;
                     myraw = ivec4(g_raw[0], g_raw[1], g_raw[2], g_raw[3]);
                     continue;

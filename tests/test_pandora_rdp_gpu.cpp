@@ -57,6 +57,18 @@ std::vector<uint64_t> make_list(Rng& rng) {
                     (rng.next() & 0x3FFFFFull));
         c.push_back(op(0x33) | uint64_t(rng.below(512)) << 12 | 0x800);
     }
+    // Tiles: formato, mascaras e tamanho de varios dos 8 (mipmap e detail
+    // escolhem tiles vizinhos do da primitiva).
+    if (rng.chance(60)) {
+        const int n = 1 + int(rng.below(8));
+        for (int i = 0; i < n; ++i) {
+            const uint64_t t = rng.below(8);
+            c.push_back(op(0x35) | uint64_t(rng.below(5)) << 53 | uint64_t(rng.below(4)) << 51 | uint64_t(rng.below(16)) << 41 |
+                        uint64_t(rng.below(512)) << 32 | t << 24 | (rng.next() & 0xFFFFFFull));
+            c.push_back(op(0x32) | uint64_t(rng.below(256)) << 44 | uint64_t(rng.below(256)) << 32 | t << 24 |
+                        uint64_t(rng.below(1024)) << 12 | rng.below(1024));
+        }
+    }
     const int prims = 1 + int(rng.below(12));
     for (int p = 0; p < prims; ++p) {
         // Modos: 1 e 2 ciclos na maior parte, as vezes copia e preenchimento.
@@ -88,7 +100,7 @@ std::vector<uint64_t> make_list(Rng& rng) {
             const int32_t yl = ym + int32_t(rng.below(120 * 4));
             auto xv = [&] { return int32_t((rng.below(width + 40) - 20) << 16) | int32_t(rng.below(65536)); };
             auto dxv = [&] { return int32_t(rng.below(8 << 16)) - (4 << 16); };
-            c.push_back(op(o) | uint64_t(rng.below(2)) << 55 | uint64_t(rng.below(8)) << 48 | uint64_t(uint32_t(yl) & 0x3FFF) << 32 |
+            c.push_back(op(o) | uint64_t(rng.below(2)) << 55 | uint64_t(rng.below(8)) << 51 | uint64_t(rng.below(8)) << 48 | uint64_t(uint32_t(yl) & 0x3FFF) << 32 |
                         uint64_t(uint32_t(ym) & 0x3FFF) << 16 | (uint32_t(yh) & 0x3FFF));
             for (int e = 0; e < 3; ++e) c.push_back(uint64_t(uint32_t(xv())) << 32 | uint32_t(dxv()));
             if (shade) {
@@ -107,8 +119,24 @@ std::vector<uint64_t> make_list(Rng& rng) {
                 c.push_back(rng.next());
                 c.push_back(rng.next());
             }
-            if (tex)
+            if (tex && rng.chance(50)) {
                 for (int i = 0; i < 8; ++i) c.push_back(rng.next());
+            } else if (tex) {
+                // Coeficientes moderados (s, t e w inteiros pequenos, w
+                // positivo, derivadas pequenas), para o LOD nao saturar.
+                auto q = [](int32_t a, int32_t b, int32_t cc) {
+                    return uint64_t(uint16_t(a)) << 48 | uint64_t(uint16_t(b)) << 32 | uint64_t(uint16_t(cc)) << 16;
+                };
+                auto sm = [&](int32_t r) { return int32_t(rng.below(uint32_t(2 * r + 1))) - r; };
+                c.push_back(q(sm(512), sm(512), 0x100 + int32_t(rng.below(0x7000))));
+                c.push_back(q(sm(16), sm(16), sm(64)));
+                c.push_back(rng.next());
+                c.push_back(rng.next());
+                c.push_back(q(sm(16), sm(16), sm(64)));
+                c.push_back(q(sm(16), sm(16), sm(64)));
+                c.push_back(rng.next());
+                c.push_back(rng.next());
+            }
             if (zb) {
                 c.push_back(uint64_t(rng.next() & 0x7FFFFFFF) << 32 | (uint32_t(rng.next()) & 0x0003FFFF));
                 c.push_back(uint64_t(uint32_t(rng.next()) & 0x0003FFFF) << 32 | (uint32_t(rng.next()) & 0x0003FFFF));

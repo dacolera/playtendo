@@ -90,6 +90,19 @@ Desempenho nesta etapa: com --rdp-gpu os jogos ficam de 4% a 17% mais lentos,
 porque as primitivas com textura ainda rodam no software e cada uma espera a
 GPU. A etapa 4 (textura) e a 5 (lotes) resolvem isso.
 
+Etapa 4: textura em 1 e 2 ciclos (formatos, TLUT, filtro de tres pontos,
+mid texel, conversor e YUV, LOD com mipmap, detail e sharpen). O registro de
+estado leva os 8 tiles, K0 a K3 e os parametros de LOD; o item do triangulo
+leva s, t e w no primeiro x e, para o LOD de 1 ciclo, o inicio da span da
+linha seguinte. O teste diferencial ganhou tiles com tamanho, nivel maximo e
+coeficientes de textura moderados (os aleatorios saturavam o LOD); pegou as 8
+mutacoes de textura tentadas.
+
+Desempenho depois da etapa 4: com --rdp-gpu ficou de 18% a 130% mais lento,
+com ate 67 envios por quadro, porque toda carga da TMEM espera a GPU. A etapa
+5 troca isso por versoes da TMEM e so espera quando a carga le memoria que a
+GPU ainda vai escrever.
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os
