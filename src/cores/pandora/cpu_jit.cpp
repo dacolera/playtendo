@@ -269,6 +269,12 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             e.cmp8_mi_imm(R8, RDX, 0);
         }
     };
+    // Com cache, o acerto le e escreve so a linha (CpuState::ddata), como no
+    // interpretador (Cpu::dcache_access): a RDRAM nao muda nem e lida, entao
+    // as marcas do RDP e a das linhas de codigo so importam sem cache. A
+    // linha que enche ou volta para a RDRAM ja vai pelo caminho lento. O
+    // vetor de marcas do RDP tem 128 KB e errava o cache do host a cada
+    // acesso.
     auto dcheck = [&](Label& slow, bool write) {
         Label uncached;
         e.mov_r_r(RDX, RAX);
@@ -291,6 +297,21 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_imm(AND, RCX, 0x1FFF);
         e.jmp(done);
         e.bind(uncached);
+        if (write) {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, kLineShift);
+            mark_check(code_line_);
+            e.jcc(NE, slow);
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            mark_check(cpu_.rdp_st_);
+            e.jcc(NE, slow);
+        } else {
+            e.mov_r_r(RDX, RCX);
+            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
+            mark_check(cpu_.rdp_ld_);
+            e.jcc(NE, slow);
+        }
         e.mov_r64_r64(R9, R13);
         e.bind(done);
     };
@@ -321,14 +342,6 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_imm(CMP, RCX, ram_size - size);
         e.jcc(A, slow);
         if (is_store) {
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, kLineShift);
-            mark_check(code_line_);
-            e.jcc(NE, slow);
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            mark_check(cpu_.rdp_st_);
-            e.jcc(NE, slow);
             dcheck(slow, true);
             e.mov_r64_r64(RAX, R10);
             switch (size) {
@@ -338,10 +351,6 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
             }
         } else {
-            e.mov_r_r(RDX, RCX);
-            e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
-            mark_check(cpu_.rdp_ld_);
-            e.jcc(NE, slow);
             dcheck(slow, false);
             switch (kind) {
             case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
