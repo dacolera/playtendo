@@ -190,6 +190,9 @@ public:
     void swap16_x(int x, int tmp) { movdqa_x_x(tmp, x); psllw_x(x, 8); psrlw_x(tmp, 8); por_x_x(x, tmp); }
     // op: 0x58 add, 0x59 mul, 0x5C sub, 0x5E div
     void sse_ss(uint8_t op, int dst, int src) { byte(0xF3); rex(false, dst, 0, src); byte(0x0F); byte(op); modrm_rr(dst, src); }
+    void sse_sd(uint8_t op, int dst, int src) { byte(0xF2); rex(false, dst, 0, src); byte(0x0F); byte(op); modrm_rr(dst, src); }
+    void cvtss2sd_x_x(int dst, int src) { sse_ss(0x5A, dst, src); }
+    void ucomisd_x_x(int a, int b) { byte(0x66); rex(false, a, 0, b); byte(0x0F); byte(0x2E); modrm_rr(a, b); }
 
     // Chamada rel32 para um endereco do mesmo buffer executavel.
     void call_to(const void* target) {
