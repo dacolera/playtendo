@@ -167,6 +167,7 @@ private:
         bool tex_conv;  // filtro de textura com o conversor (sample_conv)
         bool aa, cvg_x_alpha, alpha_cvg_sel, alpha_cmp, alpha_rand, z_prim, zcmp, zupd, image_read, color_on_cvg, force;
         uint8_t zmode, cvg_dest, dither, alpha_dither;
+        uint8_t ci_size;  // tamanho do pixel da imagem de cor (0 a 3: 4, 8, 16 e 32 bits)
     };
     PixMode mode_{};
 

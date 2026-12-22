@@ -1021,6 +1021,7 @@ void Rdp::prepare_plan() {
     m.fog = unpack(s.fog_color);
     m.ci_addr = s.ci_addr;
     m.ci_width = s.ci_width;
+    m.ci_size = uint8_t(s.ci_size);
     m.zi_addr = s.zi_addr;
     m.prim_z = (s.prim_z & 0x7FFF) << 3;
     m.prim_dz = s.prim_dz & 0xFFFF;
@@ -1212,15 +1213,21 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         if (alpha < thr) return;
     }
 
-    // Leitura do framebuffer.
+    // Leitura do framebuffer. Imagens de 4 e 8 bits tem 1 byte por pixel:
+    // em 8 bits o byte e o cinza da cor da memoria, em 4 bits a cor e zero;
+    // as duas sem cobertura guardada (7) e com alfa 0xE0.
     constexpr uint32_t bpp = Bpp32 ? 4 : 2;
-    const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * bpp;
+    const bool small = !Bpp32 && md.ci_size <= 1;
+    const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * (small ? 1 : bpp);
     Color mem{0, 0, 0, 0};
     uint32_t mem_cvg = 7;
     if constexpr (bpp == 4) {
         const uint32_t v = rd32(ca);
         mem = unpack(v);
         mem_cvg = (v >> 5) & 7;
+    } else if (small) {
+        const int32_t v = md.ci_size == 1 ? int32_t(rd8(ca)) : 0;
+        mem = {v, v, v, 0xE0};
     } else {
         const uint32_t v = rd16(ca);
         const uint32_t r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
@@ -1313,8 +1320,14 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     if constexpr (bpp == 4) {
         wr32(ca, (uint32_t(r) << 24) | (uint32_t(g) << 16) | (uint32_t(b) << 8) | (new_cvg << 5));
     } else {
-        wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
-        hid_wr(ca, new_cvg);
+        if (!small) {
+            wr16(ca, uint16_t(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (new_cvg >> 2)));
+            hid_wr(ca, new_cvg);
+        } else {
+            // 8 bits: o byte par recebe o vermelho e o impar o verde; 4 bits
+            // grava zero. Os bits ocultos ficam como no preenchimento e na copia.
+            wr8(ca, md.ci_size == 1 ? uint8_t((ca & 1) ? g : r) : 0);
+        }
     }
     if (zupd) {
         wr16(za, uint16_t((z_compress(z) << 2) | (dzc >> 2)));
@@ -1332,7 +1345,7 @@ bool Rdp::pixel_survives(int x, int y, uint32_t pz, int32_t dzpix, uint32_t cvg)
     const bool b32 = s.ci_size == 3;
     const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * (b32 ? 4 : 2);
     uint32_t mem_cvg = 7;
-    if (md.image_read) mem_cvg = b32 ? (rd32(ca) >> 5) & 7 : ((rd16(ca) & 1) << 2) | hid_rd(ca);
+    if (md.image_read && s.ci_size >= 2) mem_cvg = b32 ? (rd32(ca) >> 5) & 7 : ((rd16(ca) & 1) << 2) | hid_rd(ca);
     const uint32_t z = md.z_prim ? md.prim_z : pz;
     const uint32_t za = md.zi_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * 2;
     const int32_t dz = md.z_prim ? int32_t(md.prim_dz) : std::max<int32_t>(dzpix, 1);
@@ -2184,6 +2197,10 @@ bool Rdp::parallel_ok(int y0, int y1) const {
 // Linhas y0 a y1 independentes entre si fora o gerador de ruido: combiner sem
 // a entrada COMBINED no primeiro ciclo e imagens de cor e Z sem sobreposicao.
 bool Rdp::parallel_rows_ok(int y0, int y1) const {
+    // Imagem de cor de 4 ou 8 bits (desenho em textura): rara, fica no
+    // caminho serial, que e o unico que grava 1 byte por pixel nos ciclos
+    // 1 e 2 (a GPU tambem nao a recebe, ver gpu_pixel_ok).
+    if (s.ci_size <= 1) return false;
     const uint64_t om = s.other_modes;
     const bool two = ((om >> 52) & 3) == 1;
     const int cyc = two ? 0 : 1;
@@ -2493,10 +2510,8 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         y1 = std::min<int64_t>(y1, int64_t((p.sc_yl + 3) >> 2) - 1);
         if (y1 < y0) break;
         const uint64_t w = p.ci_width;
-        // Em 1 e 2 ciclos a imagem de cor abaixo de 32 bits e acessada com 16;
-        // em 4 e 8 bits copia e preenchimento usam 1 byte por pixel, entao a
-        // faixa comeca na linha y0 com 1 byte e termina na y1 com 2.
-        const uint64_t bpp = p.ci_size == 3 ? 4 : 2, blo = p.ci_size <= 1 ? 1 : bpp;
+        // 4 e 8 bits usam 1 byte por pixel em todos os modos.
+        const uint64_t bpp = p.ci_size == 3 ? 4 : p.ci_size == 2 ? 2 : 1, blo = bpp;
         auto put = [&](uint64_t base, uint64_t b0, uint64_t b, uint64_t (&range)[2]) {
             const uint64_t lo = base + uint64_t(y0) * w * b0, hi = base + uint64_t(y1 + 1) * w * b;
             if (lo >= range[0] && hi <= range[1]) {
