@@ -11,6 +11,8 @@
 #define REPS 3
 
 static uint32_t nseg, nlists, total, cmd_at, ci_addr, ci_size, ci_width, zi_addr, nsync;
+// Fim (em palavras) de cada trecho terminado por SYNC_FULL.
+static uint32_t cut[64];
 
 static uint32_t rd32(FILE *f) {
     uint8_t b[4];
@@ -65,7 +67,7 @@ static const char *load(const char *name) {
     nsync = 0;
     for (uint32_t i = 0; i < total;) {
         const uint32_t op = (uint32_t)(w[i] >> 56) & 0x3F;
-        if (op == 0x29) ++nsync;
+        if (op == 0x29 && nsync < 64) cut[nsync++] = i + 1;
         if (op == 0x3F) {
             ci_addr = (uint32_t)w[i] & 0xFFFFFF;
             ci_size = (uint32_t)(w[i] >> 51) & 3;
@@ -100,21 +102,21 @@ static meas_t run(void) {
     HW_MI_MODE = 0x800;
     DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
     const uint32_t c0 = C0_COUNT();
-    DPC[0] = cmd_at;
-    DPC[1] = cmd_at + total * 8;
-    // Um quadro pode ter varios SYNC_FULL: espera a interrupcao de cada um.
-    uint32_t t = 0;
-    // Duas interrupcoes proximas viram uma: tambem para quando o RDP chega
-    // ao fim da lista e fica parado.
-    const uint32_t end = cmd_at + total * 8;
-    for (uint32_t k = 0; k < nsync && !t;) {
-        if (HW_MI_INTR & 0x20) {
-            HW_MI_MODE = 0x800;
-            ++k;
-            continue;
-        }
-        if ((DPC[2] & 0xFFFFFF) == end && !(DPC[3] & (0x20 | 0x40 | 0x100 | 0x200 | 0x400))) break;
-        if (C0_COUNT() - c0 > 46875000) t = ~0u;  // 1 s
+    // Como o jogo: cada trecho terminado por SYNC_FULL e uma submissao
+    // propria. No console o RDP nao segue no mesmo buffer depois de um
+    // SYNC_FULL (fica ocupado esperando uma escrita nova em DP_END).
+    uint32_t t = 0, from = 0;
+    for (uint32_t k = 0; k < nsync && !t; ++k) {
+        const uint32_t to = cut[k];
+        DPC[0] = cmd_at + from * 8;
+        DPC[1] = cmd_at + to * 8;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 46875000) {  // 1 s
+                t = ~0u;
+                break;
+            }
+        HW_MI_MODE = 0x800;
+        from = to;
     }
     m.cpu = C0_COUNT() - c0;
     m.clock = DPC[4] & 0xFFFFFF;
