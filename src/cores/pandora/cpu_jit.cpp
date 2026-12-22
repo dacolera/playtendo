@@ -28,6 +28,9 @@ constexpr int32_t kLo = int32_t(offsetof(CpuState, lo));
 constexpr int32_t kPc = int32_t(offsetof(CpuState, pc));
 constexpr int32_t kNpc = int32_t(offsetof(CpuState, npc));
 constexpr int32_t kStatus = int32_t(offsetof(CpuState, status));
+constexpr int32_t kCause = int32_t(offsetof(CpuState, cause));
+constexpr int32_t kEpc = int32_t(offsetof(CpuState, epc));
+constexpr int32_t kLatch = int32_t(offsetof(CpuState, latch));
 constexpr int32_t fpr_off(int r) { return int32_t(offsetof(CpuState, fpr) + 8 * size_t(r)); }
 constexpr uint32_t kCu1 = 0x20000000, kFr = 0x04000000;
 constexpr int32_t kInstrs = int32_t(offsetof(CpuJitCtx, instrs));
@@ -710,7 +713,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
 
     // Tamanho do bloco: para antes do que nao pode ser compilado.
     uint32_t len = 0;
-    bool branch_end = false, cop0_block = false;
+    bool branch_end = false, cop0_block = false, eret_end = false;
     // Linha valida do cache de instrucoes com conteudo diferente da RDRAM (a
     // RDRAM mudou e o cache nao foi invalidado): a CPU executa o que esta no
     // cache, e isso fica com o interpretador.
@@ -725,6 +728,14 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         if (is_cop0(op) && cop0_inline(op)) {
             ++len;
             continue;
+        }
+        if (op == 0x42000018u) {
+            // ERET fecha o bloco (o pc muda) e nao le Count nem Random: nao
+            // precisa de entrada propria. Se ele libera uma interrupcao, a
+            // volta ao Cpu::run logo depois a toma, como antes.
+            ++len;
+            eret_end = true;
+            break;
         }
         if (is_cop0(op)) {
             // COP0 so no comeco do bloco: Count e Random ficam em dia.
@@ -863,6 +874,63 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.alu_r_r(SUB, RBP, RAX);
         e.cmp8_m_imm(R15, kExit, 0);
         e.jcc(NE, after[i]);
+    };
+    // MFC0 e MTC0 de Status e EPC sem o interpretador: as secoes criticas do
+    // sistema (liga e desliga IE) e as trocas de thread os usam milhares de
+    // vezes por quadro. Mesmo efeito de Cpu::cop0_read, Cpu::cop0_write e
+    // das saidas de exec_cop0; no bloco o modo e sempre kernel (o COP0 e
+    // utilizavel) e essas leituras e escritas nao custam ciclos extras.
+    auto cop0_native = [&](uint32_t op, uint32_t i, uint64_t pc) {
+        const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
+        if ((rs != 0 && rs != 4) || (rd != 12 && rd != 14)) return false;
+        if (rs == 0) {  // MFC0: sext32 do registro
+            if (rt == 0) return true;
+            e.mov_r_m(RAX, RBX, rd == 12 ? kStatus : kEpc);
+            e.movsxd(RAX, RAX);
+            e.mov64_m_r(RBX, gpr_off(int(rt)), RAX);
+            return true;
+        }
+        // MTC0: o valor estendido vai para o latch.
+        ld32(RAX, int(rt));
+        e.movsxd(RAX, RAX);
+        e.mov64_m_r(RBX, kLatch, RAX);
+        if (rd == 14) {
+            e.mov64_m_r(RBX, kEpc, RAX);
+            return true;
+        }
+        e.alu_r_imm(AND, RAX, 0xFF57FFFF);
+        e.mov_r_m(RCX, RBX, kStatus);
+        e.mov_m_r(RBX, kStatus, RAX);
+        // Status mudou fora de IE e da mascara: a entrada termina.
+        Label no_mode, no_irq;
+        e.alu_r_r(XOR, RCX, RAX);
+        e.alu_r_imm(AND, RCX, ~0xFF01u);
+        e.jcc(E, no_mode);
+        e.mov_m8_imm(R15, kExit, 1);
+        e.bind(no_mode);
+        // Interrupcao pronta (IE sem EXL e ERL, pedido na mascara): idem.
+        e.mov_r_r(RCX, RAX);
+        e.alu_r_imm(AND, RCX, 7);
+        e.alu_r_imm(CMP, RCX, 1);
+        e.jcc(NE, no_irq);
+        e.alu_r_m(AND, RAX, RBX, kCause);
+        e.alu_r_imm(AND, RAX, 0xFF00);
+        e.jcc(E, no_irq);
+        e.mov_m8_imm(R15, kExit, 1);
+        e.bind(no_irq);
+        // Saida depois da instrucao: pc e npc como o interpretador deixaria.
+        Label& out = cold_label();
+        e.cmp8_m_imm(R15, kExit, 0);
+        e.jcc(NE, out);
+        deferred.push_back([&e, &after, o = &out, pc, i] {
+            e.bind(*o);
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(pc + 4)));
+            e.mov64_m_r(RBX, kPc, RAX);
+            e.mov64_r_imm32(RAX, int32_t(uint32_t(pc + 8)));
+            e.mov64_m_r(RBX, kNpc, RAX);
+            e.jmp(after[i]);
+        });
+        return true;
     };
     branch_alone = [&](uint32_t op, uint32_t i, uint64_t pc) {
         helper(op, i, pc, false);
@@ -1336,13 +1404,15 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.jcc(LE, before[i]);
         }
         if (icached && i && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, br, op, i);
-        if (cop0_block) {
+        if (cop0_block || (eret_end && i + 1 == len)) {
             helper(op, i, pc, false);
             e.jmp(after[i]);  // o pc pode ter mudado (ERET)
             break;
         }
         if (!br) {
-            if (is_cop0(op)) helper_cop0(op, i, pc);
+            if (is_cop0(op)) {
+                if (!cop0_native(op, i, pc)) helper_cop0(op, i, pc);
+            }
             else plain(op, i, pc, false);
             continue;
         }
