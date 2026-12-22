@@ -2,8 +2,10 @@
 // comandos aleatorias, com modos, combiner e primitivas sorteados, rodam nos
 // dois e a RDRAM, os bits ocultos, o gerador de ruido e o COMBINED tem de
 // sair iguais depois de cada lista. Sem GPU com Vulkan o teste e pulado (77).
+// Com "threads" o outro lado e o RDP em software com threads auxiliares (os
+// caminhos paralelos dos triangulos e retangulos), sem GPU.
 //
-// Uso: test_pandora_rdp_gpu [listas] [semente]
+// Uso: test_pandora_rdp_gpu [threads] [listas] [semente]
 #include "cores/pandora/page_alloc.hpp"
 #include "cores/pandora/pandora_core.hpp"
 #include "cores/pandora/rdp.hpp"
@@ -195,6 +197,11 @@ struct Side {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool threads = argc > 1 && std::strcmp(argv[1], "threads") == 0;
+    if (threads) {
+        --argc;
+        ++argv;
+    }
     const int lists = argc > 1 ? std::atoi(argv[1]) : 3000;
     const uint64_t seed = argc > 2 ? std::strtoull(argv[2], nullptr, 0) : 0x5EED1234ull;
     auto sw = std::make_unique<Side>();
@@ -204,11 +211,14 @@ int main(int argc, char** argv) {
         sd->rdp.bind(sd->mem.data(), kRdramSize, sd->dmem, PageAlloc<uint8_t>::capacity_bytes(kRdramSize));
     }
     std::string info;
-    if (!gpu->rdp.set_gpu(true, &info)) {
+    if (threads) {
+        gpu->rdp.set_threads(5);
+    } else if (!gpu->rdp.set_gpu(true, &info)) {
         std::printf("sem GPU (%s): pulado\n", info.c_str());
         return 77;
+    } else {
+        std::printf("GPU: %s\n", info.c_str());
     }
-    std::printf("GPU: %s\n", info.c_str());
     Rng init{seed ^ 0x9E3779B97F4A7C15ull};
     for (uint32_t i = 0; i < kRdramSize; ++i) sw->mem[i] = gpu->mem[i] = uint8_t(init.next());
 
@@ -234,6 +244,10 @@ int main(int argc, char** argv) {
             }
             return 1;
         }
+    }
+    if (threads) {
+        std::printf("%d listas iguais com %u threads auxiliares\n", lists, gpu->rdp.threads());
+        return 0;
     }
     const RdpGpu* g = gpu->rdp.gpu();
     std::printf("%d listas iguais; itens na GPU %llu em %llu envios\n", lists, (unsigned long long)g->items_total(),

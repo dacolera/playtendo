@@ -193,6 +193,7 @@ if(PLAYTENDO_BUILD_TESTS AND NOT PLAYTENDO_TARGET_PS5)
   target_link_libraries(test_pandora_rdp_gpu PRIVATE playtendo_pandora)
   add_test(NAME pandora_rdp_gpu COMMAND test_pandora_rdp_gpu)
   set_tests_properties(pandora_rdp_gpu PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME pandora_rdp_threads COMMAND test_pandora_rdp_gpu threads)
   set_tests_properties(pandora_testroms PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(test_atlas_cputest tests/test_atlas_cputest.cpp)
