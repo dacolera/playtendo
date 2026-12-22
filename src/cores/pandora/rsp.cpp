@@ -834,6 +834,13 @@ inline void add48(__m128i& h, __m128i& m, __m128i& l, __m128i h2, __m128i m2, __
     l = nl;
 }
 
+// acc (h:m:l) += (h2:m2:0): a parte baixa nao muda nem gera vai-um.
+inline void add48_hm(__m128i& h, __m128i& m, __m128i h2, __m128i m2) {
+    const __m128i m1 = _mm_add_epi16(m, m2);
+    h = _mm_sub_epi16(_mm_add_epi16(h, h2), ltu(m1, m));
+    m = m1;
+}
+
 // Saidas a partir de (h:m) = acc >> 16 como inteiro de 32 bits.
 inline __m128i sat_signed_v(__m128i h, __m128i m) {
     return _mm_packs_epi32(_mm_unpacklo_epi16(m, h), _mm_unpackhi_epi16(m, h));
@@ -925,7 +932,7 @@ void Rsp::vector_op_fn(uint32_t op) {
             m = lo;
             l = zero;
         } else {
-            add48(h, m, l, hi, lo, zero);
+            add48_hm(h, m, hi, lo);
         }
         out = sat_signed_v(h, m);
         break;

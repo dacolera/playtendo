@@ -1,5 +1,6 @@
 // Fuzzing da unidade vetorial do RSP: o caminho SIMD tem que bater bit a bit
 // com a implementacao escalar de referencia em operacoes e estados aleatorios.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -85,14 +86,17 @@ int main() {
     long jit_fails = 0, jit_runs = 0;
     const long kProgs = 20000;
     for (long it = 0; it < kProgs; ++it) {
-        uint32_t prog[33];
+        uint32_t prog[34];
         for (int k = 0; k < 32; ++k) {
             const uint64_t r = next();
             if ((r & 7) == 0) prog[k] = 0x24000000u | (uint32_t(r >> 8) & 0x03FFFFFFu & ~(31u << 16)) | ((1u + uint32_t(r >> 40) % 31) << 16);
             else prog[k] = 0x4A000000u | (uint32_t(r >> 8) & 0x01FFFFFFu);
         }
-        prog[32] = 0x0000000Du;  // BREAK
-        for (int k = 0; k < 33; ++k) {
+        // Metade termina em BREAK; a outra volta ao comeco (J 0 e NOP), e o
+        // bloco encadeia nele mesmo.
+        prog[32] = (it & 2) ? 0x08000000u : 0x0000000Du;
+        prog[33] = 0;
+        for (int k = 0; k < 34; ++k) {
             const uint32_t w = prog[k];
             const uint8_t be[4] = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w)};
             std::memcpy(bus_a.mem + 0x1000 + 4 * k, be, 4);
@@ -106,8 +110,11 @@ int main() {
         a.set_pc(0);
         b.s = a.s;
         uint32_t ca = 0;
-        for (int guard = 0; guard < 64 && a.s.pc < 33 * 4 && ca < 200; ++guard) {
-            const uint32_t c = a.run_jit(200 - ca);
+        for (int guard = 0; guard < 256 && a.s.pc < 34 * 4 && ca < 200; ++guard) {
+            // Limites curtos as vezes: o bloco sai no meio (acumulador nos
+            // registros do recompilador tem que voltar para a memoria).
+            const uint32_t lim = (it & 1) ? 1 + uint32_t(next() % 12) : 200 - ca;
+            const uint32_t c = a.run_jit(std::min(lim, 200 - ca));
             if (!c) {
                 ca += a.step();
                 continue;

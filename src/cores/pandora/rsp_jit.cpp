@@ -105,10 +105,10 @@ uint32_t RspJit::imem_word(uint32_t pc) const {
 bool RspJit::matches(const Block& b) const { return b.entry == rsp_.s.pipe && words_match(b); }
 
 bool RspJit::words_match(const Block& b) const {
-    const uint32_t n = b.len ? b.len : 1;
-    for (uint32_t i = 0; i < n + 2 && b.pc + 4 * i < 0x1000; ++i)
-        if (words_[b.words_at + i] != imem_word(b.pc + 4 * i)) return false;
-    return true;
+    // Bytes crus da IMEM (a mesma ordem guardada na compilacao), sem passar
+    // do fim dela.
+    const uint32_t n = std::min((b.len ? b.len : 1) + 2, (0x1000 - b.pc) / 4);
+    return std::memcmp(&words_[b.words_at], rsp_.mem_ + 0x1000 + b.pc, 4 * size_t(n)) == 0;
 }
 
 RspJit::Block* RspJit::lookup(uint32_t pc) {
@@ -203,7 +203,11 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     blk->len = len;
     blk->words_at = uint32_t(words_.size());
     const uint32_t n = len ? len : 1;
-    for (uint32_t i = 0; i < n + 2; ++i) words_.push_back(start + 4 * i < 0x1000 ? imem_word(start + 4 * i) : 0);
+    for (uint32_t i = 0; i < n + 2; ++i) {
+        uint32_t w = 0;  // bytes crus da IMEM, como words_match compara
+        if (start + 4 * i < 0x1000) std::memcpy(&w, rsp_.mem_ + 0x1000 + start + 4 * i, 4);
+        words_.push_back(w);
+    }
     max_span_ = std::max(max_span_, 4 * n + 8);
 
     if (len == 0) {

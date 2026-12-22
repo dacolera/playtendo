@@ -41,7 +41,7 @@ private:
         BlockFn fn = nullptr;      // nullptr: o ponto e interpretado
         const uint8_t* body = nullptr;  // entrada depois do prologo, para o encadeamento
         uint32_t pc = 0, len = 0;  // len em instrucoes (inclui o delay slot)
-        uint32_t words_at = 0;     // indice em words_ das palavras usadas na compilacao
+        uint32_t words_at = 0;     // indice em words_ das palavras usadas na compilacao (bytes crus)
     };
 
     Block* lookup(uint32_t pc);
