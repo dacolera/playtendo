@@ -184,8 +184,11 @@ int main(int argc, char** argv) {
     const uint32_t dev = sdl.SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (dev) sdl.SDL_PauseAudioDevice(dev, 0);
     else std::fprintf(stderr, "sem audio: %s\n", sdl.SDL_GetError());
-    // Fila de som maxima, em segundos: o que segura a emulacao no ritmo.
-    constexpr double kAudioLatency = 0.064;
+    // Fila de som maxima, em segundos: o que segura a emulacao no ritmo. Em
+    // regime a fila fica com ~40 ms no ponto mais baixo: cobre trechos com
+    // dezenas de quadros pesados seguidos (demo do Indiana Jones no Steam
+    // Deck, 13 a 16 ms por quadro), em que 26 ms de folga chegavam perto do fim.
+    constexpr double kAudioLatency = 0.078;
     constexpr double kBytesPerSec = 48000.0 * 4;
     auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     // PANDORA_STATS=1: a cada 300 quadros, tempos medios e fila de audio.
