@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "cores/pandora/rdp_timing.hpp"
 #include "cores/pandora/page_alloc.hpp"
 #include "cores/pandora/rdp_gpu.hpp"
 #include "cores/pandora/worker_pool.hpp"
@@ -91,7 +92,7 @@ public:
     void load_hidden(const uint8_t* src) {
         for (size_t i = 0; i < hidden_.size(); ++i) hidden_[i] = (src[i >> 2] >> ((i & 3) * 2)) & 3;
     }
-    void power_on() { sync(); s = RdpState{}; refresh_pre(); }
+    void power_on() { sync(); s = RdpState{}; refresh_pre(); timing_.reset(); t_cost_ = 0; t_syncs_.clear(); t_prog_.clear(); }
     // Escrita de DP_START/DP_END; devolve true se um SYNC_FULL pediu interrupcao.
     void write_start(DpRegs& r, uint32_t v);
     bool write_end(DpRegs& r, uint32_t v);
@@ -126,7 +127,20 @@ public:
     // se tambem escreve, espera ainda o ultimo que escreve.
     void sync_store(uint32_t block);
     // Depois de trocar s por fora (savestate): o acompanhamento recomeca dele.
-    void state_changed() { sync(); refresh_pre(); }
+    void state_changed() { sync(); refresh_pre(); timing_.sync_from(s); }
+    // Tempo do hardware dos comandos lidos desde a ultima chamada (RdpTiming):
+    // devolve os ciclos do RDP de todos e passa o fim de cada SYNC_FULL e o
+    // fim de cada comando com o DP_CURRENT depois dele, em ciclos desde o
+    // comeco do lote. Os vetores sao trocados (sem copia).
+    uint64_t take_timing(std::vector<uint64_t>& syncs, std::vector<std::pair<uint64_t, uint32_t>>& prog) {
+        const uint64_t c = t_cost_;
+        t_cost_ = 0;
+        syncs.clear();
+        prog.clear();
+        syncs.swap(t_syncs_);
+        prog.swap(t_prog_);
+        return c;
+    }
     ~Rdp();
     // Roda fn(y) para y de 0 a rows - 1 nas threads do RDP (linhas
     // independentes entre si; a ordem nao pode importar). Nao espera o RDP
@@ -239,6 +253,10 @@ private:
     std::vector<uint32_t> rect_at_;  // passos do gerador antes de cada linha de um retangulo
 
     // Modo assincrono.
+    RdpTiming timing_;  // na thread principal, na ordem dos comandos lidos
+    uint64_t t_cost_ = 0;
+    std::vector<uint64_t> t_syncs_;
+    std::vector<std::pair<uint64_t, uint32_t>> t_prog_;
     struct Pre {  // estado que a thread principal acompanha para as marcas
         uint32_t ti_size = 0, ti_width = 1, ti_addr = 0;
         uint32_t ci_size = 0, ci_width = 1, ci_addr = 0, zi_addr = 0;
