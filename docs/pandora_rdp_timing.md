@@ -6,7 +6,7 @@ carregamento da abertura do jogo novo, mede quantos retracos do VI passaram
 desde o quadro anterior e divide por esse numero. Com o RDP instantaneo o
 quadro acaba antes do retraco seguinte, a conta da 0/0 com a excecao de
 operacao invalida ligada e a thread principal morre (tela preta com audio). O
-ares trava no mesmo ponto; o console nao.
+ares trava no mesmo ponto.
 
 `RdpTiming` (src/cores/pandora/rdp_timing.cpp) calcula, na thread principal e
 na ordem dos comandos, quantos ciclos do RDP (62,5 MHz) cada comando ocupa. O
@@ -15,53 +15,98 @@ core usa isso para:
 - atrasar a interrupcao do DP de cada SYNC_FULL ate o desenho chegar nele;
 - mostrar no DPC_STATUS o pipe e o buffer de comandos ocupados (e o START
   pendente enquanto a lista anterior nao acaba);
-- contar DPC_BUFBUSY e DPC_PIPEBUSY;
-- avancar o DPC_CURRENT comando a comando.
+- contar DPC_BUFBUSY e DPC_PIPEBUSY (leem 0 antes do primeiro clear, como na
+  captura de console do RDPTest).
 
-Listas novas entram na fila depois do que o RDP ainda estiver desenhando.
+Listas novas entram na fila depois do que o RDP ainda estiver desenhando; com o
+RDP parado, a lista leva 54 ciclos para comecar.
+
+## Medida no console
+
+A ROM `tools/hwtest/rdptime` (libdragon) monta 52 listas de comandos a mao,
+roda cada uma 3 vezes e le os contadores do DPC. O resultado de um N64 NTSC
+(4 MB, EverDrive) esta em `tools/hwtest/rdptime/console.csv`. A ROM tambem
+deixa o CSV na RAM; `compare.py` confere o Pandora contra o console:
+
+```
+pandora_run rdptime.z64 --frames 200 --rdram-dump /tmp/rdram.bin
+tools/hwtest/rdptime/compare.py /tmp/rdram.bin
+```
+
+Erro medio atual: 4,2%. Fora da tolerancia (15%) ficam dois casos que o modelo
+nao preve: Z que reprova (o modelo conta a escrita, que o console pula) e
+triangulos de uma linha so (o console os faz quase de graca).
+
+## Quadro real no console
+
+`tools/hwtest/rdpreplay` executa no console as listas de um quadro de jogo
+capturado no Pandora, com as texturas, a imagem e o Z no lugar:
+
+```
+pandora_run JOGO --frames N --rdp-capture Q Q cap.bin     # quadro Q
+tools/hwtest/rdpreplay/mkreplay.py cap.bin filesystem/replay.bin [--ram 8]
+make    # na pasta da ROM, com a libdragon
+```
+
+O pacote tem dados do jogo: fica so na maquina e no cartao do flashcart, nunca
+no repositorio. Os enderecos sao realocados em multiplos de 1 MB (o banco),
+para caber em 4 MB sem mudar quais buffers dividem banco.
+
+Donkey Kong 64, quadro depois do carregamento do jogo novo (219 listas): o
+console leva 917.630 ciclos com o VI ligado (907.390 desligado); o Pandora,
+944.361 (+2,9%).
+
+## DPC_CURRENT
+
+O DPC_CURRENT acompanha a busca dos comandos (DMA para a fila interna do RDP),
+nao a execucao: chega no fim da lista bem antes do desenho acabar (n64brew; a
+captura de console do RDPTest mostra o fim com o fill ainda correndo). A fila
+interna ainda nao e modelada: o DPC_CURRENT chega no fim na hora.
 
 ## Modelo
 
-Pixels em 1 e 2 ciclos custam o maior entre o pipeline (1 ou 2 ciclos por
-pixel) e a memoria. A memoria, com imagem de 16 bits:
+Ciclos do RDP, ajustados as medidas:
+
+| custo | valor |
+|---|---|
+| cada palavra de 64 bits da lista | 2,7 |
+| preparo de primitiva, alem das palavras | 11 |
+| G_PM_1PRIMITIVE | 48 depois da primitiva |
+| SYNC_PIPE, SYNC_TILE, SYNC_LOAD | 50, 33, 25 |
+| linha em fill | 13,3 + 0,2823 por byte escrito |
+| linha em copy | 8 + 0,29 por byte escrito |
+| linha em 1 e 2 ciclos | base + pixels x max(pipeline, memoria) |
+| LOAD_BLOCK | 15 + 0,43 por byte |
+| LOAD_TILE, por linha | 6 + max(0,43 por byte, 20,6) |
+| LOAD_TLUT | 54 + 1 por entrada |
+| linha acima do scissor | 1 (n64brew) |
+
+Linha em 1 e 2 ciclos: o pipeline faz 1 pixel por ciclo (2 ciclos: 1 a cada
+2). A memoria custa por pixel, com cor de 16 bits:
 
 | fluxo | ciclos por pixel |
 |---|---|
-| escrita de cor (sempre) | 1,03 |
-| leitura da imagem (image_read) | +1,10 |
-| leitura do Z (z_compare) | +0,38 |
-| escrita do Z (z_update) | +1,53 |
-| cor e Z no mesmo banco de 1 MB | +0,64 |
+| escrita da cor | 0,92 |
+| leitura da imagem (image_read) | +1,13 |
+| leitura do Z | +1,31 |
+| escrita do Z | +0,61 |
+| cor e Z no mesmo banco de 1 MB | +0,75 |
 
-A soma reproduz as medidas de console listadas abaixo, inclusive a maior
-(4,69 com tudo ligado no mesmo banco) e o empate entre 1 e 2 ciclos com Z.
-Cor de 32 e de 8 bits escala os termos da cor (estimativa).
+Os termos da cor escalam com o tamanho do pixel. A base da linha e 14, mais 12
+com leitura da imagem e 8 com Z; com Z uma linha nunca custa menos de 62
+ciclos, o que domina os triangulos pequenos dos jogos 3D.
 
-| custo | valor | fonte |
-|---|---|---|
-| por linha | 4 (1 ciclo), 6 (2 ciclos) | medido |
-| por primitiva | 12 | medido |
-| G_PM_1PRIMITIVE | 35 depois da primitiva | manual: 30 a 40 |
-| linha acima do scissor | 1 | n64brew |
-| fill | 64 bits por ciclo | manual e n64brew |
-| copy | 4 pixels por ciclo | manual |
-| SYNC_PIPE, SYNC_TILE, SYNC_LOAD | 50, 33, 25 | n64brew |
-| demais comandos de estado | 1 | n64brew |
-| LOAD_BLOCK, LOAD_TILE, LOAD_TLUT | 64 bits por ciclo, 4 por linha, 12 fixos | estimativa |
+## Outras fontes
 
-## Fontes
-
-- Thar0, RDP-Timing-Tests: retangulos de 320x240 em RGBA16, 1000 execucoes no
-  console, contadores PIPEBUSY e BUFBUSY. https://github.com/Thar0/RDP-Timing-Tests
-  (sample_results.txt). Os numeros de pixel, linha e primitiva acima saem
-  dessas medidas, convertidos para ciclos de 62,5 MHz.
-- Nintendo 64 Programming Manual, cap. 12 (taxas de pico por modo e
-  G_PM_1PRIMITIVE).
-- n64brew, Reality Display Processor: Interface, Pipeline e Commands
+- Thar0, RDP-Timing-Tests (https://github.com/Thar0/RDP-Timing-Tests): as
+  mesmas medidas de retangulos de tela cheia, que conferem com as nossas.
+- Nintendo 64 Programming Manual, cap. 12; n64brew, Reality Display Processor
   (contadores, ciclos dos syncs, linhas fora do scissor).
 
 ## A medir
 
-Nao ha medida publica do setup de triangulo, das cargas da TMEM nem do atraso
-entre o ultimo pixel e a interrupcao. Um teste no console com os contadores do
-DPC, no metodo do Thar0, fecharia essas tres estimativas.
+Cor de 8 bits, texturas de 4 e 8 bits, a fila interna de comandos (para o
+DPC_CURRENT) e a disputa da RDRAM com a CPU e o RSP. O quadro do DK64 acima
+ainda termina antes do retraco no Pandora (15,8 ms contra mais de 16,7 no
+console), com o RDP certo: a diferenca esta fora dele, provavelmente nessa
+disputa.

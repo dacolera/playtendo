@@ -173,10 +173,9 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
         s.cmd[s.cmd_len++] = w;
         const uint32_t op = uint32_t(s.cmd[0] >> 56) & 0x3F;
         if (s.cmd_len >= cmd_words(op)) {
-            // Tempo do hardware: fim deste comando e de cada SYNC_FULL, em
-            // ciclos do RDP desde o comeco do lote (take_timing).
+            // Tempo do hardware: fim de cada SYNC_FULL, em ciclos do RDP
+            // desde o comeco do lote (take_timing).
             t_cost_ += timing_.cost(s.cmd, op);
-            t_prog_.push_back({t_cost_, r.current});
             if (op == 0x29) t_syncs_.push_back(t_cost_);
             if (async) {
                 ++cmd_seq_;

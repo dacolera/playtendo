@@ -1,0 +1,6 @@
+# Saidas de compilacao e pacotes de replay (tem dados de jogos: nunca no repositorio).
+build/
+filesystem/
+*.z64
+*.bin
+*.rdram
