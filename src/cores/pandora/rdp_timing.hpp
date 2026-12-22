@@ -18,13 +18,18 @@ public:
     void sync_from(const RdpState& s);
     // Ciclos do RDP que o comando (palavras ja completas) ocupa.
     uint32_t cost(const uint64_t* w, uint32_t op);
+    // Atraso do RDP parado ate o primeiro comando de uma lista.
+    static constexpr uint32_t kStartLatency = 54;
 
 private:
     uint64_t other_modes_ = 0;
     uint32_t ci_size_ = 0, ci_width_ = 1, ci_addr_ = 0, zi_addr_ = 0, ti_size_ = 0, ti_width_ = 1;
     uint32_t sc_xh_ = 0, sc_yh_ = 0, sc_xl_ = 0, sc_yl_ = 0;
-    double pixel_cycles() const;  // ciclos por pixel no modo atual (1 e 2 ciclos)
-    uint32_t line_cycles() const;
+    double frac_ = 0;  // fracao de ciclo que sobra entre comandos
+    // Custo de uma linha de px pixels no modo atual (spans de 1 e 2 ciclos,
+    // fill e copy).
+    double line(double px, bool rect) const;
+    uint32_t whole(double c);
 };
 
 } // namespace playtendo::pandora

@@ -61,16 +61,46 @@ const char* cic_name(playtendo::pandora::Cic c) {
 
 } // namespace
 
+// --rdp-capture DE ATE ARQ: listas de comandos do RDP dos quadros DE a ATE
+// (registro 'L' com o quadro no comeco de cada lista, 'C' com as palavras de
+// cada comando) e, em ARQ.rdram, a RDRAM no comeco da primeira lista.
+struct RdpCapture {
+    std::FILE* f = nullptr;
+    std::string rdram_path;
+    uint64_t frame = 0, from = 0, to = 0;
+    bool snapped = false;
+};
+
+static void rdp_capture_hook(void* ctx, int phase, const uint64_t* cmd, unsigned words, const uint8_t* rdram, const uint8_t*, uint32_t size) {
+    auto& c = *static_cast<RdpCapture*>(ctx);
+    if (c.frame < c.from || c.frame > c.to) return;
+    if (phase == 0) {
+        if (!c.snapped) {
+            c.snapped = true;
+            if (std::FILE* r = std::fopen(c.rdram_path.c_str(), "wb")) {
+                std::fwrite(rdram, 1, size, r);  // ordem do host (palavras de 32 bits)
+                std::fclose(r);
+            }
+        }
+        const uint32_t rec[2] = {'L', uint32_t(c.frame)};
+        std::fwrite(rec, sizeof rec, 1, c.f);
+        return;
+    }
+    const uint32_t rec[2] = {'C', words};
+    std::fwrite(rec, sizeof rec, 1, c.f);
+    std::fwrite(cmd, 8, words, c.f);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ] [--pif ARQ] [--eeprom 0|4|16] [--emux]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s ROM [--frames N] [--png ARQ] [--fb WxH ARQ] [--trace FROM:COUNT] [--rdp-trace] [--no-rsp-jit] [--no-cpu-jit] [--regs] [--time] [--frametimes ARQ] [--pif ARQ] [--eeprom 0|4|16] [--emux] [--rdram-dump ARQ] [--rdp-capture DE ATE ARQ]\n", argv[0]);
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
     std::string frametimes_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false, rdp_gpu = false;
     int rdp_threads = -1;
-    std::string png, fb_path, pif_path, dump_dir, wav_path, save_path;
+    std::string png, fb_path, pif_path, dump_dir, wav_path, save_path, rdram_path;
     std::vector<int16_t> wav;
     uint64_t dump_from = 0, dump_to = 0;
     uint32_t fb_w = 0, fb_h = 0, rdram_mb = 8;
@@ -78,6 +108,7 @@ int main(int argc, char** argv) {
     bool vi_async = false;
     bool regs = false, hash = false, timing = false, sweep = false, pak = false;
     const char* input_path = nullptr;
+    RdpCapture capture;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
@@ -100,6 +131,13 @@ int main(int argc, char** argv) {
             trace_count = c == std::string::npos ? 1000 : std::strtoull(d.c_str() + c + 1, nullptr, 10);
         } else if (a == "--regs") regs = true;
         else if (a == "--hash") hash = true;
+        else if (a == "--rdram-dump" && i + 1 < argc) rdram_path = argv[++i];
+        else if (a == "--rdp-capture" && i + 3 < argc) {
+            capture.from = std::strtoull(argv[++i], nullptr, 10);
+            capture.to = std::strtoull(argv[++i], nullptr, 10);
+            capture.f = std::fopen(argv[++i], "wb");
+            capture.rdram_path = std::string(argv[i]) + ".rdram";
+        }
         else if (a == "--time") timing = true;
         else if (a == "--frametimes" && i + 1 < argc) { frametimes_path = argv[++i]; timing = true; }
         else if (a == "--rdp-trace") rdp_trace = true;
@@ -128,6 +166,7 @@ int main(int argc, char** argv) {
     core.set_rdram_size(rdram_mb << 20);
     if (trace_count) core.set_trace(stderr, trace_from, trace_count);
     if (rdp_trace) core.set_rdp_trace(stderr);
+    if (capture.f) core.set_rdp_cmd_hook(rdp_capture_hook, &capture);
     core.set_rsp_jit(rsp_jit);
     if (rdp_gpu) {
         std::string info;
@@ -211,6 +250,7 @@ int main(int argc, char** argv) {
             }
         }
         if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
+        capture.frame = i;
         core.run_frame(in, true);
         if (!wav_path.empty()) {
             const auto a = core.get_audio_samples();
@@ -294,6 +334,22 @@ int main(int argc, char** argv) {
         else if (!core.rdp_gpu_error().empty())
             std::fprintf(stderr, "RDP GPU indisponivel (%s): rodou no software\n", core.rdp_gpu_error().c_str());
         std::printf("CARTSAVE sram_reads=%u sram_writes=%u flash_cmds=%u\n", c.sram_reads, c.sram_writes, c.flash_cmds);
+    }
+    if (capture.f) std::fclose(capture.f);
+    // A RDRAM inteira no fim, em ordem de bytes do console (big endian).
+    if (!rdram_path.empty()) {
+        if (FILE* f = std::fopen(rdram_path.c_str(), "wb")) {
+            std::vector<uint8_t> buf(size_t(rdram_mb) << 20);
+            for (size_t a = 0; a < buf.size(); a += 4) {
+                const uint32_t w = core.rdram_word(uint32_t(a));
+                buf[a] = uint8_t(w >> 24);
+                buf[a + 1] = uint8_t(w >> 16);
+                buf[a + 2] = uint8_t(w >> 8);
+                buf[a + 3] = uint8_t(w);
+            }
+            std::fwrite(buf.data(), 1, buf.size(), f);
+            std::fclose(f);
+        }
     }
     if (regs) {
         const auto& s = core.cpu_state();

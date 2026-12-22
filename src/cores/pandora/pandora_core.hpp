@@ -196,14 +196,9 @@ private:
     void sp_dma_advance(uint64_t t);
     uint64_t rsp_time() const { return uint64_t(int64_t(2 * sys_.now) - sys_.rsp_debt); }
     uint64_t io_time() const { return io_time_ != ~0ull ? io_time_ : 2 * sys_.now; }
-    void dp_submit(uint64_t at, uint32_t from);  // comandos lidos agora (meios ciclos) a partir de from: tempo do hardware
+    void dp_submit(uint64_t at);                // comandos lidos agora (meios ciclos): tempo do hardware
     uint64_t dp_busy_total(uint64_t at) const;  // meios ciclos ocupados ate at
-    uint32_t dp_current_at(uint64_t at);     // DPC_CURRENT visto em at
     std::vector<uint64_t> dp_syncs_;
-    std::vector<std::pair<uint64_t, uint32_t>> dp_prog_tmp_;
-    std::vector<std::pair<uint64_t, uint32_t>> dp_prog_;  // fim de cada comando (meios ciclos) e DP_CURRENT depois dele
-    size_t dp_prog_head_ = 0;
-    uint32_t dp_cur_seen_ = 0;  // DP_CURRENT depois do ultimo comando acabado
     void ai_push();
     void ai_start_next();
     void ai_tick(uint32_t cycles);
