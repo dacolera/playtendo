@@ -3,6 +3,8 @@
 // sorteado liga e desliga IE, EXL e a mascara com interrupcoes de software
 // pendentes (IP0 e IP1 no Cause), le Status e EPC e salta com "MTC0 EPC;
 // ERET". O tratador conta as interrupcoes, limpa o pedido e volta por ERET.
+// Entre as fatias o laco grava um relogio na RAM, que o programa le e
+// anota: a instrucao em que cada fatia termina tambem tem de ser a mesma.
 // Registros, Status, Cause, EPC, o latch do COP0, a RAM e os ciclos tem de
 // sair iguais.
 //
@@ -20,7 +22,7 @@ using namespace playtendo::pandora;
 namespace {
 
 constexpr uint32_t kRam = 8u << 20;
-constexpr uint32_t kCode = 0x1000, kLog = 0x400000, kCounter = 0x7F0000;
+constexpr uint32_t kCode = 0x1000, kLog = 0x400000, kClock = 0x7E0000, kCounter = 0x7F0000;
 constexpr uint32_t kBaseStatus = 0x24000000;  // CU1, FR, kernel, sem BEV e ERL
 
 struct Bus : CpuBus {
@@ -65,6 +67,9 @@ std::vector<uint32_t> program(uint32_t steps, Rng& rng) {
     // Toda leitura do COP0 vai para um log na RAM (r12, por kseg1): os
     // registros do fim so guardam as ultimas.
     li(12, 0xA0000000u | kLog);
+    // Relogio que o laco de fora grava entre as fatias (por kseg1): lido e
+    // anotado no log, mostra em que instrucao cada fatia terminou.
+    li(14, 0xA0000000u | kClock);
     auto log = [&](uint32_t rt) {
         p.push_back(I(0x3F, 12, rt, 0));      // sd rt, 0(r12)
         p.push_back(I(0x09, 12, 12, 8));      // addiu r12, r12, 8
@@ -103,7 +108,14 @@ std::vector<uint32_t> program(uint32_t steps, Rng& rng) {
             p.push_back(kEret);
             break;
         }
-        case 7: p.push_back(I(0x09, 16 + rng.below(8), 16 + rng.below(8), rng.below(0x10000))); break;  // ADDIU
+        case 7:
+            if (rng.below(3) == 0) {
+                p.push_back(I(0x23, 14, 15, 0));  // lw r15, relogio
+                log(15);
+            } else {
+                p.push_back(I(0x09, 16 + rng.below(8), 16 + rng.below(8), rng.below(0x10000)));  // ADDIU
+            }
+            break;
         default:
             if (rng.below(4) == 0) {  // desvio curto
                 p.push_back(I(0x04, 0, 0, 1));
@@ -189,6 +201,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         target += 1 + br.below(300);
+        for (Side& sd : sides) sd.bus.put32(kClock, uint32_t(guard));
         for (Side& sd : sides) {
             sd.cpu->new_frame();
             while (sd.cycles < target) sd.cycles += sd.cpu->run(uint32_t(target - sd.cycles));
