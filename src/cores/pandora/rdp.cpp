@@ -480,7 +480,7 @@ void Rdp::persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t&
 // o seguinte com o outro depois dele, com trocas no fim da span (o de tras, ou
 // o inicio da linha de baixo). Daqui saem o tile de cada ciclo (nivel do
 // mipmap, com detail e sharpen) e a fracao LOD_FRAC do combiner.
-void Rdp::pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px) const {
+void Rdp::pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px, LodReuse& lr) const {
     auto coord = [&](int32_t s32, int32_t t32, int32_t w32, int32_t& rs, int32_t& rt) {
         if (t.persp) {
             persp_raw(s32 >> 16, t32 >> 16, w32 >> 16, rs, rt);
@@ -500,8 +500,27 @@ void Rdp::pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v,
     bool lodclamp;
     if (t.cycle == 1) {
         int32_t cs, ct, xs, xt, ys, yt;
-        coord(at(4, 0), at(5, 0), at(6, 0), cs, ct);
-        coord(at(4, inc[0]), at(5, inc[1]), at(6, inc[2]), xs, xt);
+        // Divisoes ja feitas (persp_raw so depende da entrada): a do proprio
+        // pixel, que tri_row fez para a coordenada; a do vizinho na span, que
+        // e a do pixel anterior (aresta maior a direita) ou fica para o
+        // seguinte (a esquerda).
+        if (lr.own_ok) {
+            cs = lr.own_s;
+            ct = lr.own_t;
+        } else {
+            coord(at(4, 0), at(5, 0), at(6, 0), cs, ct);
+        }
+        if (lr.own_ok && !t.lft && lr.prev_x == x - 1) {
+            xs = lr.prev_s;
+            xt = lr.prev_t;
+        } else {
+            coord(at(4, inc[0]), at(5, inc[1]), at(6, inc[2]), xs, xt);
+            if (lr.own_ok && t.lft) {
+                lr.next_x = x + 1;
+                lr.next_s = xs;
+                lr.next_t = xt;
+            }
+        }
         coord(at(4, t.dsdy[0]), at(5, t.dsdy[1]), at(6, t.dsdy[2]), ys, yt);
         lodclamp = ((cs | ct | xs | xt | ys | yt) & 0x60000) != 0;
         if (!lodclamp) lod = std::max({delta(cs, xs), delta(ct, xt), delta(cs, ys), delta(ct, yt)});
@@ -2043,6 +2062,7 @@ uint32_t Rdp::tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx) {
     }
     int64_t v[8];
     for (int k = 0; k < 8; ++k) v[k] = r.v0[k];
+    LodReuse lr;
     for (int x = r.x0; x <= r.x1; ++x, [&] { for (int k = 0; k < 8; ++k) v[k] += t.ddx[k]; }()) {
         uint32_t cvg = 0;
         int offx = 0, offy = -1;  // primeira amostra coberta (quartos de pixel e de linha)
@@ -2072,7 +2092,19 @@ uint32_t Rdp::tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx) {
         }
         if (t.cycle == 3) { fill_pixel(x, y); continue; }
         int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
-        if (t.tex && t.persp) persp_div(sc, tc, int32_t(v[6] >> 16), sc, tc);
+        lr.own_ok = false;
+        if (t.tex && t.persp) {
+            // A divisao deste pixel, guardada sem saturar para o LOD.
+            if (lr.next_x == x) {
+                lr.own_s = lr.next_s;
+                lr.own_t = lr.next_t;
+            } else {
+                persp_raw(sc, tc, int32_t(v[6] >> 16), lr.own_s, lr.own_t);
+            }
+            lr.own_ok = true;
+            sc = tc_sat(lr.own_s);
+            tc = tc_sat(lr.own_t);
+        }
         if (t.cycle == 2) {
             if (t.tex) copy_pixel(x, y, sc, tc, t.tile);
             continue;
@@ -2093,7 +2125,12 @@ uint32_t Rdp::tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx) {
         px.tile0 = t.tile;
         px.tile1 = (t.tile + 1) & 7;
         px.lod_frac = -1;
-        if (t.dolod) pixel_lod(t, r, x, v, px);
+        if (t.dolod) pixel_lod(t, r, x, v, px, lr);
+        if (lr.own_ok) {
+            lr.prev_x = x;
+            lr.prev_s = lr.own_s;
+            lr.prev_t = lr.own_t;
+        }
         px.z = tri_z(t, v, corr, offx, offy);
         px.dzpix = t.dzpix;
         span_pixel(cx, x, y, px, cvg, t.tex ? px.tile0 : ~0u);
