@@ -22,7 +22,8 @@ struct CpuJitCtx {
     uint32_t ram_limit = 0;  // ultimo endereco fisico de onde um bloco pode comecar
     uint32_t host_csr = 0;   // MXCSR do host sem os flags (restaurado depois das contas da FPU)
     uint8_t exit = 0;        // pedido para sair do bloco depois da instrucao atual
-    uint8_t pad_[3] = {};
+    uint8_t near_fp = 0;     // MXCSR do host no padrao (arredondamento ao mais proximo, sem FTZ/DAZ, excecoes mascaradas)
+    uint8_t pad_[2] = {};
 };
 
 class CpuJit {

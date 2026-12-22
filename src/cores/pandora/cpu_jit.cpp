@@ -35,6 +35,7 @@ constexpr int32_t kPending = int32_t(offsetof(CpuJitCtx, pending));
 constexpr int32_t kExit = int32_t(offsetof(CpuJitCtx, exit));
 constexpr int32_t kRamLimit = int32_t(offsetof(CpuJitCtx, ram_limit));
 constexpr int32_t kHostCsr = int32_t(offsetof(CpuJitCtx, host_csr));
+constexpr int32_t kNearFp = int32_t(offsetof(CpuJitCtx, near_fp));
 constexpr int32_t kFcr31 = int32_t(offsetof(CpuState, fcr31));
 constexpr int32_t kCsrSlot = 0;
 
@@ -402,6 +403,62 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.mov_r_r(RAX, R10);
         bad_in();
         e.movd_x_r(1, RAX);
+        // Arredondamento ao mais proximo (FCR31 e host) e resultado normal
+        // longe dos extremos (expoente 2 a 254: sem estouro, sem underflow e
+        // sem denormal): a unica causa possivel e o inexato, e ela sai da
+        // conta refeita em double, sem trocar o MXCSR (caro). O produto de
+        // dois floats e exato em double; a soma tambem, com expoentes a ate
+        // 24 de distancia; mais longe, com os dois diferentes de zero, o menor
+        // fica abaixo de meio ulp do maior e a soma e inexata. O resto segue
+        // pelo MXCSR, como antes.
+        Label mxcsr, inexact1, have_inexact;
+        e.mov_r_m(RDX, RBX, kFcr31);
+        e.test_r_imm(RDX, 3);
+        e.jcc(NE, mxcsr);
+        e.cmp8_m_imm(R15, kNearFp, 0);
+        e.jcc(E, mxcsr);
+        e.movdqa_x_x(2, 0);
+        e.sse_ss(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 2, 1);
+        e.movd_r_x(RCX, 2);
+        e.mov_r_r(RDX, RCX);
+        e.shift_imm(SHR, RDX, 23);
+        e.alu_r_imm(AND, RDX, 0xFF);
+        e.alu_r_imm(SUB, RDX, 2);
+        e.alu_r_imm(CMP, RDX, 252);
+        e.jcc(A, mxcsr);  // expoente fora de 2..254
+        e.cvtss2sd_x_x(3, 0);
+        e.cvtss2sd_x_x(4, 1);
+        if (fn != 2) {
+            // Expoentes de fs (xmm0) e ft (r10); zero (expoente 0) soma exato.
+            e.movd_r_x(R8, 0);
+            e.shift_imm(SHR, R8, 23);
+            e.alu_r_imm(AND, R8, 0xFF);
+            e.mov_r_r(RDX, R10);
+            e.shift_imm(SHR, RDX, 23);
+            e.alu_r_imm(AND, RDX, 0xFF);
+            e.alu_r_r(XOR, RCX, RCX);
+            e.test_r_r(R8, R8);
+            e.jcc(E, have_inexact);
+            e.test_r_r(RDX, RDX);
+            e.jcc(E, have_inexact);
+            e.alu_r_r(SUB, R8, RDX);
+            e.alu_r_imm(ADD, R8, 24);
+            e.alu_r_imm(CMP, R8, 48);
+            e.jcc(A, inexact1);  // |diferenca| > 24
+        }
+        e.sse_sd(fn == 0 ? 0x58 : fn == 1 ? 0x5C : 0x59, 3, 4);  // exato em double
+        e.cvtss2sd_x_x(5, 2);
+        e.alu_r_r(XOR, RCX, RCX);
+        e.ucomisd_x_x(5, 3);
+        e.setcc(NE, RCX);  // sem NaN: so ZF importa
+        e.jmp(have_inexact);
+        e.bind(inexact1);
+        e.mov_r_imm(RCX, 1);
+        e.bind(have_inexact);
+        e.shift_imm(SHL, RCX, 5);  // como o bit PE do MXCSR
+        e.movd_r_x(RAX, 2);
+        e.jmp(normal);
+        e.bind(mxcsr);
         e.mov_r_m(RAX, RBX, kFcr31);
         e.neg_r(RAX);  // FCR31 0, 1, 2, 3 -> RC 0, 3, 2, 1
         e.alu_r_imm(AND, RAX, 3);
@@ -554,7 +611,9 @@ uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped, bool cached) 
     // interpretador e os blocos sempre voltam a esse valor): lido uma vez
     // por quadro (ver Cpu::new_frame).
     if (!csr_ok_) {
-        cpu_.jctx_.host_csr = _mm_getcsr() & ~0x603Fu;
+        const uint32_t csr = _mm_getcsr();
+        cpu_.jctx_.host_csr = csr & ~0x603Fu;
+        cpu_.jctx_.near_fp = (csr & 0xFFC0u) == 0x1F80u;
         csr_ok_ = true;
     }
 #endif
