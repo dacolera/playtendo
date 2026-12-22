@@ -158,6 +158,8 @@ void PandoraCore::power_on() {
     rdp_async();
     ri_ = RiRegs{};
     sys_ = SysState{};
+    dp_prog_.clear();
+    dp_prog_head_ = 0;
     sys_.next_line = vi_line_cycles();
     cpu_.power_on();
     rsp_.power_on();
@@ -309,6 +311,11 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
             si_.status |= 0x1000;
             raise(kIntSi);
         }
+        if (sys_.now >= sys_.dp_irq[0]) {
+            std::copy(sys_.dp_irq + 1, sys_.dp_irq + 4, sys_.dp_irq);
+            sys_.dp_irq[3] = ~0ull;
+            raise(kIntDp);
+        }
     }
     // As amostras de saida ate aqui entram no audio deste quadro.
     if (sys_.ai_pend) {
@@ -328,6 +335,7 @@ uint32_t PandoraCore::cycles_to_event(uint64_t limit) const {
     cap(sys_.next_line);
     if (sys_.pi_done != ~0ull) cap(sys_.pi_done);
     if (sys_.si_done != ~0ull) cap(sys_.si_done);
+    if (sys_.dp_irq[0] != ~0ull) cap(sys_.dp_irq[0]);
     // Com o RSP parado a janela nao importa: alcancar so reduz a divida modulo
     // 3, o mesmo resultado com lotes de qualquer tamanho, e ele so volta a
     // andar por uma escrita da CPU, que antes o poe em dia (phys_write).
@@ -415,6 +423,49 @@ void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
     io_time_ = rsp_time() + 3ull * rsp_.s.cop0_at;
     write_word(reg < 8 ? 0x04040000u + uint32_t(reg) * 4 : 0x04100000u + uint32_t(reg - 8) * 4, v, 0xFFFFFFFF);
     io_time_ = ~0ull;
+}
+
+// ---------------------------------------------------------------- tempo do RDP
+
+// Comandos lidos agora (at, em meios ciclos da CPU): o desenho emulado ja
+// aconteceu, mas no hardware o RDP leva o tempo de RdpTiming, depois do que
+// ja tinha na fila. Cada SYNC_FULL interrompe quando o desenho chega nele e o
+// DPC_CURRENT anda comando a comando.
+void PandoraCore::dp_submit(uint64_t at, uint32_t from) {
+    const uint64_t cost = rdp_.take_timing(dp_syncs_, dp_prog_tmp_);
+    if (dp_prog_.empty() || dp_prog_head_ == dp_prog_.size() || dp_prog_.back().first <= at) {
+        dp_prog_.clear();
+        dp_prog_head_ = 0;
+        dp_cur_seen_ = from;
+    } else if (dp_prog_head_ > 4096 && dp_prog_head_ * 2 > dp_prog_.size()) {
+        dp_prog_.erase(dp_prog_.begin(), dp_prog_.begin() + std::ptrdiff_t(dp_prog_head_));
+        dp_prog_head_ = 0;
+    }
+    if (!cost) return;
+    const uint64_t begin = std::max(at, sys_.dp_until);
+    if (begin > sys_.dp_until) {  // estava parado: fecha o trecho ocupado anterior
+        sys_.dp_acc += sys_.dp_until - sys_.dp_from;
+        sys_.dp_from = begin;
+    }
+    sys_.dp_until = begin + cost * 3;
+    sys_.dp_list_begin = begin;
+    for (const auto& p : dp_prog_tmp_) dp_prog_.emplace_back(begin + p.first * 3, p.second);
+    for (const uint64_t c : dp_syncs_) {
+        const uint64_t t = (begin + c * 3 + 1) / 2;  // ciclo da CPU
+        uint64_t* slot = std::find(sys_.dp_irq, sys_.dp_irq + 4, ~0ull);
+        if (slot == sys_.dp_irq + 4) slot = sys_.dp_irq + 3;  // fila cheia: as duas ultimas viram uma
+        *slot = t;
+    }
+}
+
+uint64_t PandoraCore::dp_busy_total(uint64_t at) const {
+    const uint64_t t = std::min(std::max(at, sys_.dp_from), sys_.dp_until);
+    return sys_.dp_acc + (t - sys_.dp_from);
+}
+
+uint32_t PandoraCore::dp_current_at(uint64_t at) {
+    while (dp_prog_head_ < dp_prog_.size() && dp_prog_[dp_prog_head_].first <= at) dp_cur_seen_ = dp_prog_[dp_prog_head_++].second;
+    return dp_prog_head_ < dp_prog_.size() ? dp_cur_seen_ : dp_.current;
 }
 
 void PandoraCore::rsp_break() {
@@ -1570,8 +1621,15 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         switch (a & 0x1F) {
         case 0x00: return dp_.start;
         case 0x04: return dp_.end;
-        case 0x08: return dp_.current;
-        case 0x0C: return dp_.status;
+        case 0x08: return dp_current_at(io_time());
+        // Desenhando (no tempo do hardware): pipe e buffer de comandos
+        // ocupados e o relogio do RDP ligado.
+        // A lista nova so comeca quando a anterior acaba: ate la o START
+        // continua pendente.
+        case 0x0C: {
+            const uint64_t t = io_time();
+            return dp_.status | (t < sys_.dp_until ? 0x68u : 0u) | (t < sys_.dp_list_begin ? 0x400u : 0u);
+        }
         // DPC_CLOCK: ciclos do RCP (2/3 do relogio da CPU) desde o ultimo
         // clear, em 24 bits. Antes do primeiro clear le 0: a captura de
         // console do RDPTest (PeterLemon), que nunca zera, mostra 0 depois de
@@ -1579,8 +1637,11 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         // WWF, NBA Jam, ECW) zeram os contadores, medem a carga do RDP e
         // dividem pelo DPC_CLOCK: com 0 caem na tela de erro (0/0).
         case 0x10: return dp_.clock_at == ~0ull ? 0 : uint32_t((io_time() - dp_.clock_at) / 3) & 0xFFFFFF;
-        // DPC_BUFBUSY, DPC_PIPEBUSY e DPC_TMEM contam ciclos em que o RDP
-        // esteve ocupado. Aqui cada lista termina na hora: ficam em 0.
+        // DPC_BUFBUSY e DPC_PIPEBUSY: ciclos do RDP ocupado desde o ultimo
+        // clear, em 24 bits (o tempo de RdpTiming). Como o DPC_CLOCK, leem 0
+        // antes do primeiro clear (a mesma captura do RDPTest). DPC_TMEM fica em 0.
+        case 0x14: return sys_.dp_buf_base == ~0ull ? 0 : uint32_t((dp_busy_total(io_time()) - sys_.dp_buf_base) / 3) & 0xFFFFFF;
+        case 0x18: return sys_.dp_pipe_base == ~0ull ? 0 : uint32_t((dp_busy_total(io_time()) - sys_.dp_pipe_base) / 3) & 0xFFFFFF;
         default: return 0;
         }
     }
@@ -1716,7 +1777,12 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     if (a < 0x04200000) {
         switch (a & 0x1F) {
         case 0x00: rdp_.write_start(dp_, v); break;
-        case 0x04: if (rdp_.write_end(dp_, v)) raise(kIntDp); break;
+        case 0x04: {
+            const uint32_t from = rdp_.s.start_pending ? dp_.start : dp_.current;
+            rdp_.write_end(dp_, v);
+            dp_submit(io_time(), from);
+            break;
+        }
         case 0x0C: {
             uint32_t& st = dp_.status;
             const bool was_frozen = st & 0x002u;
@@ -1727,8 +1793,14 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
             if (v & 0x010) st &= ~0x004u;  // flush
             if (v & 0x020) st |= 0x004u;
             if (v & 0x200) dp_.clock_at = io_time();
+            if (v & 0x080) sys_.dp_pipe_base = dp_busy_total(io_time());
+            if (v & 0x100) sys_.dp_buf_base = dp_busy_total(io_time());
             // Descongelado com lista pendente: o RDP retoma de onde parou.
-            if (was_frozen && !(st & 0x002u) && dp_.current < dp_.end && rdp_.write_end(dp_, dp_.end)) raise(kIntDp);
+            if (was_frozen && !(st & 0x002u) && dp_.current < dp_.end) {
+                const uint32_t from = dp_.current;
+                rdp_.write_end(dp_, dp_.end);
+                dp_submit(io_time(), from);
+            }
             break;
         }
         }
@@ -1982,6 +2054,8 @@ bool PandoraCore::unserialize(std::span<const uint8_t> buf) {
     cpu_.set_slow_mem(mi_.mode & 0x080);
     get(&si_, sizeof si_); get(&sp_, sizeof sp_); get(&dp_, sizeof dp_); get(&ri_, sizeof ri_);
     get(&sys_, sizeof sys_);
+    dp_prog_.clear();
+    dp_prog_head_ = 0;
     return true;
 }
 

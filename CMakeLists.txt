@@ -108,6 +108,7 @@ add_library(playtendo_pandora STATIC
   src/cores/pandora/cpu_jit.cpp
   src/cores/pandora/pandora_core.cpp
   src/cores/pandora/rdp.cpp
+  src/cores/pandora/rdp_timing.cpp
   src/cores/pandora/rdp_gpu.cpp
   src/cores/pandora/save_db.cpp
   src/cores/pandora/rsp.cpp
