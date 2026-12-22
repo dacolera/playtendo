@@ -85,6 +85,7 @@ struct CpuJitHelpers {
         s.pc = pc + 4;
         s.npc = pc + 8;
         c->extra_ = 0;
+        c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
@@ -109,6 +110,7 @@ struct CpuJitHelpers {
         s.branch = 0;
         s.npc = s.pc + 4;
         c->extra_ = 0;
+        c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
@@ -320,8 +322,8 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu64_r_r(ADD, R11, RDI);
         e.movdqu_x_m(0, R11, kDdata);
         e.movdqu_mi_x(R13, RSI, 0);
-        e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss);
-        e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheWriteback);
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheWriteback);
         e.bind(no_wb);
         e.mov_r_r(RDI, RDX);
         e.shift_imm(SHL, RDI, 2);
@@ -380,6 +382,28 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             e.shift_imm(SHR, RDX, Cpu::kRdpMarkShift);
             mark_check(cpu_.rdp_ld_);
             e.jcc(NE, slow);
+        }
+        // Buffer de escrita (Cpu::uncached_rdram). r11 = indice da instrucao
+        // no bloco (mem_op): agora = s.cycles + r14 + r11, como cycles_so_far.
+        {
+            Label no_wait;
+            e.mov64_r_m(RDX, RBX, int32_t(offsetof(CpuState, cycles)));
+            e.alu64_r_r(ADD, RDX, R14);
+            e.alu64_r_r(ADD, RDX, R11);
+            e.mov64_r_m(R8, RBX, int32_t(offsetof(CpuState, wb_free)));
+            e.alu64_r_r(SUB, R8, RDX);
+            e.jcc(BE, no_wait);
+            e.alu_r_r(ADD, R14, R8);
+            e.alu_r_r(SUB, RBP, R8);
+            e.alu64_r_r(ADD, RDX, R8);
+            e.bind(no_wait);
+            if (write) {
+                e.alu64_r_imm(ADD, RDX, Cpu::kRdramUncachedStore);
+                e.mov64_m_r(RBX, int32_t(offsetof(CpuState, wb_free)), RDX);
+            } else {
+                e.alu_r_imm(ADD, R14, Cpu::kRdramUncachedLoad);
+                e.alu_r_imm(SUB, RBP, Cpu::kRdramUncachedLoad);
+            }
         }
         e.mov_r64_r64(R9, R13);
         e.bind(done);
@@ -1062,6 +1086,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.movd_r_x(RAX, 0);
             arith_s_store(fd, RAX);
+            e.alu_r_imm(ADD, R14, 5);  // como Cpu::fpu_op_int (console: 7 ciclos com o uso)
+            e.alu_r_imm(SUB, RBP, 5);
         } else if (fn == 6) {  // MOV.S: copia os 64 bits (de fs, o par com FR = 0)
             fr_split(fs, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs)); }, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs & ~1)); });
             e.mov64_m_r(RBX, fpr_off(fd), RAX);
@@ -1098,6 +1124,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.mov_r_m(RAX, RSP, kCsrSlot + 4);
             arith_s_store(fd, RAX);
+            e.alu_r_imm(ADD, R14, 5);  // como Cpu::fpu_op_s
+            e.alu_r_imm(SUB, RBP, 5);
         } else {  // ADD.S, SUB.S, MUL.S: o caminho nativo fica no stub (build_mem_stubs)
             arith_s_load(RAX, fs);
             e.mov_r_m(RDX, RBX, fpr_off(ft));  // ft: indice cru
@@ -1125,6 +1153,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
         ld(RAX, rs);
         if (imm) e.alu64_r_imm(ADD, RAX, imm);
+        e.mov_r_imm(R11, i);  // para o buffer de escrita (dcheck)
         e.call_to(mem_stub_[kind]);  // ver build_mem_stubs
         e.jcc(NE, slow);
         if (kind == 0x31) fpr_s_store(rt, RAX);
@@ -1502,8 +1531,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             chain(len);
         }
         if (likely_used) {
-            // Desvio "likely" nao tomado: o delay slot e anulado.
+            // Desvio "likely" nao tomado: o delay slot e anulado, mas ainda
+            // ocupa um ciclo (Cpu::branch).
             e.bind(likely_skip);
+            e.alu_r_imm(ADD, R14, 1);
+            e.alu_r_imm(SUB, RBP, 1);
             to_const(len - 1, dpc + 4);
         }
     }

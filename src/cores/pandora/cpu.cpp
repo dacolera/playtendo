@@ -407,13 +407,14 @@ void Cpu::iline_fill(uint32_t idx, uint32_t paddr) {
 // cache, o custo do barramento e nullptr (o acesso vai a RDRAM).
 uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     if (!cached_) {
-        if (!write) extra_ += bus_cost(paddr);
+        if (paddr < 0x03F00000) uncached_rdram(write);
+        else if (!write) extra_ += bus_cost(paddr);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
         if ((s.dtag[idx] & 1) && s.ddirty[idx]) {
-            extra_ += kDcacheMiss;
+            extra_ += kDcacheWriteback;
             dline_writeback(idx);
         }
         dline_fill(idx, paddr);
@@ -424,6 +425,15 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     extra_ += kDcacheHit;
     if (write) s.ddirty[idx] = 1;
     return s.ddata + idx * 16 + (paddr & 15);
+}
+
+// Acesso sem cache a RDRAM: espera o buffer de escrita esvaziar; a escrita
+// entra nele, a leitura paga o barramento inteiro.
+void Cpu::uncached_rdram(bool write) {
+    const uint64_t now = s.cycles + time_base_ + extra_;
+    if (s.wb_free > now) extra_ += uint32_t(s.wb_free - now);
+    if (write) s.wb_free = s.cycles + time_base_ + extra_ + kRdramUncachedStore;
+    else extra_ += kRdramUncachedLoad;
 }
 
 // Busca de instrucao: falha no cache enche a linha; sem cache, o barramento
@@ -468,6 +478,7 @@ void Cpu::cache_op(uint32_t op) {
         invalidate_ram(iold, 32);
         invalidate_ram((s.itag[ii] & ~0xFFFu) | ((ii << 5) & 0xFE0), 32);
     };
+    if (((op >> 16) & 3) == 1) extra_ += kCacheOpD;  // console: CACHE de dados, 5 ciclos
     switch ((op >> 16) & 0x1F) {
     case 0x00: s.itag[ii] &= ~1u; ijit(); break;                                  // I: Index_Invalidate
     case 0x04: s.tag_lo = tag_lo(s.itag[ii], (s.itag[ii] & 1) ? 2 : 0); break;    // I: Index_Load_Tag
@@ -487,7 +498,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x01:                                                                    // D: Index_Write_Back_Invalidate
         if ((s.dtag[di] & 1) && s.ddirty[di]) {
-            extra_ += kDcacheMiss;
+            extra_ += kDcacheWriteback;
             dline_writeback(di);
         }
         s.dtag[di] &= ~1u;
@@ -500,7 +511,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x0D:                                                                    // D: Create_Dirty_Exclusive
         if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) {
-            extra_ += kDcacheMiss;
+            extra_ += kDcacheWriteback;
             dline_writeback(di);
         }
         s.dtag[di] = tag;
@@ -510,7 +521,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x15:                                                                    // D: Hit_Write_Back_Invalidate
         if (s.dtag[di] == tag) {
             if (s.ddirty[di]) {
-                extra_ += kDcacheMiss;
+                extra_ += kDcacheWriteback;
                 dline_writeback(di);
             }
             s.dtag[di] &= ~1u;
@@ -519,7 +530,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x19:                                                                    // D: Hit_Write_Back
         if (s.dtag[di] == tag && s.ddirty[di]) {
-            extra_ += kDcacheMiss;
+            extra_ += kDcacheWriteback;
             dline_writeback(di);
             s.ddirty[di] = 0;
         }
@@ -755,6 +766,7 @@ void Cpu::cop2(uint32_t op) {
 
 uint32_t Cpu::step() {
     extra_ = 0;
+    time_base_ = 0;
     exc_taken_ = false;
     s.pc_cur = s.pc;
     s.delay = s.branch;
@@ -897,6 +909,7 @@ void Cpu::branch(bool taken, uint64_t target, bool likely, bool link_ra) {
         s.npc = target;
         s.branch = 1;
     } else if (likely) {
+        extra_ += 1;  // o delay slot anulado ainda ocupa um ciclo (console: 2 por par)
         s.pc = s.npc;  // anula o delay slot
         s.npc += 4;
     } else {
@@ -1507,6 +1520,7 @@ void Cpu::fpu_op_s(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (double(r) >= lim || double(r) < -lim || (is_long && double(r) == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
+        if (fn == 0x0D) extra_ += 5;  // console: TRUNC.W.S seguido de MFC1, 7 ciclos
         if (is_long) dst_d(fd, uint64_t(int64_t(r)));
         else dst_s(fd, uint32_t(int32_t(r)));
         return;
@@ -1664,6 +1678,7 @@ void Cpu::fpu_op_int(uint32_t op, bool is_long) {
         float rf = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
         if (fpu_check(cause & (kFpI | kFpO))) return;
+        if (!is_long) extra_ += 5;  // console: CVT.S.W seguido de uso, 7 ciclos
         dst_s(fd, bits_f(rf));
     } else if (fn == 0x21) {  // CVT.D.W/L
         double rd = 0;

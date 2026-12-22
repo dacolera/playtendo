@@ -42,6 +42,7 @@ struct CpuState {
     uint64_t bad_vaddr = 0, epc = 0, xcontext = 0, error_epc = 0;
     uint64_t latch = 0;            // ultimo valor escrito em qualquer registro do COP0
     uint64_t cycles = 0;           // ciclos da CPU desde que ligou
+    uint64_t wb_free = 0;          // ciclo em que o buffer de escrita sem cache esvazia
     uint32_t index = 0, random = 31, page_mask = 0, wired = 0;
     uint32_t count = 0, compare = 0, status = 0, cause = 0;
     uint32_t config = 0, ll_addr = 0, watch_lo = 0, watch_hi = 0;
@@ -167,11 +168,21 @@ private:
     bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
     bool tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise);
 
-    // Tempo da memoria (ciclos da CPU, como no ares): acerto no cache de
-    // dados +1, falha +40 e mais 40 se a linha que sai estava suja; falha no
-    // cache de instrucoes +48; leitura sem cache de registro do RCP ou da PIF
-    // +20 e do cartucho +270; RDRAM sem cache nao custa a mais.
-    static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 40, kIcacheMiss = 48;
+    // Tempo da memoria. Leitura sem cache de registro do RCP ou da PIF +20 e
+    // do cartucho +270 (bus_cost). O resto foi medido no console
+    // (tools/hwtest/hwsuite, 22/12/2026), em ciclos
+    // alem do da instrucao: falta de dados 35, linha suja de volta para a
+    // RDRAM 14, falta de instrucoes 45; leitura sem cache da RDRAM 32; a
+    // instrucao CACHE de dados custa 4 a mais. O acerto custa 1: no console a
+    // leitura custa 1 e a escrita 2, mas a leitura seguida de uso espera 1
+    // (load-use), que o modelo ainda nao tem; o 1 em toda leitura cobre esse
+    // caso, o mais comum.
+    static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 35, kDcacheWriteback = 14, kIcacheMiss = 45;
+    static constexpr uint32_t kRdramUncachedLoad = 32, kCacheOpD = 4;
+    // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
+    // 17 ciclos para entregar; a escrita ou leitura sem cache seguinte espera
+    // ele esvaziar (console: sw seguido a cada 4 instrucoes, 17,4 ciclos).
+    static constexpr uint32_t kRdramUncachedStore = 17;
     static uint32_t bus_cost(uint32_t paddr) {
         if (paddr < 0x03F00000) return 0;
         if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 20;
@@ -222,6 +233,10 @@ private:
     uint64_t instr_ = 0;
     bool exc_taken_ = false;
     uint32_t extra_ = 0;  // ciclos extras desta instrucao (multiplicacao, divisao)
+    // Ciclos do bloco nativo antes desta instrucao, quando ela vem do JIT
+    // (CpuJitHelpers); 0 no passo a passo. Agora = s.cycles + time_base_ + extra_.
+    uint32_t time_base_ = 0;
+    void uncached_rdram(bool write);
     std::FILE* trace_ = nullptr;
     uint64_t trace_from_ = 0, trace_count_ = 0;
     uint8_t rdp_ld_[kRdpMarks] = {};
