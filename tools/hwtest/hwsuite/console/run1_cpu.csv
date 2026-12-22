@@ -1,0 +1,36 @@
+test,n,ticks_min,ticks_max
+empty,0,0,1
+nop,1024,512,513
+addu dep,1024,512,513
+addu ind x2,1024,1161,1183
+lw x2,512,512,513
+lw use,512,768,769
+ld use,512,859,863
+sw,1024,1070,1094
+sw lw,512,768,769
+mult mflo,256,766,767
+multu 4nop mflo,256,1367,1367
+dmult mflo,256,1149,1149
+div mflo,128,2461,2483
+ddiv mflo,128,4446,4447
+mult mfhi,256,766,767
+branch taken,256,256,257
+branch not taken,256,256,257
+beql not taken,256,281,282
+bal,256,278,278
+mfc0 status,256,256,256
+mtc0 mfc0 status,128,193,193
+add.s dep,256,511,511
+add.s ind x2,256,812,833
+mul.s dep,256,766,766
+mul.d dep,256,1148,1149
+div.s use,64,978,979
+div.d use,64,1892,1892
+sqrt.s use,64,978,979
+sqrt.d use,64,1892,1892
+cvt.s.w use,256,894,895
+trunc.w.s mfc1,256,894,895
+mtc1 use,256,346,400
+lwc1 use,256,384,385
+cfc1,256,128,129
+cache hit wb inv,256,640,641

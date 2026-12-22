@@ -1,0 +1,254 @@
+// Replays: listas do RDP de quadros de jogos capturados no Pandora
+// (tools/hwtest/rdpreplay/mkreplay.py), com texturas, cor e Z no lugar. Mede
+// 3 vezes com o VI ligado, calcula o CRC da cor e do Z e grava as duas imagens
+// no cartao (pthw_img_<nome>_c.bin e _z.bin) para comparar pixel a pixel.
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "common.h"
+
+#define REPS 3
+
+static uint32_t nseg, nlists, total, cmd_at, ci_addr, ci_size, ci_width, zi_addr, nsync;
+
+static uint32_t rd32(FILE *f) {
+    uint8_t b[4];
+    if (fread(b, 1, 4, f) != 4) return 0;
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+
+static const char *load(const char *name) {
+    char path[96];
+    snprintf(path, sizeof path, "rom:/rp/%s.bin", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return "nao achei";
+    char magic[4];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "RPLY", 4) || rd32(f) != 1) {
+        fclose(f);
+        return "formato";
+    }
+    nseg = rd32(f);
+    nlists = rd32(f);
+    total = rd32(f);
+    cmd_at = rd32(f);
+    const uint32_t heap = PhysicalAddr(sbrk(0)) + 0x10000;
+    static uint8_t tmp[16384];
+    for (uint32_t s = 0; s < nseg; ++s) {
+        const uint32_t a = rd32(f), len = rd32(f);
+        if (a < heap || a + len > (uint32_t)get_memory_size() - 0x20000) {
+            fclose(f);
+            static char msg[80];
+            snprintf(msg, sizeof msg, "trecho %06lX+%lX fora da RAM livre (heap %06lX)", (unsigned long)a, (unsigned long)len,
+                     (unsigned long)heap);
+            return msg;
+        }
+        for (uint32_t o = 0; o < len; o += sizeof tmp) {
+            const uint32_t n = len - o < sizeof tmp ? len - o : sizeof tmp;
+            fread(tmp, 1, n, f);
+            memcpy(UNCACHED(a + o), tmp, n);
+        }
+    }
+    if (cmd_at < heap || cmd_at + total * 8 > (uint32_t)get_memory_size() - 0x20000) {
+        fclose(f);
+        return "comandos fora da RAM livre";
+    }
+    fseek(f, (long)nlists * 4, SEEK_CUR);
+    uint8_t *dst = UNCACHED(cmd_at);
+    for (uint32_t o = 0; o < total * 8; o += sizeof tmp) {
+        const uint32_t n = total * 8 - o < sizeof tmp ? total * 8 - o : sizeof tmp;
+        fread(tmp, 1, n, f);
+        memcpy(dst + o, tmp, n);
+    }
+    fclose(f);
+    volatile uint64_t *w = (volatile uint64_t *)dst;
+    nsync = 0;
+    for (uint32_t i = 0; i < total;) {
+        const uint32_t op = (uint32_t)(w[i] >> 56) & 0x3F;
+        if (op == 0x29) ++nsync;
+        if (op == 0x3F) {
+            ci_addr = (uint32_t)w[i] & 0xFFFFFF;
+            ci_size = (uint32_t)(w[i] >> 51) & 3;
+            ci_width = ((uint32_t)(w[i] >> 32) & 0x3FF) + 1;
+        }
+        if (op == 0x3E) zi_addr = (uint32_t)w[i] & 0xFFFFFF;
+        if (op >= 0x08 && op <= 0x0F) i += 4 + ((op & 4) ? 8 : 0) + ((op & 2) ? 8 : 0) + ((op & 1) ? 2 : 0);
+        else i += (op == 0x24 || op == 0x25) ? 2 : 1;
+    }
+    return NULL;
+}
+
+// Zera a TMEM antes de cada replay: o quadro pode usar texturas que o jogo
+// carregou num quadro anterior, e o que sobra na TMEM tem de ser o mesmo no
+// console e no emulador.
+static uint64_t zero4k[512] __attribute__((aligned(16)));
+
+static void tmem_clear(void) {
+    memset(UNCACHED(zero4k), 0, sizeof zero4k);
+    cn = 0;
+    put(0x3Dull << 56 | 2ull << 51 | PhysicalAddr(zero4k));  // RGBA16, largura 1
+    put(0x35ull << 56 | 2ull << 51 | 7ull << 24);            // tile 7, TMEM 0
+    put(0x33ull << 56 | 7ull << 24 | 2047ull << 12);         // LOAD_BLOCK 2048 texels = 4 KB
+    put(0x27ull << 56);
+    rdp_run();
+}
+
+static meas_t run(void) {
+    tmem_clear();
+    meas_t m = {0};
+    disable_interrupts();
+    HW_MI_MODE = 0x800;
+    DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+    const uint32_t c0 = C0_COUNT();
+    DPC[0] = cmd_at;
+    DPC[1] = cmd_at + total * 8;
+    // Um quadro pode ter varios SYNC_FULL: espera a interrupcao de cada um.
+    uint32_t t = 0;
+    // Duas interrupcoes proximas viram uma: tambem para quando o RDP chega
+    // ao fim da lista e fica parado.
+    const uint32_t end = cmd_at + total * 8;
+    for (uint32_t k = 0; k < nsync && !t;) {
+        if (HW_MI_INTR & 0x20) {
+            HW_MI_MODE = 0x800;
+            ++k;
+            continue;
+        }
+        if ((DPC[2] & 0xFFFFFF) == end && !(DPC[3] & (0x20 | 0x40 | 0x100 | 0x200 | 0x400))) break;
+        if (C0_COUNT() - c0 > 46875000) t = ~0u;  // 1 s
+    }
+    m.cpu = C0_COUNT() - c0;
+    m.clock = DPC[4] & 0xFFFFFF;
+    m.cmd = DPC[5] & 0xFFFFFF;
+    m.pipe = DPC[6] & 0xFFFFFF;
+    m.tmem = DPC[7] & 0xFFFFFF;
+    m.ok = t == 0;
+    HW_MI_MODE = 0x800;
+    enable_interrupts();
+    return m;
+}
+
+static uint32_t crc32_of(uint32_t addr, uint32_t len) {
+    uint32_t c = 0xFFFFFFFF;
+    const volatile uint8_t *p = UNCACHED(addr);
+    for (uint32_t i = 0; i < len; ++i) {
+        c ^= p[i];
+        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+static void save_img(const char *name, const char *suffix, uint32_t addr, uint32_t len) {
+    char path[96];
+    snprintf(path, sizeof path, "sd:/pthw_img_%s_%s.bin", name, suffix);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    static uint8_t tmp[8192];
+    for (uint32_t o = 0; o < len; o += sizeof tmp) {
+        const uint32_t n = len - o < sizeof tmp ? len - o : sizeof tmp;
+        memcpy(tmp, UNCACHED(addr + o), n);
+        fwrite(tmp, 1, n, f);
+    }
+    fclose(f);
+}
+
+extern char __text_start[], __text_end[];
+
+static uint32_t text_sum(void) {
+    uint32_t h = 0;
+    for (const uint32_t *p = (const uint32_t *)__text_start; p < (const uint32_t *)__text_end; ++p) h = h * 31 + *p;
+    return h;
+}
+
+// Espera o RDP parar (ate 2 s). Carregar um quadro com o RDP ainda lendo a
+// lista anterior faria ele executar lixo e escrever em qualquer lugar.
+static int rdp_idle(void) {
+    const uint32_t c0 = C0_COUNT();
+    // Pipe ocupado (0x20) pode ficar ligado ate um SYNC_FULL (o menu do
+    // EverDrive deixa assim): so conta busca de comandos e DMA.
+    while (DPC[3] & (0x40 | 0x100 | 0x200 | 0x400))
+        if (C0_COUNT() - c0 > 2 * 46875000) return 0;
+    return 1;
+}
+
+void suite_replay(void) {
+    out_begin("replay");
+    out_printf("name,lists,words,syncs,ci,ci_size,ci_width,zi,rep,pipe,cmd,tmem,clock,cpu,ok,crc_c,crc_z,err\n");
+    // SYNC_FULL de partida: limpa o estado que o menu do EverDrive deixou.
+    cn = 0;
+    rdp_run();
+    log_step("partida: status %08lX", (unsigned long)DPC[3]);
+    FILE *idx = fopen("rom:/rp/index.txt", "r");
+    char name[64];
+    while (idx && fgets(name, sizeof name, idx)) {
+        name[strcspn(name, "\r\n")] = 0;
+        if (!name[0]) continue;
+        status("replay %s", name);
+        meas_t m[REPS] = {0};
+        const char *err = NULL;
+        const uint32_t sum0 = text_sum();
+        int stop = 0;
+        for (int r = 0; r < REPS && !err; ++r) {
+            if (!rdp_idle()) {
+                log_step("%s rep %d: RDP nao parou (status %08lX); fim dos replays", name, r, (unsigned long)DPC[3]);
+                err = "RDP nao parou";
+                stop = 1;
+                break;
+            }
+            log_step("%s rep %d: carga", name, r);
+            err = load(name);
+            if (err) break;
+            log_step("%s rep %d: execucao", name, r);
+            m[r] = run();
+            log_step("%s rep %d: ok=%d pipe=%lu cpu=%lu status=%08lX", name, r, m[r].ok, (unsigned long)m[r].pipe,
+                     (unsigned long)m[r].cpu, (unsigned long)DPC[3]);
+            if (!m[r].ok) {
+                // Onde o RDP parou: registros e os comandos em volta.
+                const uint32_t cur = DPC[2] & 0xFFFFFF;
+                log_step("%s: start %06lX end %06lX current %06lX (palavra %ld de %lu) clock %06lX", name,
+                         (unsigned long)(DPC[0] & 0xFFFFFF), (unsigned long)(DPC[1] & 0xFFFFFF), (unsigned long)cur,
+                         (long)((cur - cmd_at) / 8), (unsigned long)total, (unsigned long)(DPC[4] & 0xFFFFFF));
+                const volatile uint64_t *cw = UNCACHED(cmd_at);
+                const long at = (long)((cur - cmd_at) / 8);
+                for (long q = at - 24; q < at + 8; ++q)
+                    if (q >= 0 && q < (long)total)
+                        log_step("  %ld %08lX%08lX", q, (unsigned long)(cw[q] >> 32), (unsigned long)(uint32_t)cw[q]);
+                err = "sem SYNC_FULL em 1 s";
+                stop = 1;
+                break;
+            }
+            if (text_sum() != sum0) {
+                log_step("%s rep %d: CODIGO DA ROM MUDOU; fim dos replays", name, r);
+                err = "codigo da ROM mudou";
+                stop = 1;
+                break;
+            }
+        }
+        const uint32_t bpp = ci_size == 3 ? 4 : ci_size == 2 ? 2 : 1;
+        const uint32_t clen = ci_width * 240 * bpp, zlen = ci_width * 240 * 2;
+        uint32_t crc_c = 0, crc_z = 0;
+        if (!err) {
+            crc_c = crc32_of(ci_addr, clen);
+            crc_z = crc32_of(zi_addr, zlen);
+            log_step("%s: imagens", name);
+            char ip[96];
+            snprintf(ip, sizeof ip, "sd:/pthw_img_%s_c.bin", name);
+            FILE *ex = fopen(ip, "rb");
+            if (ex) fclose(ex);
+            if (!ex) {  // as imagens so na primeira execucao que chegar aqui
+                save_img(name, "c", ci_addr, clen);
+                save_img(name, "z", zi_addr, zlen);
+            }
+        }
+        for (int r = 0; r < REPS; ++r)
+            out_printf("%s,%lu,%lu,%lu,%06lX,%lu,%lu,%06lX,%d,%lu,%lu,%lu,%lu,%lu,%d,%08lX,%08lX,%s\n", name, (unsigned long)nlists,
+                       (unsigned long)total, (unsigned long)nsync, (unsigned long)ci_addr, (unsigned long)ci_size, (unsigned long)ci_width,
+                       (unsigned long)zi_addr, r, (unsigned long)m[r].pipe, (unsigned long)m[r].cmd, (unsigned long)m[r].tmem,
+                       (unsigned long)m[r].clock, (unsigned long)m[r].cpu, m[r].ok, (unsigned long)crc_c, (unsigned long)crc_z,
+                       err ? err : "");
+        out_flush();
+        log_step("%s: fim %s", name, err ? err : "ok");
+        if (stop) break;
+    }
+    if (idx) fclose(idx);
+    out_end();
+}

@@ -21,18 +21,45 @@ def bits(w, lo, n):
 
 
 def read_capture(path):
+    """Listas do primeiro quadro da janela que se basta: configura a imagem de
+    cor, o scissor e os modos antes do primeiro desenho (o estado do RDP de
+    quadros anteriores nao vem na captura)."""
     d = open(path, "rb").read()
     i = 0
-    lists = []
+    frames = {}
+    order = []
+    cur = None
     while i < len(d):
         t, v = struct.unpack_from("<II", d, i)
         i += 8
         if t == ord("L"):
-            lists.append([])
+            if v not in frames:
+                frames[v] = []
+                order.append(v)
+            frames[v].append([])
+            cur = frames[v]
         else:
-            lists[-1].extend(struct.unpack_from("<%dQ" % v, d, i))
+            cur[-1].extend(struct.unpack_from("<%dQ" % v, d, i))
             i += 8 * v
-    return [l for l in lists if l]
+    for f in order:
+        lists = [l for l in frames[f] if l]
+        if lists and self_contained([w for l in lists for w in l]):
+            return lists, f, order[0]
+    return None, None, order[0] if order else None
+
+
+def self_contained(words):
+    seen = set()
+    i = 0
+    while i < len(words):
+        op = bits(words[i], 56, 6)
+        if op in (0x3F, 0x3E, 0x2D, 0x2F):
+            seen.add(op)
+        if 0x08 <= op <= 0x0F or op in (0x24, 0x25, 0x36):
+            need = {0x3F, 0x2D, 0x2F}
+            return need <= seen
+        i += cmd_words(op)
+    return False
 
 
 def cmd_words(op):
@@ -73,7 +100,8 @@ def ranges(lists, rdram_size):
                 s0, t0, s1, t1 = bits(w0, 44, 12) >> 2, bits(w0, 32, 12) >> 2, bits(w0, 12, 12) >> 2, bits(w0, 0, 12) >> 2
                 a = addr + int((t0 * width + s0) * bpp)
                 b = addr + int((t1 * width + s1 + 1) * max(bpp, 1)) + 16
-            out.append((a, b))
+            # Do endereco base da imagem: a realocacao e um deslocamento so por trecho.
+            out.append((min(a, addr), b))
         if 0x08 <= op <= 0x0F or op in (0x24, 0x25, 0x36):
             if ci:
                 bpp = [0.5, 1, 2, 4][ci[1]]
@@ -96,30 +124,65 @@ def ranges(lists, rdram_size):
     return segs
 
 
-# Realocacao: o primeiro MB fica para o codigo e o heap da ROM. Os
-# deslocamentos sao multiplos de 1 MB (o banco da RDRAM), entao o que dividia
-# um banco continua dividindo e o que estava separado continua separado.
-# 8 MB: so o primeiro MB sobe 7 MB. 4 MB (sem Expansion Pak): o primeiro MB
-# vai para o banco 3 e o resto desce 3 MB.
-RULES = {8: [(0, 0x100000, 0x700000)], 4: [(0, 0x100000, 0x300000), (0x100000, 0x800000, -0x300000)]}
+# Realocacao: cada banco de 1 MB do jogo vai para um banco proprio do
+# console (o que dividia banco continua dividindo, o que estava separado
+# continua separado), com os trechos juntos dentro dele (alinhamento de 4 KB
+# mantido). Do console ficam de fora o comeco do banco 0 (codigo e heap da
+# ROM) e o fim do ultimo banco (pilha).
+ROM_RESERVED = 0x180000
+STACK_RESERVED = 0x040000
 
 
-def moved(addr, rules):
-    for lo, hi, d in rules:
-        if lo <= addr < hi:
-            return addr + d
-    return addr
+def plan(segs, ram):
+    banks = {}
+    for s_, e_ in segs:
+        # Um trecho que atravessa o fim do banco vai inteiro para o banco
+        # onde comeca (a separacao de bancos so pesa no tempo do Z).
+        banks.setdefault(s_ >> 20, []).append((s_, e_))
+    nb = ram
+    # A ROM (codigo, heap, telas) ocupa de 0 a ROM_RESERVED, que pode passar
+    # do banco 0.
+    free = {b: [max(b << 20, ROM_RESERVED), ((b + 1) << 20) - (STACK_RESERVED if b == nb - 1 else 0)] for b in range(nb)}
+    free = {b: r for b, r in free.items() if r[1] > r[0]}
+    order = sorted(banks, key=lambda b: -sum(e - s for s, e in banks[b]))
+    if len(order) > nb:
+        return None
+    mapping = []  # (antigo inicio, antigo fim, novo inicio)
+    used = set()
+    for gb in order:
+        size = sum(e - s for s, e in banks[gb])
+        cands = sorted((b for b in free if b not in used), key=lambda b: -(free[b][1] - free[b][0]))
+        if not cands or free[cands[0]][1] - free[cands[0]][0] < size:
+            return None
+        cb = cands[0]
+        used.add(cb)
+        at = free[cb][0]
+        for s_, e_ in banks[gb]:
+            mapping.append((s_, e_, at))
+            at += e_ - s_
+        free[cb][0] = at
+    return mapping, free
 
 
-def relocate(words, rules):
-    """Aplica as regras aos enderecos dos comandos de imagem."""
+def moved(addr, mapping):
+    for s_, e_, n in mapping:
+        if s_ <= addr < e_:
+            return n + addr - s_
+    return None
+
+
+def relocate(words, mapping):
+    """Leva os enderecos dos comandos de imagem para o lugar novo."""
     out = list(words)
     i = 0
     while i < len(out):
         w0 = out[i]
         op = bits(w0, 56, 6)
         if op in (0x3D, 0x3E, 0x3F):
-            out[i] = (w0 & ~0xFFFFFF) | moved(bits(w0, 0, 24), rules)
+            # Endereco que nenhum desenho nem carga usa fica como esta.
+            n = moved(bits(w0, 0, 24), mapping)
+            if n is not None:
+                out[i] = (w0 & ~0xFFFFFF) | n
         i += cmd_words(op)
     return out
 
@@ -131,36 +194,47 @@ def main():
     ap.add_argument("--info", action="store_true")
     ap.add_argument("--ram", type=int, default=4, choices=(4, 8), help="MB do console (4: sem Expansion Pak)")
     a = ap.parse_args()
-    lists = read_capture(a.capture)
+    lists, frame, first = read_capture(a.capture)
+    if lists is None:
+        sys.exit("nenhum quadro da janela configura o RDP antes de desenhar")
+    # Sem SYNC_FULL no fim (o quadro do jogo continua na janela seguinte) nao
+    # ha interrupcao do DP: acrescenta um.
+    if bits(lists[-1][-1], 56, 6) != 0x29:
+        lists[-1].append(0x29 << 56)
     raw = open(a.capture + ".rdram", "rb").read()
     # A RDRAM do Pandora esta em palavras de 32 bits na ordem do host.
     n = len(raw) // 4
     rdram = struct.pack(">%dI" % n, *struct.unpack("<%dI" % n, raw))
     segs = ranges(lists, len(rdram))
-    rules = RULES[a.ram]
+    total = sum(len(l) for l in lists)
+    need = (total * 8 + PAGE - 1) & ~(PAGE - 1)
+    p = plan(segs, a.ram)
+    if p is None:
+        sys.exit("nao cabe na RAM do console")
+    mapping, free = p
+    # Buffer de comandos: no banco com mais sobra.
+    fb = max(free, key=lambda b: free[b][1] - free[b][0])
+    if free[fb][1] - free[fb][0] < need:
+        sys.exit("sem lugar para os comandos")
+    cmd_at = free[fb][0]
+    # O RDRAM capturado e o do comeco da janela: so serve se o quadro
+    # escolhido for o primeiro dela.
+    if frame != first:
+        sys.exit(f"o primeiro quadro que se basta ({frame}) nao e o primeiro da janela ({first})")
     # Na sequencia inteira: um comando pode atravessar o fim de uma lista.
-    flat = relocate([w for l in lists for w in l], rules)
+    flat = relocate([w for l in lists for w in l], mapping)
     out, k = [], 0
     for l in lists:
         out.append(flat[k : k + len(l)])
         k += len(l)
     lists = out
     mem = bytearray(a.ram << 20)
-    new_segs = []
-    for s, e in segs:
-        t = moved(s, rules)
-        if moved(e - 1, rules) != t + (e - s) - 1 or t < 0x100000 or e - s + t > len(mem):
-            sys.exit(f"trecho {s:06X}-{e:06X} nao cabe")
-        mem[t : t + e - s] = rdram[s:e]
-        new_segs.append([t, t + e - s])
-    segs = sorted(new_segs)
+    segs = []
+    for s_, e_, n in mapping:
+        mem[n : n + e_ - s_] = rdram[s_:e_]
+        segs.append([n, n + e_ - s_])
+    segs.sort()
     rdram = mem
-    total = sum(len(l) for l in lists)
-    # Buffer de comandos: depois do ultimo trecho.
-    need = (total * 8 + PAGE - 1) & ~(PAGE - 1)
-    cmd_at = (max(e for _, e in segs) + 0xFFFF) & ~0xFFFF
-    if cmd_at + need > len(rdram) - 0x40000:  # a pilha da ROM fica no fim
-        sys.exit("sem lugar para os comandos")
     for s, e in segs:
         print(f"trecho {s:06X}-{e:06X} ({(e - s) // 1024} KB)", file=sys.stderr)
     print(f"{len(lists)} listas, {total} palavras; comandos em {cmd_at:06X}", file=sys.stderr)
