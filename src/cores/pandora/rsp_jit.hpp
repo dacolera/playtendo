@@ -29,7 +29,8 @@ public:
     // RSP); devolve os ciclos gastos (0 quando o ponto atual precisa do
     // interpretador). Cada bloco vale para um estado de entrada do pipeline.
     uint32_t run(uint32_t max_cycles);
-    // A IMEM mudou em [offset, offset + size) (bytes, relativos a IMEM).
+    // A IMEM foi escrita em [offset, offset + size) (bytes, relativos a IMEM);
+    // chamar depois da escrita.
     void invalidate(uint32_t offset, uint32_t size);
     void flush();
 
@@ -46,15 +47,19 @@ private:
     Block* lookup(uint32_t pc);
     Block* compile(uint32_t pc);
     bool matches(const Block& b) const;
+    bool words_match(const Block& b) const;  // as palavras da compilacao ainda estao na IMEM
     uint32_t imem_word(uint32_t pc) const;
 
     Rsp& rsp_;
     uint8_t* code_ = nullptr;
     size_t code_cap_ = 0, code_used_ = 0;
+    uint32_t max_span_ = 0;  // maior faixa de IMEM (bytes) conferida por um bloco
     std::vector<std::unique_ptr<Block>> blocks_;
     std::vector<uint32_t> words_;
     std::vector<Block*> cand_[1024];  // versoes ja compiladas por endereco
-    Block* active_[1024] = {};        // versao valida para a IMEM atual
+    // Versoes validas para a IMEM atual, duas por pc (a mais recente na via 0):
+    // um laco costuma chegar ao mesmo pc com dois estados do pipeline.
+    Block* active_[1024][2] = {};
 };
 
 } // namespace playtendo::pandora

@@ -499,13 +499,13 @@ CpuJit::MPage* CpuJit::mpage(uint32_t vpage) {
     return m;
 }
 
-const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped, bool resumed) {
+const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped, bool cached) {
     const uint32_t page = paddr >> 12;
     const bool kuseg = mapped && pc < 0x80000000ull;
     MPage* mp = nullptr;
     if (kuseg) {
         mp = mpage(uint32_t(pc >> 12));
-        const uint32_t tag = (paddr & ~0xFFFu) | (cpu_.tlb_cached(pc) ? 1u : 4u);
+        const uint32_t tag = (paddr & ~0xFFFu) | (cached ? 1u : 4u);
         if (mp->tag != tag) {
             std::fill(std::begin(mp->cell), std::end(mp->cell), nullptr);
             mp->tag = tag;
@@ -517,19 +517,6 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped,
     } else {
         const uint32_t idx = (((uint32_t(pc) >> 29) & 1) << 11) | page;
         if (tbl_[idx] && tbl_[idx][(paddr & 0xFFF) >> 2]) return tbl_[idx][(paddr & 0xFFF) >> 2];
-    }
-    // Retomada no meio de um bloco sem bloco pronto: o interpretador segue
-    // ate o proximo desvio, e o ponto so ganha bloco depois de kResumeVisits
-    // visitas (os que se repetem tanto valem o codigo).
-    if (resumed) {
-        const uint32_t key = uint32_t(pc) | 1u;  // 0 fica para "vazio"
-        const uint32_t h = ((uint32_t(pc) >> 2) * 0x9E3779B1u) >> (32 - kResumeBits);
-        if (resume_pc_[h] != key) {
-            resume_pc_[h] = key;
-            resume_n_[h] = 0;
-        }
-        if (++resume_n_[h] < kResumeVisits) return nullptr;
-        resume_n_[h] = kResumeVisits;
     }
     // O codigo e lido direto da RDRAM: antes, o RDP termina o que escreve ali
     // (a leitura de cada bloco marcado espera o escritor dele).
@@ -543,7 +530,7 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped,
     }
     if (kuseg) {
         mp = mpage(uint32_t(pc >> 12));  // o flush acima pode ter liberado
-        if (!mp->tag) mp->tag = (paddr & ~0xFFFu) | (cpu_.tlb_cached(pc) ? 1u : 4u);
+        if (!mp->tag) mp->tag = (paddr & ~0xFFFu) | (cached ? 1u : 4u);
         mp->cell[(pc & 0xFFF) >> 2] = body;
     } else if (mapped) {
         mapped_[pc] = Mapped{body, paddr, page_gen_[page]};
@@ -557,8 +544,8 @@ const uint8_t* CpuJit::find_or_compile(uint64_t pc, uint32_t paddr, bool mapped,
     return body;
 }
 
-uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped, bool resumed) {
-    const uint8_t* body = find_or_compile(cpu_.s.pc, paddr, mapped, resumed);
+uint32_t CpuJit::run(uint32_t budget, uint32_t paddr, bool mapped, bool cached) {
+    const uint8_t* body = find_or_compile(cpu_.s.pc, paddr, mapped, cached);
     if (!body) return 0;
     cpu_.jctx_.instrs = 0;
     cpu_.jctx_.ram_limit = cpu_.fast_ram_size_ - 4;

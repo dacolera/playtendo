@@ -6,6 +6,7 @@
 // "RSP vector instructions") e os testes RSPTest do PeterLemon.
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <type_traits>
 
@@ -37,7 +38,9 @@ struct RspPipe {
     uint8_t load = 0;     // bit k (k < 2): a emissao k era load
     uint8_t single = 0;   // a emissao anterior tinha desvio: a proxima sai sozinha
     uint8_t pad_[6] = {};
-    bool operator==(const RspPipe&) const = default;
+    // Os 32 bytes de uma vez (sem preenchimento implicito: o mesmo que
+    // comparar campo a campo).
+    bool operator==(const RspPipe& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 };
 static_assert(sizeof(RspPipe) == 32);
 
@@ -90,7 +93,8 @@ public:
     // chamador usa step()). Desligado com trace.
     uint32_t run_jit(uint32_t max_cycles);
     void set_jit_enabled(bool on) { jit_on_ = on; }
-    // Avisar sempre que a IMEM for escrita por fora (DMA, CPU, save state).
+    // Avisar sempre que a IMEM for escrita por fora (DMA, CPU, save state),
+    // depois da escrita.
     void invalidate_imem(uint32_t offset, uint32_t size);
 
     RspState s;

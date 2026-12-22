@@ -1,5 +1,6 @@
 #include "cpu.hpp"
 
+#include <algorithm>
 #include <cfenv>
 #include <cmath>
 #include <limits>
@@ -139,13 +140,31 @@ void Cpu::jit_flush() {
 void Cpu::vtlb_rebuild() {
     for (uint32_t pg : vtlb_used_) vtlb_[pg] = 0;
     vtlb_used_.clear();
-    const uint8_t asid = uint8_t(s.entry_hi);
+    vtlb_fill(0, kVtlbPages);
+}
+
+void Cpu::vtlb_range(int i, uint32_t& p0, uint32_t& p1) const {
+    const TlbEntry& e = s.tlb[i];
+    p0 = p1 = 0;
+    if (!e.global && uint8_t(e.entry_hi) != uint8_t(s.entry_hi)) return;
+    const uint64_t mask = uint64_t(e.page_mask) | 0x1FFF;
+    const uint64_t base = e.entry_hi & 0xC00000FFFFFFE000ull & ~mask;
+    if (base >= 0x80000000ull) return;
+    p0 = uint32_t(base >> 12);
+    p1 = uint32_t(std::min<uint64_t>(base + mask + 1, 0x80000000ull) >> 12);
+}
+
+void Cpu::vtlb_fill(uint32_t p0, uint32_t p1) {
+    if (p0 >= p1) return;
+    if (p1 - p0 < kVtlbPages)
+        for (uint32_t pg = p0; pg < p1; ++pg) vtlb_[pg] = 0;
     for (int i = 31; i >= 0; --i) {
+        uint32_t e0, e1;
+        vtlb_range(i, e0, e1);
+        if (std::max(e0, p0) >= std::min(e1, p1)) continue;
         const TlbEntry& e = s.tlb[i];
-        if (!e.global && uint8_t(e.entry_hi) != asid) continue;
         const uint64_t mask = uint64_t(e.page_mask) | 0x1FFF;
-        const uint64_t base = e.entry_hi & 0xC00000FFFFFFE000ull & ~mask;
-        if (base >= 0x80000000ull) continue;
+        const uint64_t base = uint64_t(e0) << 12;
         const uint64_t half = (mask + 1) >> 1;
         for (uint32_t h = 0; h < 2; ++h) {
             const uint64_t va = base + h * half;
@@ -154,10 +173,11 @@ void Cpu::vtlb_rebuild() {
             const uint64_t frame = (uint64_t((lo >> 6) & 0xFFFFF) << 12) & ~(half - 1);
             const bool ok = (lo & 2) && ((lo >> 3) & 7) != 2 && frame + half <= 0x20000000ull;
             const uint32_t flags = ok ? 1u | ((lo & 4) ? 2u : 0u) : 0u;
-            for (uint64_t off = 0; off < half; off += 4096) {
-                const uint32_t pg = uint32_t((va + off) >> 12);
-                vtlb_[pg] = flags ? uint32_t(frame + off) | flags : 0;
-                vtlb_used_.push_back(pg);
+            const uint32_t h0 = std::max(uint32_t(va >> 12), p0), h1 = std::min(uint32_t((va + half) >> 12), p1);
+            for (uint32_t pg = h0; pg < h1; ++pg) {
+                const uint32_t v = flags ? uint32_t(frame + (uint64_t(pg) << 12) - va) | flags : 0;
+                if (v && !vtlb_[pg]) vtlb_used_.push_back(pg);
+                vtlb_[pg] = v;
             }
         }
     }
@@ -263,7 +283,17 @@ bool Cpu::translate(uint64_t vaddr, Access acc, uint32_t& paddr) {
     if (!wide) {
         if (vaddr != sext32(uint32_t(vaddr))) { address_error(vaddr, acc); return false; }
         const uint32_t a = uint32_t(vaddr);
-        if (a < 0x80000000u) return tlb_lookup(vaddr, acc, paddr, true);
+        if (a < 0x80000000u) {
+            // A vtlb ja tem a resposta da TLB para pagina valida e com cache
+            // (e gravavel, para store); o resto, incluindo as excecoes, pela busca.
+            const uint32_t v = vtlb_[a >> 12];
+            if ((v & 1) && (acc != Access::Store || (v & 2))) {
+                paddr = (v & ~0xFFFu) | (a & 0xFFF);
+                cached_ = true;
+                return true;
+            }
+            return tlb_lookup(vaddr, acc, paddr, true);
+        }
         if (!kernel) {
             if (super && a >= 0xC0000000u && a < 0xE0000000u) return tlb_lookup(vaddr, acc, paddr, true);
             address_error(vaddr, acc);
@@ -616,6 +646,8 @@ void Cpu::cop0(uint32_t op) {
         const uint32_t idx = ((op & 0x3F) == 0x02 ? s.index : s.random) & 63;
         if (idx >= 32) return;
         TlbEntry& e = s.tlb[idx];
+        uint32_t o0, o1;
+        vtlb_range(int(idx), o0, o1);
         // A mascara guarda um bit por par (o de cima), copiado para o de
         // baixo; o PFN tem 20 bits; G vale para a entrada so com G0 e G1.
         uint32_t pm = s.page_mask & (0xAAAu << 13);
@@ -625,7 +657,16 @@ void Cpu::cop0(uint32_t op) {
         e.global = uint8_t(s.entry_lo0 & s.entry_lo1 & 1);
         e.lo0 = uint32_t(s.entry_lo0) & 0x03FFFFFEu;
         e.lo1 = uint32_t(s.entry_lo1) & 0x03FFFFFEu;
-        vtlb_rebuild();
+        // So as paginas da entrada antiga e da nova mudam na vtlb (a lista de
+        // paginas usadas cresce com repeticoes: de tempos em tempos, do zero).
+        if (vtlb_used_.size() > kVtlbPages / 4) {
+            vtlb_rebuild();
+        } else {
+            uint32_t n0, n1;
+            vtlb_range(int(idx), n0, n1);
+            vtlb_fill(o0, o1);
+            vtlb_fill(n0, n1);
+        }
         return;
     }
     case 0x08: {  // TLBP
@@ -798,9 +839,21 @@ uint32_t Cpu::run(uint32_t budget) {
                 ok = true;
             } else {
                 // Codigo mapeado (kuseg, kseg2/3) no modo de 32 bits: a mesma
-                // traducao que step() faria, sem tomar excecao aqui.
+                // traducao que step() faria, sem tomar excecao aqui. Em kuseg a
+                // copia da TLB (vtlb) ja traz a pagina valida e com cache, como
+                // tlb_lookup acharia; sem ela, a busca na TLB.
                 mapped = true;
-                ok = !(s.status & 0x80) && pc == sext32(uint32_t(pc)) && tlb_lookup(pc, Access::Fetch, pa, false);
+                ok = false;
+                if (!(s.status & 0x80) && pc == sext32(uint32_t(pc))) {
+                    const uint32_t v = pc < 0x80000000ull ? vtlb_[pc >> 12] : 0;
+                    if (v & 1) {
+                        pa = (v & ~0xFFFu) | (uint32_t(pc) & 0xFFF);
+                        cached_ = true;
+                        ok = true;
+                    } else {
+                        ok = tlb_lookup(pc, Access::Fetch, pa, false);
+                    }
+                }
             }
             // Fora do modo kernel (jogos nao usam) tudo fica com o interpretador.
             if (ok && kernel_mode() && pa + 4 <= fast_ram_size_) {
@@ -814,22 +867,17 @@ uint32_t Cpu::run(uint32_t budget) {
                     const uint64_t to_compare = (k ? uint64_t(k) : (1ull << 32)) * 2 - s.count_half;
                     uint64_t cap = budget - used;
                     if (to_compare < cap) cap = to_compare;
-                    const uint32_t c = jit_->run(uint32_t(cap), pa, mapped, jit_resumed_);
+                    // cached_: a traducao acima (C da entrada da TLB, se mapeado).
+                    const uint32_t c = jit_->run(uint32_t(cap), pa, mapped, cached_);
                     if (c) {
                         advance(jctx_.instrs, c);
                         used += c;
-                        // Fim do orcamento ou pedido de saida: o bloco pode ter
-                        // parado no meio, e o pc seguinte e uma retomada.
-                        jit_resumed_ = c >= cap || jctx_.exit;
                         continue;
                     }
                 }
             }
         }
         used += step();
-        // Depois de um desvio (e do delay slot dele) o pc volta a ser um comeco
-        // natural de bloco.
-        if (s.branch) jit_resumed_ = false;
     }
     return used;
 }
