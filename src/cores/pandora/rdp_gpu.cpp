@@ -19,36 +19,42 @@ std::unique_ptr<RdpGpu> RdpGpu::create(std::string* err) {
     g->vk_ = gfx::VkCompute::create(err);
     if (!g->vk_) return nullptr;
     gfx::VkCompute& vk = *g->vk_;
-    if (!vk.alloc_host(sizeof(GpuState) * kMaxStates, g->states_buf_) ||
-        !vk.alloc_host(sizeof(GpuItem) * kMaxItems, g->items_buf_) ||
-        !vk.alloc_host(sizeof(uint32_t) * kMaxRows, g->rows_buf_) || !vk.alloc_host(4096 * kMaxTmem, g->tmem_buf_) ||
-        !vk.alloc_host(sizeof(int32_t) * 4 * kMaxItems, g->comb_buf_, true)) {
-        if (err) *err = "sem memoria para as listas do RDP";
-        return nullptr;
-    }
+    for (int k = 0; k < 2; ++k)
+        if (!vk.alloc_host(sizeof(GpuState) * kMaxStates, g->states_buf_[k]) ||
+            !vk.alloc_host(sizeof(GpuItem) * kMaxItems, g->items_buf_[k]) ||
+            !vk.alloc_host(sizeof(uint32_t) * kMaxRows, g->rows_buf_[k]) || !vk.alloc_host(4096 * kMaxTmem, g->tmem_buf_[k]) ||
+            !vk.alloc_host(sizeof(int32_t) * 4 * kMaxItems, g->comb_buf_[k], true)) {
+            if (err) *err = "sem memoria para as listas do RDP";
+            return nullptr;
+        }
     return g;
 }
 
 RdpGpu::~RdpGpu() {
     if (!vk_) return;
     vk_->wait();
-    vk_->destroy(pipe_);
-    for (auto* b : {&rdram_buf_, &hidden_buf_, &rdram_dev_, &hidden_dev_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_})
-        vk_->release(*b);
+    for (auto& p : pipe_) vk_->destroy(p);
+    for (auto* b : {&rdram_buf_, &hidden_buf_, &rdram_dev_, &hidden_dev_}) vk_->release(*b);
+    for (int k = 0; k < 2; ++k)
+        for (auto* b : {&states_buf_[k], &items_buf_[k], &rows_buf_[k], &tmem_buf_[k], &comb_buf_[k]}) vk_->release(*b);
 }
 
 bool RdpGpu::bind(uint8_t* rdram, uint32_t rdram_size, size_t rdram_bytes, uint8_t* hidden, uint32_t hidden_size,
                   size_t hidden_bytes) {
     finish();
-    vk_->destroy(pipe_);
+    for (auto& p : pipe_) vk_->destroy(p);
     for (auto* b : {&rdram_buf_, &hidden_buf_, &rdram_dev_, &hidden_dev_}) vk_->release(*b);
     if (!vk_->import_host(rdram, rdram_bytes, rdram_buf_) || !vk_->import_host(hidden, hidden_bytes, hidden_buf_) ||
         !vk_->alloc_device(rdram_bytes, rdram_dev_) || !vk_->alloc_device(hidden_bytes, hidden_dev_))
         return false;
     rdram_size_ = rdram_size;
     hidden_size_ = hidden_size;
-    return vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv, {&rdram_dev_, &hidden_dev_, &states_buf_, &items_buf_, &rows_buf_, &tmem_buf_, &comb_buf_},
-                                sizeof(Push), pipe_);
+    for (int k = 0; k < 2; ++k)
+        if (!vk_->create_pipeline(kRdpSpv, sizeof kRdpSpv,
+                                  {&rdram_dev_, &hidden_dev_, &states_buf_[k], &items_buf_[k], &rows_buf_[k], &tmem_buf_[k], &comb_buf_[k]},
+                                  sizeof(Push), pipe_[k]))
+            return false;
+    return true;
 }
 
 // Versao atual da TMEM no lote: uma copia nova se ela mudou desde a ultima.
@@ -61,6 +67,7 @@ uint32_t RdpGpu::tmem_version() {
 }
 
 uint32_t RdpGpu::state(const GpuState& in) {
+    remap_ = false;
     GpuState st = in;
     if (states_.size() >= kMaxStates) flush();
     st.tmem_ver = tmem_ ? tmem_version() : 0;
@@ -95,17 +102,23 @@ uint32_t RdpGpu::state(const GpuState& in) {
     return uint32_t(states_.size() - 1);
 }
 
-void RdpGpu::item(const GpuItem& it) {
+void RdpGpu::item(const GpuItem& in) {
+    GpuItem it = in;
+    if (remap_ && it.state == remap_from_) it.state = remap_to_;
     Segment& sg = segs_.back();
     sg.ymin = std::min(sg.ymin, it.y);
     sg.ymax = std::max(sg.ymax, it.y);
     sg.xmax = std::max(sg.xmax, it.x1);
     items_.push_back(it);
-    if (items_.size() >= kMaxItems) {
-        // A fila cheia vai inteira; o estado atual continua valendo depois.
+    if (items_.size() >= (flush_every_ ? flush_every_ : kMaxItems)) {
+        // A fila cheia vai inteira; o estado atual continua valendo depois,
+        // com o indice dele no lote novo para o resto da primitiva.
         const GpuState cur = states_[it.state];
         flush();
-        state(cur);
+        const uint32_t to = state(cur);
+        remap_ = true;
+        remap_from_ = in.state;
+        remap_to_ = to;
     }
 }
 
@@ -118,10 +131,14 @@ void RdpGpu::flush() {
     }
     items_total_ += items_.size();
     ++submits_total_;
+    // O slot da vez e o do lote mais antigo: os buffers dele so sao
+    // reescritos depois que ele acaba (collect). O outro lote segue na GPU.
+    const int sl = vk_->slot();
+    collect(sl);
     upload_and_dispatch();
     vk_->submit();
-    inflight_items_ = uint32_t(items_.size());
-    inflight_segs_.swap(segs_);
+    inflight_items_[sl] = uint32_t(items_.size());
+    inflight_segs_[sl].swap(segs_);
     states_.clear();
     items_.clear();
     segs_.clear();
@@ -133,19 +150,38 @@ void RdpGpu::finish() {
     wait_and_collect();
 }
 
-// Espera o lote enviado e copia o COMBINED do ultimo item que desenhou algum
-// pixel em 1 ou 2 ciclos (a GPU grava -1 nos outros).
+bool RdpGpu::finish_for(uint64_t ns) {
+    flush();
+    const int older = vk_->slot();
+    for (int sl : {older, older ^ 1}) {
+        if (!vk_->wait_slot_for(sl, ns)) return false;
+        collect(sl);
+    }
+    return true;
+}
+
+// Espera os lotes enviados, do mais antigo (o do slot da vez) ao mais novo.
 void RdpGpu::wait_and_collect() {
+    const int older = vk_->slot();
+    collect(older);
+    collect(older ^ 1);
     vk_->wait();
-    inflight_segs_.clear();
-    if (!inflight_items_) return;
-    const auto* c = static_cast<const int32_t*>(comb_buf_.map);
-    for (uint32_t i = inflight_items_; i-- > 0;) {
+}
+
+// Espera o lote do slot e copia o COMBINED do ultimo item que desenhou algum
+// pixel em 1 ou 2 ciclos (a GPU grava -1 nos outros). Chamado na ordem de
+// envio, o COMBINED que fica e o do lote mais novo que desenhou.
+void RdpGpu::collect(int slot) {
+    vk_->wait_slot(slot);
+    inflight_segs_[slot].clear();
+    if (!inflight_items_[slot]) return;
+    const auto* c = static_cast<const int32_t*>(comb_buf_[slot].map);
+    for (uint32_t i = inflight_items_[slot]; i-- > 0;) {
         if (c[i * 4] < 0) continue;
         if (comb_) std::copy(c + i * 4, c + i * 4 + 4, comb_);
         break;
     }
-    inflight_items_ = 0;
+    inflight_items_[slot] = 0;
 }
 
 int RdpGpu::seg_ranges(const Segment& sg, Range (&out)[4]) {
@@ -188,21 +224,22 @@ bool RdpGpu::seg_writes(const Segment& sg, uint64_t lo, uint64_t hi) {
 
 bool RdpGpu::writes(uint64_t lo, uint64_t hi) const {
     // Faixa que da a volta nos 24 bits pode cair em qualquer lugar.
-    if (hi > 0x1000000 || lo >= hi) return !segs_.empty() || !inflight_segs_.empty();
+    if (hi > 0x1000000 || lo >= hi) return !segs_.empty() || !inflight_segs_[0].empty() || !inflight_segs_[1].empty();
     for (const Segment& sg : segs_)
         if (seg_writes(sg, lo, hi)) return true;
-    for (const Segment& sg : inflight_segs_)
-        if (seg_writes(sg, lo, hi)) return true;
+    for (const auto& v : inflight_segs_)
+        for (const Segment& sg : v)
+            if (seg_writes(sg, lo, hi)) return true;
     return false;
 }
 
 // Listas por linha de cada trecho (contagem por y, depois os indices na
 // ordem dos itens) e um despacho por trecho, com barreira entre eles.
 void RdpGpu::upload_and_dispatch() {
-    wait_and_collect();  // os buffers das listas ainda podem estar com a GPU
-    std::memcpy(states_buf_.map, states_.data(), states_.size() * sizeof(GpuState));
-    std::memcpy(items_buf_.map, items_.data(), items_.size() * sizeof(GpuItem));
-    std::memcpy(tmem_buf_.map, tmem_vers_.data(), size_t(ntmem_) * 4096);
+    const int sl = vk_->slot();  // o lote desse slot ja acabou (flush)
+    std::memcpy(states_buf_[sl].map, states_.data(), states_.size() * sizeof(GpuState));
+    std::memcpy(items_buf_[sl].map, items_.data(), items_.size() * sizeof(GpuItem));
+    std::memcpy(tmem_buf_[sl].map, tmem_vers_.data(), size_t(ntmem_) * 4096);
     rows_.clear();
     ranges_.clear();
     // Linhas y0..y1 do trecho: cor (com a largura em bytes de cada modo
@@ -278,7 +315,7 @@ void RdpGpu::upload_and_dispatch() {
             r = e + 1;
         }
     }
-    std::memcpy(rows_buf_.map, rows_.data(), rows_.size() * sizeof(uint32_t));
+    std::memcpy(rows_buf_[sl].map, rows_.data(), rows_.size() * sizeof(uint32_t));
 
     // Faixas de RDRAM do lote (cortadas no tamanho dela, como o shader faz) e
     // as dos bits ocultos (um byte por 2 da RDRAM), juntas e sem sobreposicao.
@@ -307,7 +344,7 @@ void RdpGpu::upload_and_dispatch() {
     vk_->barrier_transfer_compute(true);
     for (size_t d = 0; d < disps.size(); ++d) {
         if (d) vk_->barrier();
-        vk_->dispatch(pipe_, &disps[d].p, disps[d].p.nrows);
+        vk_->dispatch(pipe_[sl], &disps[d].p, disps[d].p.nrows);
     }
     vk_->barrier_transfer_compute(false);
     copy(rdram_dev_, rdram_buf_, ranges_);

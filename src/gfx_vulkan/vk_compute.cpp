@@ -212,19 +212,22 @@ std::unique_ptr<VkCompute> VkCompute::create(std::string* err) {
     auto cai = vk_init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
     cai.commandPool = pool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (f.vkAllocateCommandBuffers(dev, &cai, &cmd) != VK_SUCCESS) return fail("vkAllocateCommandBuffers falhou");
-    c->cmd_ = U(cmd);
-    auto fci = vk_init<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
-    VkFence fence = VK_NULL_HANDLE;
-    if (f.vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) return fail("vkCreateFence falhou");
-    c->fence_ = U(fence);
-    // Dois carimbos de tempo por envio (inicio e fim): o tempo da GPU sai em gpu_seconds().
+    cai.commandBufferCount = 2;
+    VkCommandBuffer cmd[2] = {};
+    if (f.vkAllocateCommandBuffers(dev, &cai, cmd) != VK_SUCCESS) return fail("vkAllocateCommandBuffers falhou");
+    for (int k = 0; k < 2; ++k) {
+        c->cmd_[k] = U(cmd[k]);
+        auto fci = vk_init<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+        VkFence fence = VK_NULL_HANDLE;
+        if (f.vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS) return fail("vkCreateFence falhou");
+        c->fence_[k] = U(fence);
+    }
+    // Dois carimbos de tempo por envio (inicio e fim) em cada slot: o tempo da
+    // GPU sai em gpu_seconds().
     if (ts) {
         auto qpi = vk_init<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
         qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpi.queryCount = 2;
+        qpi.queryCount = 4;
         VkQueryPool qp = VK_NULL_HANDLE;
         if (f.vkCreateQueryPool(dev, &qpi, nullptr, &qp) == VK_SUCCESS) c->query_ = U(qp);
     }
@@ -237,7 +240,8 @@ VkCompute::~VkCompute() {
     if (device_) {
         VkDevice dev = H<VkDevice>(device_);
         f.vkDeviceWaitIdle(dev);
-        if (fence_) f.vkDestroyFence(dev, H<VkFence>(fence_), nullptr);
+        for (uint64_t fe : fence_)
+            if (fe) f.vkDestroyFence(dev, H<VkFence>(fe), nullptr);
         if (query_) f.vkDestroyQueryPool(dev, H<VkQueryPool>(query_), nullptr);
         if (pool_) f.vkDestroyCommandPool(dev, H<VkCommandPool>(pool_), nullptr);
         f.vkDestroyDevice(dev, nullptr);
@@ -352,7 +356,7 @@ void VkCompute::copy(const Buffer& src, const Buffer& dst, const std::vector<Reg
     begin();
     std::vector<VkBufferCopy> r(regions.size());
     for (size_t i = 0; i < regions.size(); ++i) r[i] = VkBufferCopy{regions[i].src, regions[i].dst, regions[i].size};
-    f_->vkCmdCopyBuffer(H<VkCommandBuffer>(cmd_), H<VkBuffer>(src.buf), H<VkBuffer>(dst.buf), uint32_t(r.size()), r.data());
+    f_->vkCmdCopyBuffer(H<VkCommandBuffer>(cmd_[cur_]), H<VkBuffer>(src.buf), H<VkBuffer>(dst.buf), uint32_t(r.size()), r.data());
 }
 
 void VkCompute::barrier_transfer_compute(bool to_compute) {
@@ -370,7 +374,7 @@ void VkCompute::barrier_transfer_compute(bool to_compute) {
         src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
-    f_->vkCmdPipelineBarrier(H<VkCommandBuffer>(cmd_), src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    f_->vkCmdPipelineBarrier(H<VkCommandBuffer>(cmd_[cur_]), src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void VkCompute::release(Buffer& b) {
@@ -467,22 +471,31 @@ void VkCompute::destroy(Pipeline& p) {
 
 void VkCompute::begin() {
     if (recording_) return;
-    wait();
-    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_);
+    wait_slot(cur_);
+    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_[cur_]);
     f_->vkResetCommandBuffer(cmd, 0);
     auto bi = vk_init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     f_->vkBeginCommandBuffer(cmd, &bi);
-    if (query_) {
-        f_->vkCmdResetQueryPool(cmd, H<VkQueryPool>(query_), 0, 2);
-        f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, H<VkQueryPool>(query_), 0);
-    }
+    const uint32_t q = uint32_t(cur_) * 2;
+    if (query_) f_->vkCmdResetQueryPool(cmd, H<VkQueryPool>(query_), q, 2);
+    // O lote anterior pode ainda estar na GPU: tudo o que ele le e grava
+    // (copias e shaders) acaba antes de qualquer comando deste.
+    auto mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                       VK_ACCESS_TRANSFER_WRITE_BIT;
+    const VkPipelineStageFlags st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    f_->vkCmdPipelineBarrier(cmd, st, st, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    // Inicio do lote: quando tudo o que veio antes na fila acabou (com o
+    // lote anterior ainda na GPU, o tempo de espera nao conta).
+    if (query_) f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, H<VkQueryPool>(query_), q);
     recording_ = true;
 }
 
 void VkCompute::dispatch(const Pipeline& p, const void* push, uint32_t gx, uint32_t gy, uint32_t gz) {
     begin();
-    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_);
+    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_[cur_]);
     f_->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, H<VkPipeline>(p.pipe));
     VkDescriptorSet ds = H<VkDescriptorSet>(p.set);
     f_->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, H<VkPipelineLayout>(p.layout), 0, 1, &ds, 0, nullptr);
@@ -496,33 +509,53 @@ void VkCompute::barrier() {
     auto mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    f_->vkCmdPipelineBarrier(H<VkCommandBuffer>(cmd_), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    f_->vkCmdPipelineBarrier(H<VkCommandBuffer>(cmd_[cur_]), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void VkCompute::submit() {
     if (!recording_) return;
-    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_);
+    VkCommandBuffer cmd = H<VkCommandBuffer>(cmd_[cur_]);
     // As escritas dos shaders e das copias ficam visiveis para o host depois da fence.
     auto mb = vk_init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     f_->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    if (query_) f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, H<VkQueryPool>(query_), 1);
+    if (query_) f_->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, H<VkQueryPool>(query_), uint32_t(cur_) * 2 + 1);
     f_->vkEndCommandBuffer(cmd);
     recording_ = false;
     auto si = vk_init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    f_->vkQueueSubmit(H<VkQueue>(queue_), 1, &si, H<VkFence>(fence_));
-    pending_ = true;
+    f_->vkQueueSubmit(H<VkQueue>(queue_), 1, &si, H<VkFence>(fence_[cur_]));
+    pending_[cur_] = true;
+    if (order_[0] < 0) order_[0] = cur_;
+    else order_[1] = cur_;
+    cur_ ^= 1;
 }
 
 void VkCompute::wait() {
-    if (!pending_) return;
+    // Do mais antigo ao mais novo (wait_slot tira o slot da ordem).
+    while (order_[0] >= 0) wait_slot(order_[0]);
+}
+
+bool VkCompute::wait_slot_for(int slot, uint64_t ns) {
+    if (!pending_[slot]) return true;
+    if (order_[0] != slot) return false;  // o mais antigo vem antes
     VkDevice dev = H<VkDevice>(device_);
-    VkFence fence = H<VkFence>(fence_);
+    VkFence fence = H<VkFence>(fence_[slot]);
+    if (f_->vkWaitForFences(dev, 1, &fence, VK_TRUE, ns) != VK_SUCCESS) return false;
+    wait_slot(slot);  // ja acabou: so a contabilidade
+    return true;
+}
+
+void VkCompute::wait_slot(int slot) {
+    if (!pending_[slot]) return;
+    // Os lotes acabam na ordem de envio: um mais antigo que este acaba antes.
+    if (order_[0] != slot && order_[0] >= 0) wait_slot(order_[0]);
+    VkDevice dev = H<VkDevice>(device_);
+    VkFence fence = H<VkFence>(fence_[slot]);
     // Lotes pequenos acabam em dezenas de microssegundos: consultar a fence
     // por ate 250 us sai bem mais cedo que dormir em vkWaitForFences.
     const auto t0 = std::chrono::steady_clock::now();
@@ -531,10 +564,12 @@ void VkCompute::wait() {
     }
     f_->vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     f_->vkResetFences(dev, 1, &fence);
-    pending_ = false;
+    pending_[slot] = false;
+    order_[0] = order_[1];
+    order_[1] = -1;
     if (query_) {
         uint64_t t[2] = {0, 0};
-        if (f_->vkGetQueryPoolResults(dev, H<VkQueryPool>(query_), 0, 2, sizeof t, t, sizeof(uint64_t),
+        if (f_->vkGetQueryPoolResults(dev, H<VkQueryPool>(query_), uint32_t(slot) * 2, 2, sizeof t, t, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
             gpu_ns_ += double(t[1] - t[0]) * ts_period_;
     }

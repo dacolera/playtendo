@@ -60,9 +60,18 @@ public:
     void copy(const Buffer& src, const Buffer& dst, const std::vector<Region>& regions);  // regioes de dst sem sobreposicao
     // Copias visiveis para os despachos seguintes (true) ou escritas dos despachos para as copias seguintes (false).
     void barrier_transfer_compute(bool to_compute);
+    // Dois lotes podem estar na GPU ao mesmo tempo (slots 0 e 1, em
+    // alternancia): begin espera so o lote que usou o slot da vez, e cada lote
+    // comeca com uma barreira que o poe depois do anterior.
     void submit();
-    void wait();
-    bool busy() const { return pending_; }
+    void wait();                  // todos os lotes enviados
+    void wait_slot(int slot);     // so o lote daquele slot
+    // Como wait_slot, mas desiste depois de ns nanossegundos (false: o lote
+    // ainda esta na GPU). Os lotes mais antigos que ele ja tem de ter acabado.
+    bool wait_slot_for(int slot, uint64_t ns);
+    int slot() const { return cur_; }  // slot do proximo lote gravado
+    bool busy() const { return pending_[0] || pending_[1]; }
+    bool busy_slot(int slot) const { return pending_[slot]; }
     // Tempo somado de execucao na GPU dos envios ja esperados (0 sem carimbos de tempo).
     double gpu_seconds() const { return gpu_ns_ * 1e-9; }
 
@@ -71,11 +80,14 @@ private:
     struct Fns;
     std::unique_ptr<Fns> f_;
     void* lib_ = nullptr;
-    uint64_t instance_ = 0, phys_ = 0, device_ = 0, queue_ = 0, pool_ = 0, cmd_ = 0, fence_ = 0, query_ = 0;
+    uint64_t instance_ = 0, phys_ = 0, device_ = 0, queue_ = 0, pool_ = 0, query_ = 0;
+    uint64_t cmd_[2] = {}, fence_[2] = {};
+    int cur_ = 0;
+    int order_[2] = {-1, -1};  // slots enviados, do mais antigo ao mais novo
     double ts_period_ = 0, gpu_ns_ = 0;
     uint32_t family_ = 0;
     size_t import_align_ = 4096;
-    bool recording_ = false, pending_ = false;
+    bool recording_ = false, pending_[2] = {};
     bool wave32_ = false;  // pipelines com subgrupo de 32 (VK_EXT_subgroup_size_control)
     std::string name_;
     uint32_t memory_type(uint32_t bits, uint32_t want, uint32_t avoid = 0) const;

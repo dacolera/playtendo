@@ -93,13 +93,19 @@ public:
     // Registro de estado para os proximos itens (repete o ultimo se igual).
     uint32_t state(const GpuState& st);
     void item(const GpuItem& it);
-    bool pending() const { return !items_.empty() || inflight_items_ || vk_->busy(); }
+    bool pending() const { return !items_.empty() || inflight_items_[0] || inflight_items_[1] || vk_->busy(); }
     // Estatistica: itens e envios desde a criacao.
     uint64_t items_total() const { return items_total_; }
     uint64_t submits_total() const { return submits_total_; }
     // Envia o que esta na fila (sem esperar) / envia e espera.
     void flush();
     void finish();
+    // Envia o que falta e espera os lotes por ate ns nanossegundos: true se
+    // todos acabaram (como finish), false se algum ainda esta na GPU.
+    bool finish_for(uint64_t ns);
+    // Teste: envia o lote a cada n itens (0: so com a fila cheia), para ter
+    // varios lotes na GPU dentro de uma lista.
+    void set_flush_every(uint32_t n) { flush_every_ = n; }
 
 private:
     RdpGpu() = default;
@@ -117,7 +123,9 @@ private:
     static int seg_ranges(const Segment& sg, Range (&out)[4]);  // devolve quantas
     static bool seg_writes(const Segment& sg, uint64_t lo, uint64_t hi);
     uint32_t tmem_version();
-    std::vector<Segment> inflight_segs_;
+    // Ate dois lotes na GPU (os slots do VkCompute): cada um com seus
+    // buffers de listas, o seu conjunto de descritores e o que ele grava.
+    std::vector<Segment> inflight_segs_[2];
     std::vector<uint8_t> tmem_vers_;
     uint32_t ntmem_ = 0;
     void upload_and_dispatch();
@@ -127,20 +135,26 @@ private:
     // seus trechos e as copia de volta no fim: pixel a pixel pelo PCIe era
     // ordens de grandeza mais lento.
     gfx::VkCompute::Buffer rdram_buf_, hidden_buf_, rdram_dev_, hidden_dev_;
-    gfx::VkCompute::Buffer states_buf_, items_buf_, rows_buf_, tmem_buf_, comb_buf_;
+    gfx::VkCompute::Buffer states_buf_[2], items_buf_[2], rows_buf_[2], tmem_buf_[2], comb_buf_[2];
     std::vector<Range> ranges_;
     std::vector<gfx::VkCompute::Region> regions_;
     const uint8_t* tmem_ = nullptr;
     int32_t* comb_ = nullptr;
-    uint32_t inflight_items_ = 0;  // itens do lote enviado (a GPU grava um COMBINED por item)
-    void wait_and_collect();
-    gfx::VkCompute::Pipeline pipe_;
+    uint32_t inflight_items_[2] = {};  // itens de cada lote enviado (a GPU grava um COMBINED por item)
+    void wait_and_collect();           // todos os lotes, na ordem de envio
+    void collect(int slot);            // so o lote daquele slot (o mais antigo)
+    gfx::VkCompute::Pipeline pipe_[2];
     uint32_t rdram_size_ = 0, hidden_size_ = 0;
     std::vector<GpuState> states_;
     std::vector<GpuItem> items_;
     std::vector<Segment> segs_;
     std::vector<uint32_t> rows_;
     uint64_t items_total_ = 0, submits_total_ = 0;
+    uint32_t flush_every_ = 0;
+    // Depois de um envio no meio de uma primitiva: o indice de estado que ela
+    // ainda usa (from) vira o do lote novo (to), ate o proximo state().
+    bool remap_ = false;
+    uint32_t remap_from_ = 0, remap_to_ = 0;
     static constexpr uint32_t kMaxStates = 1u << 16, kMaxItems = 1u << 18, kMaxRows = 1u << 21, kMaxSegs = 512, kMaxTmem = 256;
 };
 

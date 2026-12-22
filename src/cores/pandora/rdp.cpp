@@ -2308,21 +2308,28 @@ void Rdp::async_loop() {
             }
         }
         if (gpu_) {
-            // Mais listas na fila e ninguem esperando: o lote vai para a GPU e
-            // a proxima lista ja roda aqui enquanto isso; o progresso das duas
-            // sai quando a GPU acabar. Fila vazia ou alguem esperando: espera.
-            bool more;
-            {
-                std::lock_guard<std::mutex> lk(qm_);
-                more = !queue_.empty();
+            // O lote vai para a GPU e a thread espera ela acabar, mas uma
+            // lista que chegue antes ja roda aqui (o progresso das duas sai
+            // quando a GPU acabar), a nao ser que alguem espere o fim do
+            // desenho: ai so a GPU.
+            gpu_->flush();
+            bool more = false;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lk(qm_);
+                    more = !queue_.empty();
+                }
+                if (more && !waiting_done_.load(std::memory_order_seq_cst)) break;
+                if (gpu_->finish_for(50000)) {
+                    more = false;
+                    break;
+                }
             }
-            if (more && !waiting_.load(std::memory_order_seq_cst)) {
-                gpu_->flush();
+            if (more) {
                 deferred_done_ += work_.size();
                 work_.clear();
                 continue;
             }
-            gpu_->finish();
             done_seq_.store(exec_seq_, std::memory_order_seq_cst);
         }
         done_.fetch_add(work_.size() + deferred_done_, std::memory_order_release);
@@ -2347,10 +2354,12 @@ void Rdp::sync_load(uint32_t block) {
 #endif
         }
         if (!reached()) {
+            waiting_done_.store(true, std::memory_order_seq_cst);
             waiting_.store(true, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lk(qm_);
             done_cv_.wait(lk, reached);
             waiting_.store(false, std::memory_order_relaxed);
+            waiting_done_.store(false, std::memory_order_relaxed);
         }
     }
     ld_marks_[block] = 0;  // nada pendente escreve mais ali
@@ -2371,10 +2380,12 @@ void Rdp::sync_store(uint32_t block) {
 #endif
         }
         if (!reached()) {
+            waiting_done_.store(written, std::memory_order_seq_cst);
             waiting_.store(true, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lk(qm_);
             done_cv_.wait(lk, reached);
             waiting_.store(false, std::memory_order_relaxed);
+            waiting_done_.store(false, std::memory_order_relaxed);
         }
     }
     st_marks_[block] = 0;  // nada pendente le nem escreve mais ali
@@ -2389,10 +2400,12 @@ void Rdp::sync_slow() {
 #endif
         }
         if (done_.load(std::memory_order_acquire) != submitted_) {
+            waiting_done_.store(true, std::memory_order_seq_cst);
             waiting_.store(true, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lk(qm_);
             done_cv_.wait(lk, [&] { return done_.load(std::memory_order_acquire) == submitted_; });
             waiting_.store(false, std::memory_order_relaxed);
+            waiting_done_.store(false, std::memory_order_relaxed);
         }
     }
     if (marked_) {
