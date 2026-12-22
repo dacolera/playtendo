@@ -260,22 +260,87 @@ void CpuJit::build_trampoline() {
 void CpuJit::build_mem_stubs(uint32_t ram_size) {
     flush();
     Emitter e(code_ + tramp_base_, code_cap_ - tramp_base_);
-    auto mark_check = [&](const uint8_t* arr) {
+    auto mark_check = [&](const uint8_t* arr, Reg idx = RDX, Reg tmp = R8) {
         const int64_t d = int64_t(reinterpret_cast<intptr_t>(arr) - reinterpret_cast<intptr_t>(&cpu_));
         if (d == int64_t(int32_t(d))) {
-            e.cmp8_mid_imm(R12, RDX, int32_t(d), 0);
+            e.cmp8_mid_imm(R12, idx, int32_t(d), 0);
         } else {
-            e.mov_r64_imm(R8, uint64_t(arr));
-            e.cmp8_mi_imm(R8, RDX, 0);
+            e.mov_r64_imm(tmp, uint64_t(arr));
+            e.cmp8_mi_imm(tmp, idx, 0);
         }
+    };
+    constexpr int32_t kDtag = int32_t(offsetof(CpuState, dtag));
+    constexpr int32_t kDdirty = int32_t(offsetof(CpuState, ddirty));
+    constexpr int32_t kDdata = int32_t(offsetof(CpuState, ddata));
+    // Falha no cache de dados, fora da linha (depois do ret do lento), com o
+    // mesmo efeito de Cpu::dcache_access: a linha suja volta para a RDRAM e a
+    // nova enche dela, pelos mesmos caminhos curtos de dline_writeback e
+    // dline_fill. Qualquer guarda que falhe (marca do RDP, linha de codigo,
+    // fora da RDRAM) vai para o lento antes de mudar o estado. Entrada: edx =
+    // indice * 4, r8d = etiqueta nova, ecx = fisico, eax = virtual, r10 = valor;
+    // usa rsi, rdi, r9, r11 e xmm0 e volta para o acerto.
+    auto dmiss = [&](Label& miss, Label& back, Label& slow) {
+        Label no_wb;
+        e.bind(miss);
+        e.mov_r64_r64(R9, RBX);
+        e.alu64_r_r(ADD, R9, RDX);
+        e.mov_r_r(RSI, RCX);
+        e.shift_imm(SHR, RSI, Cpu::kRdpMarkShift);
+        mark_check(cpu_.rdp_ld_, RSI, R11);
+        e.jcc(NE, slow);
+        e.mov_r_m(RDI, R9, kDtag);
+        e.test_r_imm(RDI, 1);
+        e.jcc(E, no_wb);
+        e.alu_m_imm(CMP, R9, kDdirty, 0);
+        e.jcc(E, no_wb);
+        e.mov_r_r(RSI, RDI);
+        e.alu_r_imm(AND, RSI, ~0xFFFu);
+        e.mov_r_r(RDI, RDX);
+        e.shift_imm(SHL, RDI, 2);
+        e.alu_r_imm(AND, RDI, 0xFF0);
+        e.alu_r_r(OR, RSI, RDI);  // fisico da linha que sai
+        e.alu_r_imm(CMP, RSI, ram_size - 16);
+        e.jcc(A, slow);
+        e.mov_r_r(RDI, RSI);
+        e.shift_imm(SHR, RDI, kLineShift);
+        mark_check(code_line_, RDI, R11);
+        e.jcc(NE, slow);
+        e.mov_r_r(RDI, RSI);
+        e.shift_imm(SHR, RDI, Cpu::kRdpMarkShift);
+        mark_check(cpu_.rdp_st_, RDI, R11);
+        e.jcc(NE, slow);
+        mark_check(cpu_.rdp_ld_, RDI, R11);
+        e.jcc(NE, slow);
+        e.mov_r_r(RDI, RDX);
+        e.shift_imm(SHL, RDI, 2);
+        e.mov_r64_r64(R11, RBX);
+        e.alu64_r_r(ADD, R11, RDI);
+        e.movdqu_x_m(0, R11, kDdata);
+        e.movdqu_mi_x(R13, RSI, 0);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss);
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss);
+        e.bind(no_wb);
+        e.mov_r_r(RDI, RDX);
+        e.shift_imm(SHL, RDI, 2);
+        e.mov_r64_r64(R11, RBX);
+        e.alu64_r_r(ADD, R11, RDI);
+        e.mov_r_r(RSI, RCX);
+        e.alu_r_imm(AND, RSI, ~15u);
+        e.movdqu_x_mi(0, R13, RSI);
+        e.movdqu_m_x(R11, kDdata, 0);
+        e.mov_m_r(R9, kDtag, R8);
+        e.mov_m_imm(R9, kDdirty, 0);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss);
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss);
+        e.jmp(back);
     };
     // Com cache, o acerto le e escreve so a linha (CpuState::ddata), como no
     // interpretador (Cpu::dcache_access): a RDRAM nao muda nem e lida, entao
     // as marcas do RDP e a das linhas de codigo so importam sem cache. A
-    // linha que enche ou volta para a RDRAM ja vai pelo caminho lento. O
+    // linha que enche ou volta para a RDRAM confere as dela (dmiss). O
     // vetor de marcas do RDP tem 128 KB e errava o cache do host a cada
     // acesso.
-    auto dcheck = [&](Label& slow, bool write) {
+    auto dcheck = [&](Label& slow, Label& miss, Label& miss_back, bool write) {
         Label uncached;
         e.mov_r_r(RDX, RAX);
         e.alu_r_imm(CMP, RDX, 0xA0000000u);
@@ -286,7 +351,8 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_imm(AND, R8, 0x1FFFF000);
         e.alu_r_imm(OR, R8, 1);
         e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
-        e.jcc(NE, slow);
+        e.jcc(NE, miss);
+        e.bind(miss_back);
         if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
         e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
         e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
@@ -328,7 +394,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         case 0x37: case 0x3F: case 0x35: case 0x3D: size = 8; break;
         default: size = 4; break;
         }
-        Label slow, mapped, translated;
+        Label slow, mapped, translated, miss, miss_back;
         e.mov_r64_r64(RCX, RAX);
         e.alu64_r_imm(SUB, RCX, int32_t(0x80000000u));
         e.alu64_r_imm(CMP, RCX, 0x40000000);
@@ -342,7 +408,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_imm(CMP, RCX, ram_size - size);
         e.jcc(A, slow);
         if (is_store) {
-            dcheck(slow, true);
+            dcheck(slow, miss, miss_back, true);
             e.mov_r64_r64(RAX, R10);
             switch (size) {
             case 1: e.mov_mi_r8(R9, RCX, RAX); break;
@@ -351,7 +417,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
             }
         } else {
-            dcheck(slow, false);
+            dcheck(slow, miss, miss_back, false);
             switch (kind) {
             case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
             case 0x24: e.movzx8_r_mi(RAX, R9, RCX); break;
@@ -384,6 +450,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.bind(slow);
         e.alu_r_imm(OR, RDX, 1);  // ZF desligado: interpretador
         e.ret();
+        dmiss(miss, miss_back, slow);
     }
     // ADD.S, SUB.S e MUL.S: o caminho nativo inteiro (ver fpu_s), com o
     // retorno empilhado (o slot do MXCSR fica 8 bytes acima).
