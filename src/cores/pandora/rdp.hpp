@@ -184,6 +184,13 @@ private:
     };
     void span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
     void span_pixel(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
+    struct ZTest {
+        bool pass;
+        uint32_t pcvg;
+        bool overflow, farther;
+        uint32_t shift_a, shift_b;
+    };
+    ZTest z_test(uint32_t za, uint32_t z, int32_t dz, uint32_t dzc, uint32_t pcvg, uint32_t mem_cvg) const;
     template <bool Two, bool Bpp32, bool Tex>
     void span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile);
 
@@ -201,6 +208,7 @@ private:
         bool nvalid;            // a linha seguinte tem span
         uint32_t count;      // pixels com cobertura (chamadas de span_pixel)
         uint32_t noise_at;   // passos do gerador antes desta linha
+        uint32_t draws;      // passos do gerador nesta linha (z_draws_only)
         int32_t comb_out[4];
     };
     struct TriSetup {
@@ -214,11 +222,19 @@ private:
         int32_t dsdy[3];  // derivadas em y de s, t e w sem os 15 bits baixos
     };
     uint32_t tri_row(const TriSetup& t, TriRow& r, PixCtx& cx);  // devolve as chamadas de span_pixel
+    template <bool Count>
+    uint32_t tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx);
+    uint32_t tri_row_draws(const TriSetup& t, TriRow& r);
+    static uint32_t tri_z(const TriSetup& t, const int64_t* v, bool corr, int offx, int offy);
+    bool pixel_survives(int x, int y, uint32_t pz, int32_t dzpix, uint32_t cvg) const;
+    bool z_draws_only() const;
     uint32_t tri_row_count(const TriRow& r) const;
     bool parallel_ok(int y0, int y1) const;
+    bool parallel_rows_ok(int y0, int y1) const;
     bool plan_uses_noise() const;
     uint32_t noise_steps() const;
     std::vector<TriRow> rows_;
+    std::vector<uint32_t> rect_at_;  // passos do gerador antes de cada linha de um retangulo
 
     // Modo assincrono.
     struct Pre {  // estado que a thread principal acompanha para as marcas

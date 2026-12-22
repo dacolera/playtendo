@@ -1021,6 +1021,62 @@ void Rdp::prepare_plan() {
     m.alpha_dither = uint8_t((om >> 36) & 3);
 }
 
+// Teste de Z de um pixel (o pixel e o modo de mode_): passa ou nao, a
+// cobertura depois da interpenetracao, o estouro da cobertura, se esta mais
+// longe que o z guardado e os deslocamentos do alfa da memoria no blender.
+// Le so o Z e a cobertura do proprio pixel.
+inline Rdp::ZTest Rdp::z_test(uint32_t za, uint32_t z, int32_t dz, uint32_t dzc, uint32_t pcvg, uint32_t mem_cvg) const {
+    const PixMode& md = mode_;
+    // Superficie vizinha (dentro de dz) com cobertura que ainda cabe: o
+    // pixel soma cobertura e mistura em vez de substituir.
+    ZTest r{true, pcvg, pcvg + mem_cvg >= 8, true, 0, std::min<uint32_t>(15 - dzc, 4)};
+    if (md.zcmp) {
+        const uint32_t zw = rd16(za);
+        const uint32_t zc = zw >> 2;
+        const uint32_t mdzc = ((zw & 3) << 2) | hid_rd(za);
+        const int32_t oz = int32_t(z_decompress(zc));
+        int32_t mdz = 1 << mdzc;
+        r.shift_a = uint32_t(std::clamp<int32_t>(int32_t(dzc) - int32_t(mdzc), 0, 4));
+        r.shift_b = uint32_t(std::clamp<int32_t>(int32_t(mdzc) - int32_t(dzc), 0, 4));
+        // Pouca precisao no z guardado: dz da memoria cresce.
+        const uint32_t prec = (zc >> 11) & 0xF;
+        bool coplanar = false;
+        if (prec < 3) {
+            if (mdz != 0x8000) mdz = std::max(mdz << 1, 16 >> prec);
+            else { coplanar = true; mdz = 0xFFFF; }
+        }
+        const uint32_t both = uint32_t(dz | mdz);
+        const int32_t cdz16 = both ? int32_t(1u << (31 - std::countl_zero(both))) : 0;
+        const int32_t cdz = cdz16 << 3;
+        const int32_t zi = int32_t(z);
+        r.farther = coplanar || zi + cdz >= oz;
+        const bool max_z = oz == 0x3FFFF;
+        const bool front = zi < oz;
+        const bool nearer = coplanar || zi - cdz <= oz;
+        bool pass;
+        switch (md.zmode) {
+        case 0: pass = max_z || (r.overflow ? front : nearer); break;
+        case 1:
+            if (!front || !r.farther || !r.overflow) {
+                pass = max_z || (r.overflow ? front : nearer);
+            } else {
+                // Interpenetracao: a cobertura cai com a distancia ate o z
+                // guardado. O estouro (e com ele a mistura) ja foi decidido com
+                // a cobertura original e nao muda aqui.
+                const uint32_t sh = dz_encode(uint32_t(cdz16) & 0xFFFF);
+                const uint32_t k = uint32_t((oz >> sh) - (zi >> sh)) & 0xF;
+                r.pcvg = ((k * r.pcvg) >> 3) & 0xF;
+                pass = true;
+            }
+            break;
+        case 2: pass = front || max_z; break;
+        default: pass = r.farther && nearer && !max_z; break;
+        }
+        r.pass = pass;
+    }
+    return r;
+}
+
 template <bool Two, bool Bpp32, bool Tex>
 void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
     const PixMode& md = mode_;
@@ -1148,61 +1204,16 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
 
     // Z-buffer. Cada pixel guarda z comprimido (14 bits) e dz em 4 bits:
     // os 2 altos nos bits baixos da palavra, os 2 baixos nos bits ocultos.
-    const bool zcmp = md.zcmp, zupd = md.zupd;
-    uint32_t z = p.z;
-    if (md.z_prim) z = md.prim_z;
+    const bool zupd = md.zupd;
+    const uint32_t z = md.z_prim ? md.prim_z : p.z;
     const uint32_t za = md.zi_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * 2;
     const int32_t dz = md.z_prim ? int32_t(md.prim_dz) : std::max<int32_t>(p.dzpix, 1);
     const uint32_t dzc = dz_encode(uint32_t(dz));
-    // Superficie vizinha (dentro de dz) com cobertura que ainda cabe: o
-    // pixel soma cobertura e mistura em vez de substituir.
-    bool overflow = pcvg + mem_cvg >= 8;
-    bool farther = true;
-    uint32_t shift_a = 0, shift_b = std::min<uint32_t>(15 - dzc, 4);
-    if (zcmp) {
-        const uint32_t zw = rd16(za);
-        const uint32_t zc = zw >> 2;
-        const uint32_t mdzc = ((zw & 3) << 2) | hid_rd(za);
-        const int32_t oz = int32_t(z_decompress(zc));
-        int32_t mdz = 1 << mdzc;
-        shift_a = uint32_t(std::clamp<int32_t>(int32_t(dzc) - int32_t(mdzc), 0, 4));
-        shift_b = uint32_t(std::clamp<int32_t>(int32_t(mdzc) - int32_t(dzc), 0, 4));
-        // Pouca precisao no z guardado: dz da memoria cresce.
-        const uint32_t prec = (zc >> 11) & 0xF;
-        bool coplanar = false;
-        if (prec < 3) {
-            if (mdz != 0x8000) mdz = std::max(mdz << 1, 16 >> prec);
-            else { coplanar = true; mdz = 0xFFFF; }
-        }
-        const uint32_t both = uint32_t(dz | mdz);
-        const int32_t cdz16 = both ? int32_t(1u << (31 - std::countl_zero(both))) : 0;
-        const int32_t cdz = cdz16 << 3;
-        const int32_t zi = int32_t(z);
-        farther = coplanar || zi + cdz >= oz;
-        const bool max_z = oz == 0x3FFFF;
-        const bool front = zi < oz;
-        const bool nearer = coplanar || zi - cdz <= oz;
-        bool pass;
-        switch (md.zmode) {
-        case 0: pass = max_z || (overflow ? front : nearer); break;
-        case 1:
-            if (!front || !farther || !overflow) {
-                pass = max_z || (overflow ? front : nearer);
-            } else {
-                // Interpenetracao: a cobertura cai com a distancia ate o z
-                // guardado. O estouro (e com ele a mistura) ja foi decidido com
-                // a cobertura original e nao muda aqui.
-                const uint32_t sh = dz_encode(uint32_t(cdz16) & 0xFFFF);
-                const uint32_t k = uint32_t((oz >> sh) - (zi >> sh)) & 0xF;
-                pcvg = ((k * pcvg) >> 3) & 0xF;
-                pass = true;
-            }
-            break;
-        case 2: pass = front || max_z; break;
-        default: pass = farther && nearer && !max_z; break;
-        }
-        if (!pass) return;
-    }
+    const ZTest zt = z_test(za, z, dz, dzc, pcvg, mem_cvg);
+    if (!zt.pass) return;
+    pcvg = zt.pcvg;
+    const bool overflow = zt.overflow, farther = zt.farther;
+    const uint32_t shift_a = zt.shift_a, shift_b = zt.shift_b;
     if (aa && pcvg == 0) return;
 
     // Blender: (P * A + M * B) / (A + B), fatores de 5 bits.
@@ -1282,6 +1293,33 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
         wr16(za, uint16_t((z_compress(z) << 2) | (dzc >> 2)));
         hid_wr(za, dzc);
     }
+}
+
+// O pixel chega a gravar (e a sortear o ruido do dither)? As contas de
+// span_pixel_t ate a gravacao, para os modos de z_draws_only: sem teste de
+// alpha e sem a cobertura vezes alpha, so o teste de Z e a cobertura zerada
+// com antialias podem parar o pixel, e eles nao dependem do combiner.
+bool Rdp::pixel_survives(int x, int y, uint32_t pz, int32_t dzpix, uint32_t cvg) const {
+    const PixMode& md = mode_;
+    if (!md.aa) cvg = 8;
+    const bool b32 = s.ci_size == 3;
+    const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * (b32 ? 4 : 2);
+    uint32_t mem_cvg = 7;
+    if (md.image_read) mem_cvg = b32 ? (rd32(ca) >> 5) & 7 : ((rd16(ca) & 1) << 2) | hid_rd(ca);
+    const uint32_t z = md.z_prim ? md.prim_z : pz;
+    const uint32_t za = md.zi_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * 2;
+    const int32_t dz = md.z_prim ? int32_t(md.prim_dz) : std::max<int32_t>(dzpix, 1);
+    const ZTest zt = z_test(za, z, dz, dz_encode(uint32_t(dz)), cvg, mem_cvg);
+    return zt.pass && !(md.aa && zt.pcvg == 0);
+}
+
+// Modos em que so o dither da cor torna variavel o numero de sorteios por
+// pixel: dither da cor em ruido, sem teste de alpha e sem a cobertura vezes
+// alpha. Cada pixel com cobertura sorteia uma vez no combiner e outra se
+// chegar a gravar (pixel_survives).
+bool Rdp::z_draws_only() const {
+    const PixMode& md = mode_;
+    return md.dither == 2 && !md.alpha_cmp && !md.cvg_x_alpha;
 }
 
 void Rdp::span_pixel(int x, int y, const Pixel& p, uint32_t cvg, uint32_t tile) {
@@ -1422,12 +1460,35 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
     }
     // Retangulo em 1 ou 2 ciclos: um span_pixel por pixel, entao as linhas
     // podem ir para as threads nas mesmas condicoes dos triangulos.
+    const uint32_t steps = cycle < 2 ? noise_steps() : 0;
+    const bool zdraws = cycle < 2 && steps == 0 && z_draws_only();
     if (pool_ && cycle < 2 && cx0 <= cx1 && cy1 - cy0 + 1 >= 4 &&
-        uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1) >= 256 && parallel_ok(cy0, cy1)) {
-        const uint32_t width = uint32_t(cx1 - cx0 + 1) * noise_steps(), rows = uint32_t(cy1 - cy0 + 1);
+        uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1) >= 256 && (steps || zdraws) && parallel_rows_ok(cy0, cy1)) {
+        const uint32_t width = uint32_t(cx1 - cx0 + 1) * steps, rows = uint32_t(cy1 - cy0 + 1);
         const uint32_t noise0 = s.noise;
-        std::atomic<uint32_t> next{0};
         int32_t last_comb[4] = {};
+        // Passos do gerador antes de cada linha. Com o dither da cor em ruido e
+        // teste de Z (z_draws_only) cada pixel sorteia uma vez no combiner e
+        // outra se chegar a gravar; o teste so le o Z e a cobertura do proprio
+        // pixel, entao as threads contam antes os sorteios de cada linha.
+        rect_at_.resize(rows + 1);
+        rect_at_[0] = 0;
+        if (zdraws) {
+            const uint32_t pz = (s.prim_z & 0x7FFF) << 3, px_n = uint32_t(cx1 - cx0 + 1);
+            std::atomic<uint32_t> next_c{0};
+            pool_->run([&](unsigned) {
+                for (uint32_t i; (i = next_c.fetch_add(1, std::memory_order_relaxed)) < rows;) {
+                    const int y = cy0 + int(i);
+                    uint32_t n = px_n;
+                    for (int x = cx0; x <= cx1; ++x) n += pixel_survives(x, y, pz, 0, 8);
+                    rect_at_[i + 1] = n;
+                }
+            });
+            for (uint32_t i = 0; i < rows; ++i) rect_at_[i + 1] += rect_at_[i];
+        } else {
+            for (uint32_t i = 0; i < rows; ++i) rect_at_[i + 1] = (i + 1) * width;
+        }
+        std::atomic<uint32_t> next{0};
         pool_->run([&](unsigned) {
             int32_t sl[kSlots];
             std::copy(std::begin(plan_.slot), std::end(plan_.slot), sl);
@@ -1437,7 +1498,7 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
             // Linhas distribuidas sob demanda: cada uma nao depende da ordem.
             for (uint32_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < rows;) {
                 const int y = cy0 + int(i);
-                noise = lcg_jump(noise0, i * width);
+                noise = lcg_jump(noise0, rect_at_[i]);
                 for (int x = cx0; x <= cx1; ++x) {
                     int32_t sc = 0, tc = 0;
                     if (textured) {
@@ -1462,7 +1523,7 @@ void Rdp::rectangle(int xh, int yh, int xl, int yl, bool textured, const uint64_
                 if (i == rows - 1) std::copy(comb, comb + 4, last_comb);
             }
         });
-        s.noise = lcg_jump(noise0, rows * width);
+        s.noise = lcg_jump(noise0, rect_at_[rows]);
         std::copy(last_comb, last_comb + 4, s.comb);
         return;
     }
@@ -1842,13 +1903,34 @@ void Rdp::triangle(const uint64_t* w, bool shade, bool tex, bool zbuf) {
     // aleatorios), o combiner nao usa a saida do pixel anterior e as imagens
     // de cor e de Z nao se sobrepoem; entao as linhas vao para as threads e o
     // ruido de cada uma sai do gerador avancado ate ela.
-    if (pool_ && cycle < 2 && rows_.size() >= 4 && area >= 256 && parallel_ok(int(rows_.front().y), int(rows_.back().y))) {
+    // Com o dither da cor em ruido e teste de Z (z_draws_only) os sorteios de
+    // cada linha dependem de quantos pixels passam no teste; como cada pixel
+    // so le o proprio Z e a propria cobertura, que nenhum outro pixel do
+    // triangulo grava, as threads contam antes os sorteios de cada linha.
+    const uint32_t steps = noise_steps();
+    const bool zdraws = steps == 0 && z_draws_only();
+    if (pool_ && cycle < 2 && rows_.size() >= 4 && area >= 256 && (steps || zdraws) &&
+        parallel_rows_ok(int(rows_.front().y), int(rows_.back().y))) {
         uint32_t total = 0;
-        const uint32_t steps = noise_steps();
-        for (TriRow& r : rows_) {
-            r.noise_at = total;
-            r.count = tri_row_count(r);
-            total += r.count * steps;
+        if (zdraws) {
+            std::atomic<size_t> next_c{0};
+            pool_->run([&](unsigned) {
+                for (size_t i; (i = next_c.fetch_add(1, std::memory_order_relaxed)) < rows_.size();) {
+                    TriRow& r = rows_[i];
+                    r.count = tri_row_count(r);
+                    r.draws = r.count ? tri_row_draws(t, r) : 0;
+                }
+            });
+            for (TriRow& r : rows_) {
+                r.noise_at = total;
+                total += r.draws;
+            }
+        } else {
+            for (TriRow& r : rows_) {
+                r.noise_at = total;
+                r.count = tri_row_count(r);
+                total += r.count * steps;
+            }
         }
         const uint32_t noise0 = s.noise;
         std::atomic<size_t> next{0};
@@ -1908,10 +1990,34 @@ uint32_t Rdp::tri_row_count(const TriRow& r) const {
     return n;
 }
 
-uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
+// Z do pixel x da linha (v: atributos em x). Pixel de cobertura parcial: Z e
+// levado ate a primeira amostra coberta (offx quartos de pixel, offy quartos
+// de linha), com 6 bits de fracao e derivadas de 22 bits.
+inline uint32_t Rdp::tri_z(const TriSetup& t, const int64_t* v, bool corr, int offx, int offy) {
+    int32_t zr;
+    const int32_t sz = int32_t((v[7] >> 10) & 0x3FFFFF);
+    if (!corr) {
+        zr = sz >> 3;
+    } else {
+        const int32_t dx = sext(uint32_t(t.ddx[7] >> 10), 22), dy = sext(uint32_t(t.ddy[7] >> 10), 22);
+        zr = ((sz << 2) + offx * dx + offy * dy) >> 5;
+    }
+    // Bits 17 e 18 do resultado: so o 18 ligado satura no maximo, os dois
+    // ligados (negativo) dao 0.
+    switch ((zr >> 17) & 3) {
+    case 2: return 0x3FFFF;
+    case 3: return 0;
+    default: return uint32_t(zr) & 0x3FFFF;
+    }
+}
+
+// Count: so conta os sorteios do gerador da linha (pixels com cobertura mais
+// os que chegam a gravar, pixel_survives), sem desenhar; so 1 e 2 ciclos.
+template <bool Count>
+uint32_t Rdp::tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx) {
     const int y = r.y;
     uint32_t calls = 0;
-    if (t.cycle == 2 && t.tex && t.lft && s.ci_size == 2) {
+    if (!Count && t.cycle == 2 && t.tex && t.lft && s.ci_size == 2) {
         // Copia em triangulo (aresta maior a esquerda): sem cobertura, todos
         // os pixels do span; a coordenada e avaliada uma vez por grupo de 4
         // pixels (8 bytes), contados do inicio do span, a partir do valor do
@@ -1951,6 +2057,11 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
             }
         }
         if (!cvg) continue;
+        const bool corr = cvg < 8 && offy >= 0;
+        if constexpr (Count) {
+            calls += 1 + pixel_survives(x, y, tri_z(t, v, corr, offx, offy), t.dzpix, cvg);
+            continue;
+        }
         if (t.cycle == 3) { fill_pixel(x, y); continue; }
         int32_t sc = int32_t(v[4] >> 16), tc = int32_t(v[5] >> 16);
         if (t.tex && t.persp) persp_div(sc, tc, int32_t(v[6] >> 16), sc, tc);
@@ -1963,7 +2074,6 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         // amostra coberta (offx quartos de pixel, offy quartos de linha), com
         // as truncagens do hardware: shade com 2 bits de fracao e derivadas de
         // 13 bits, Z com 6 bits de fracao e derivadas de 22 bits.
-        const bool corr = cvg < 8 && offy >= 0;
         auto shade_at = [&](int k) {
             if (!corr) return clamp9(int32_t(v[k] >> 16));
             const int32_t dx = sext(uint32_t(t.ddx[k] >> 14), 13), dy = sext(uint32_t(t.ddy[k] >> 14), 13);
@@ -1976,26 +2086,20 @@ uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) {
         px.tile1 = (t.tile + 1) & 7;
         px.lod_frac = -1;
         if (t.dolod) pixel_lod(t, r, x, v, px);
-        int32_t zr;
-        const int32_t sz = int32_t((v[7] >> 10) & 0x3FFFFF);
-        if (!corr) {
-            zr = sz >> 3;
-        } else {
-            const int32_t dx = sext(uint32_t(t.ddx[7] >> 10), 22), dy = sext(uint32_t(t.ddy[7] >> 10), 22);
-            zr = ((sz << 2) + offx * dx + offy * dy) >> 5;
-        }
-        // Bits 17 e 18 do resultado: so o 18 ligado satura no maximo, os dois
-        // ligados (negativo) dao 0.
-        switch ((zr >> 17) & 3) {
-        case 2: px.z = 0x3FFFF; break;
-        case 3: px.z = 0; break;
-        default: px.z = uint32_t(zr) & 0x3FFFF; break;
-        }
+        px.z = tri_z(t, v, corr, offx, offy);
         px.dzpix = t.dzpix;
         span_pixel(cx, x, y, px, cvg, t.tex ? px.tile0 : ~0u);
         ++calls;
     }
     return calls;
+}
+
+uint32_t Rdp::tri_row(const TriSetup& t, TriRow& r, PixCtx& cx) { return tri_row_t<false>(t, r, cx); }
+
+// Sorteios do gerador numa linha nos modos de z_draws_only.
+uint32_t Rdp::tri_row_draws(const TriSetup& t, TriRow& r) {
+    PixCtx cx{nullptr, nullptr, nullptr};
+    return tri_row_t<true>(t, r, cx);
 }
 
 // O caminho paralelo so vale quando nenhum pixel depende do anterior: um
@@ -2029,8 +2133,13 @@ bool Rdp::plan_uses_noise() const {
 }
 
 bool Rdp::parallel_ok(int y0, int y1) const {
+    return noise_steps() != 0 && parallel_rows_ok(y0, y1);  // sem sorteios por pixel que dependem do pixel
+}
+
+// Linhas y0 a y1 independentes entre si fora o gerador de ruido: combiner sem
+// a entrada COMBINED no primeiro ciclo e imagens de cor e Z sem sobreposicao.
+bool Rdp::parallel_rows_ok(int y0, int y1) const {
     const uint64_t om = s.other_modes;
-    if (noise_steps() == 0) return false;  // sorteios por pixel que dependem do pixel
     const bool two = ((om >> 52) & 3) == 1;
     const int cyc = two ? 0 : 1;
     for (int ch = 0; ch < 4; ++ch)
