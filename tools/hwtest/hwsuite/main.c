@@ -1,0 +1,186 @@
+// hwsuite: roda todas as baterias em sequencia (ver common.h).
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "common.h"
+
+uint64_t *cl;
+int cn;
+uint32_t bank_base = 0x200000, addr_c = 0x200000, addr_zs = 0x260000, addr_zo = 0x300000, addr_tex = 0x2A0000;
+
+// ---------------------------------------------------------------- saida
+
+static int sd_ok;
+int run_no = 1;
+static FILE *sd_f;
+static char ram_csv[192 * 1024] __attribute__((aligned(16)));
+static size_t ram_len;
+
+static void ram_put(const char *s, size_t n) {
+    if (ram_len + n + 1 >= sizeof ram_csv) return;
+    memcpy(ram_csv + ram_len, s, n);
+    ram_len += n;
+    ram_csv[ram_len] = 0;
+}
+
+void out_begin(const char *name) {
+    char path[64];
+    snprintf(path, sizeof path, "@@PTHW %s@@\n", name);
+    ram_put(path, strlen(path));
+    sd_f = NULL;
+    if (sd_ok) {
+        snprintf(path, sizeof path, "sd:/pthw%d_%s.csv", run_no, name);
+        sd_f = fopen(path, "w");
+    }
+}
+
+void out_printf(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    ram_put(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    if (sd_f) fputs(line, sd_f);
+}
+
+void out_flush(void) {
+    if (sd_f) fflush(sd_f);
+}
+
+void log_step(const char *fmt, ...) {
+    if (!sd_ok) return;
+    char line[160], path[40];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    snprintf(path, sizeof path, "sd:/pthw%d_log.txt", run_no);
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%s heap=%08lX\n", line, (unsigned long)PhysicalAddr(sbrk(0)));
+    fclose(f);
+}
+
+void out_end(void) {
+    ram_put("@@END@@\n", 8);
+    data_cache_hit_writeback(ram_csv, sizeof ram_csv);
+    if (sd_f) fclose(sd_f);
+    sd_f = NULL;
+}
+
+// ---------------------------------------------------------------- tela
+
+static char lines[24][48];
+static int nlines;
+
+void status(const char *fmt, ...) {
+    if (nlines == 24) {
+        memmove(lines, lines[1], sizeof lines[0] * 23);
+        nlines = 23;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(lines[nlines++], sizeof lines[0], fmt, ap);
+    va_end(ap);
+    surface_t *s = display_get();
+    graphics_fill_screen(s, 0);
+    graphics_set_color(graphics_make_color(255, 255, 255, 255), 0);
+    for (int i = 0; i < nlines; ++i) graphics_draw_text(s, 8, 8 + i * 9, lines[i]);
+    display_show(s);
+}
+
+// ---------------------------------------------------------------- RDP
+
+static uint32_t t_c0;
+
+void rdp_start(void) {
+    put(0x29ull << 56);  // SYNC_FULL
+    disable_interrupts();
+    HW_MI_MODE = 0x800;
+    DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+    const uint32_t a = PhysicalAddr(cl);
+    t_c0 = C0_COUNT();
+    DPC[0] = a;
+    DPC[1] = a + (uint32_t)cn * 8;
+}
+
+meas_t rdp_wait(void) {
+    meas_t m = {0};
+    uint32_t t = 0;
+    while (!(HW_MI_INTR & 0x20))
+        if (++t > 40000000) break;
+    const uint32_t c1 = C0_COUNT();
+    m.clock = DPC[4] & 0xFFFFFF;
+    m.cmd = DPC[5] & 0xFFFFFF;
+    m.pipe = DPC[6] & 0xFFFFFF;
+    m.tmem = DPC[7] & 0xFFFFFF;
+    m.cpu = c1 - t_c0;
+    m.ok = t <= 40000000;
+    HW_MI_MODE = 0x800;
+    enable_interrupts();
+    cn = 0;
+    return m;
+}
+
+meas_t rdp_run(void) {
+    rdp_start();
+    return rdp_wait();
+}
+
+// ---------------------------------------------------------------- main
+
+int main(void) {
+    debug_init(DEBUG_FEATURE_LOG_EMU);
+    display_init(RESOLUTION_320x240, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
+    dfs_init(DFS_DEFAULT_LOCATION);
+    cl = malloc_uncached_aligned(64, 24576 * 8);
+    status("hwsuite v2  ram %d KB", get_memory_size() >> 10);
+    sd_ok = debug_init_sdfs("sd:/", -1);
+    if (sd_ok) {
+        // Cada execucao grava pthw<N>_*: a primeira com o console frio, a
+        // segunda depois de uns minutos ligado.
+        for (run_no = 1; run_no < 9; ++run_no) {
+            char p[40];
+            snprintf(p, sizeof p, "sd:/pthw%d_info.csv", run_no);
+            FILE *f = fopen(p, "r");
+            if (!f) break;
+            fclose(f);
+        }
+    }
+    status("cartao SD: %s, execucao %d", sd_ok ? "ok" : "nao (so RAM)", run_no);
+    out_begin("info");
+    out_printf("key,value\nversion,2\nrun,%d\nram,%d\nheap_end,%08lX\nsd,%d\n", run_no, get_memory_size(),
+               (unsigned long)PhysicalAddr(sbrk(0)), sd_ok);
+    // Tipo de TV (0 PAL, 1 NTSC, 2 MPAL) e tipo de reset que o boot deixou.
+    out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
+               (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
+    out_end();
+#if __has_include("only_replay.h")
+    status("so os replays");
+    suite_replay();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
+    status("RDP...");
+    suite_rdp();
+    status("RDP: lista, TLUT, repeticoes...");
+    suite_rdp_extra();
+    status("memoria e disputa...");
+    suite_mem();
+    status("CPU...");
+    suite_cpu();
+    status("RSP...");
+    suite_rsp();
+    status("sincronismo CPU x RSP...");
+    suite_sync();
+    status("VI, AI, PI, SI...");
+    suite_io();
+    status("replays...");
+    suite_replay();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+}

@@ -1,0 +1,54 @@
+test,load,ticks_min,ticks_max,rdp_still_busy
+ucread 1024w,idle,19287,19394,0
+ucread 1024w,fill16,19571,19657,1
+ucread 1024w,zrect,21700,21756,1
+ucread 1024w b2,idle,18932,18980,0
+ucread 1024w b2,fill16,27934,27978,1
+ucread 1024w b2,zrect,25955,26026,1
+ucwrite 1024w,idle,8946,8957,0
+ucwrite 1024w,fill16,15387,15407,1
+ucwrite 1024w,zrect,15167,15789,1
+ucwrite 1024w b2,idle,8794,8816,0
+ucwrite 1024w b2,fill16,23281,23405,1
+ucwrite 1024w b2,zrect,19706,19740,1
+dmiss 512l,idle,10099,12568,0
+dmiss 512l,fill16,10415,11553,1
+dmiss 512l,zrect,12145,12526,1
+dmiss 512l b2,idle,9766,10453,0
+dmiss 512l b2,fill16,14099,15124,1
+dmiss 512l b2,zrect,13492,14987,1
+dwb 8K,idle,5703,5771,0
+dwb 8K,fill16,7705,7837,1
+dwb 8K,zrect,8279,8342,1
+dwb 8K b2,idle,5548,5700,0
+dwb 8K b2,fill16,11699,11826,1
+dwb 8K b2,zrect,10033,10138,1
+imiss 128l,idle,3384,3425,0
+imiss 128l,fill16,4117,4137,1
+imiss 128l,zrect,4047,4169,1
+ihit 1024i,idle,514,539,0
+ihit 1024i,fill16,514,542,1
+ihit 1024i,zrect,514,581,1
+sprd 4K,idle,522,548,0
+sprd 4K,fill16,528,555,1
+sprd 4K,zrect,559,595,1
+sprd 4K b2,idle,501,522,0
+sprd 4K b2,fill16,510,520,1
+sprd 4K b2,zrect,540,558,1
+spwr 4K,idle,473,527,0
+spwr 4K,fill16,500,504,1
+spwr 4K,zrect,473,570,1
+spwr 4K b2,idle,474,542,0
+spwr 4K b2,fill16,477,486,1
+spwr 4K b2,zrect,523,529,1
+pi 64K,idle,585572,586026,0
+pi 64K,fill16,586238,586308,0
+pi 64K,zrect,586529,586651,1
+pi 64K b2,idle,583848,584014,0
+pi 64K b2,fill16,585592,585787,0
+pi 64K b2,zrect,587503,587610,1
+# rdp sob disputa: pipe (ciclos do RCP)
+rdp zrect alone,pipe,838877,838877,0
+rdp zrect + cpu ucread b2,pipe,1066664,1066664,0
+rdp fill16 alone,pipe,361584,361584,0
+rdp fill16 + cpu ucread b2,pipe,630239,630239,0
