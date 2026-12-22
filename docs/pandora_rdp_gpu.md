@@ -181,6 +181,30 @@ cobertura), ~1,9 s de amostragem, ~1,7 s de combinador, blender e Z; com a GPU
 quase sem trabalho o jogo ainda leva 8,3 s de parede, entao do lado da GPU
 restam no maximo ~1,8 s.
 
+Etapa 8 (lotes sobrepostos, medida no Deck no DK Rap do Donkey Kong 64, que
+manda umas 7 listas pequenas por quadro):
+- Dois slots no VkCompute (command buffer, fence e carimbos de tempo cada) e
+  dois conjuntos de buffers de listas e de descritores no RdpGpu: o lote novo
+  e montado enquanto o anterior roda. Cada lote comeca com uma barreira que o
+  poe depois de tudo o que veio antes na fila (copias e shaders), e o
+  COMBINED e coletado na ordem de envio. RdpGpu::writes olha os dois lotes.
+- Sozinho isso nao mudou nada: a thread do RDP so mudou de lugar a espera.
+  O que travava a CPU era outra coisa: com a fila de listas vazia a thread
+  ficava presa esperando a GPU, a CPU punha a proxima lista na fila e, para
+  gravar num bloco que essa lista le (uma textura atualizada a cada quadro),
+  esperava a thread executar a carga, que so vinha depois da GPU acabar.
+  Agora a espera do fim da lista e por fatias de 50 us e larga a GPU quando
+  chega lista nova, a nao ser que alguem espere o fim do desenho
+  (waiting_done_: sync_load, sync_slow e sync_store de bloco escrito; o
+  sync_store de bloco so lido espera so a execucao).
+- O envio no meio de uma primitiva (fila cheia) recolocava o estado no lote
+  novo com outro indice, e o resto da primitiva usava o antigo; nenhum jogo
+  chegava la (262 mil itens). O teste diferencial ganhou o modo "lotes" (um
+  envio a cada 37 itens), que achou esse erro e cobre os dois slots.
+- Resultado no Deck (GPU e VI assincrono, quadros 1300 a 2300): 12,3 a
+  12,9 ms por quadro e 141 a 205 quadros acima de 16,7 ms antes; 10,6 a
+  11,1 ms e 1 quadro depois. Conker e Indiana iguais ou um pouco melhores.
+
 ## Pendente de confirmar
 
 Nao confirmei como o homebrew do PS5 da acesso a GPU. O SPEC preve Vulkan; os

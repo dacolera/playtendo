@@ -5,7 +5,10 @@
 // Com "threads" o outro lado e o RDP em software com threads auxiliares (os
 // caminhos paralelos dos triangulos e retangulos), sem GPU.
 //
-// Uso: test_pandora_rdp_gpu [threads] [listas] [semente]
+// Com "lotes" a GPU envia um lote a cada poucos itens: varios lotes ficam na
+// GPU ao mesmo tempo dentro de uma lista (os dois slots do RdpGpu).
+//
+// Uso: test_pandora_rdp_gpu [threads|lotes] [listas] [semente]
 #include "cores/pandora/page_alloc.hpp"
 #include "cores/pandora/pandora_core.hpp"
 #include "cores/pandora/rdp.hpp"
@@ -198,7 +201,8 @@ struct Side {
 
 int main(int argc, char** argv) {
     const bool threads = argc > 1 && std::strcmp(argv[1], "threads") == 0;
-    if (threads) {
+    const bool batches = argc > 1 && std::strcmp(argv[1], "lotes") == 0;
+    if (threads || batches) {
         --argc;
         ++argv;
     }
@@ -218,6 +222,7 @@ int main(int argc, char** argv) {
         return 77;
     } else {
         std::printf("GPU: %s\n", info.c_str());
+        if (batches) gpu->rdp.gpu()->set_flush_every(37);
     }
     Rng init{seed ^ 0x9E3779B97F4A7C15ull};
     for (uint32_t i = 0; i < kRdramSize; ++i) sw->mem[i] = gpu->mem[i] = uint8_t(init.next());

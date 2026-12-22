@@ -77,6 +77,7 @@ public:
     const std::string& gpu_error() const { return gpu_err_; }
     bool gpu_on() const { return gpu_ != nullptr; }
     const RdpGpu* gpu() const { return gpu_.get(); }
+    RdpGpu* gpu() { return gpu_.get(); }
     // Bits ocultos da RDRAM (o 9o bit de cada byte): 2 por pixel de 16 bits,
     // os bits baixos da cobertura. So o RDP le e grava; a CPU nao os enxerga.
     // Comecam em 3 (cobertura cheia com o bit do pixel ligado).
@@ -278,6 +279,9 @@ private:
     std::atomic<uint32_t> exec_pub_{0};
     uint32_t exec_seq_ = 0;
     alignas(64) std::atomic<bool> waiting_{false};
+    // Quem espera precisa do fim do desenho (done_seq_ ou done_), nao so da
+    // execucao dos comandos (exec_pub_): a thread do RDP nao adia a GPU.
+    std::atomic<bool> waiting_done_{false};
     bool stop_ = false;
     std::unique_ptr<WorkerPool> pool_;
     unsigned threads_ = 0;
