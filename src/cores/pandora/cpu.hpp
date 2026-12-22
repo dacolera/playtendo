@@ -134,6 +134,10 @@ public:
     static constexpr uint32_t kVtlbPages = 1u << 19;
     const uint32_t* vtlb() const { return vtlb_.get(); }
     void vtlb_rebuild();
+    // Refaz so as paginas [p0, p1) a partir da TLB atual.
+    void vtlb_fill(uint32_t p0, uint32_t p1);
+    // Paginas de 4 KB que a entrada i pode cobrir na vtlb (vazio se nenhuma).
+    void vtlb_range(int i, uint32_t& p0, uint32_t& p1) const;
     // Leitura virtual sem efeito colateral (ferramentas); false se nao mapeia.
     bool debug_translate(uint64_t vaddr, uint32_t& paddr);
 
@@ -235,7 +239,6 @@ private:
     void emux(uint32_t op);
     const uint8_t* code_lines_ = nullptr;
     bool jit_on_ = true;
-    bool jit_resumed_ = false;  // o proximo pc e a retomada de um bloco que parou no meio
     bool slow_mem_ = false;
 };
 

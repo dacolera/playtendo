@@ -1171,10 +1171,6 @@ void PandoraCore::sp_dma_row() {
     const uint32_t len = (sp_.len & 0xFF8) + 8;
     const uint32_t mem = sp_.cur_mem, dram = sp_.cur_dram;
     rdp_touch(dram, len, !to_sp);
-    if (to_sp && (mem & 0x1000)) {
-        if ((mem & 0xFFF) + len <= 0x1000) rsp_.invalidate_imem(mem & 0xFFF, len);
-        else rsp_.invalidate_imem(0, 0x1000);
-    }
     if ((mem & 0xFFF) + len <= 0x1000 && uint64_t(dram) + len <= rdram_.size()) {
         // Linha sem dar a volta na memoria do SP e toda dentro da RDRAM.
         if (to_sp) std::memcpy(&spmem_[mem], &rdram_[dram], len);
@@ -1187,6 +1183,11 @@ void PandoraCore::sp_dma_row() {
         }
     }
     if (!to_sp) cpu_.invalidate_ram(dram, len);
+    // Depois da copia: o JIT do RSP compara com o que ficou na IMEM.
+    if (to_sp && (mem & 0x1000)) {
+        if ((mem & 0xFFF) + len <= 0x1000) rsp_.invalidate_imem(mem & 0xFFF, len);
+        else rsp_.invalidate_imem(0, 0x1000);
+    }
     sp_.cur_mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
     sp_.cur_dram = (dram + len) & 0xFFFFF8;
 }
@@ -1675,9 +1676,9 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
     }
     if (a < 0x04000000) { rdram_regs_[(a >> 2) & 0xFF] = v; return; }
     if (a < 0x04040000) {
-        if (a & 0x1000) rsp_.invalidate_imem(a & 0xFFC, 4);
         uint8_t* p = &spmem_[a & 0x1FFC];
         put_be32(p, (be32(p) & ~mask) | (v & mask));
+        if (a & 0x1000) rsp_.invalidate_imem(a & 0xFFC, 4);  // depois da escrita
         return;
     }
     if (a < 0x04080000) {

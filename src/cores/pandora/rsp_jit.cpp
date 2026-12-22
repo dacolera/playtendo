@@ -1,5 +1,6 @@
 #include "cores/pandora/rsp_jit.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -78,15 +79,22 @@ void RspJit::flush() {
     for (auto& c : cand_) c.clear();
     std::memset(active_, 0, sizeof active_);
     code_used_ = 0;
+    max_span_ = 0;
 }
 
+// Chamado depois da escrita: um bloco que cobre a faixa so sai se alguma das
+// suas palavras mudou (reescrever o mesmo microcodigo, o caso comum, nao o
+// derruba; lookup acharia o mesmo bloco). So os que comecam ate max_span_
+// antes da faixa podem alcanca-la.
 void RspJit::invalidate(uint32_t offset, uint32_t size) {
     const uint32_t lo = offset & 0xFFF, hi = lo + size;
-    for (auto& a : active_) {
-        if (!a) continue;
-        const uint32_t s = a->pc, e = a->pc + 4 * (a->len ? a->len : 1) + 8;
-        if (s < hi && lo < e) a = nullptr;
-    }
+    const uint32_t first = lo > max_span_ ? (lo - max_span_) >> 2 : 0;
+    for (uint32_t i = first; i < 1024 && 4 * i < hi; ++i)
+        for (auto& a : active_[i]) {
+            if (!a) continue;
+            const uint32_t e = a->pc + 4 * (a->len ? a->len : 1) + 8;
+            if (lo < e && !words_match(*a)) a = nullptr;
+        }
 }
 
 uint32_t RspJit::imem_word(uint32_t pc) const {
@@ -94,8 +102,9 @@ uint32_t RspJit::imem_word(uint32_t pc) const {
     return (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
 }
 
-bool RspJit::matches(const Block& b) const {
-    if (!(b.entry == rsp_.s.pipe)) return false;
+bool RspJit::matches(const Block& b) const { return b.entry == rsp_.s.pipe && words_match(b); }
+
+bool RspJit::words_match(const Block& b) const {
     const uint32_t n = b.len ? b.len : 1;
     for (uint32_t i = 0; i < n + 2 && b.pc + 4 * i < 0x1000; ++i)
         if (words_[b.words_at + i] != imem_word(b.pc + 4 * i)) return false;
@@ -103,21 +112,35 @@ bool RspJit::matches(const Block& b) const {
 }
 
 RspJit::Block* RspJit::lookup(uint32_t pc) {
+    Block* found = nullptr;
     for (Block* b : cand_[pc >> 2])
-        if (matches(*b)) return active_[pc >> 2] = b;
-    Block* b = compile(pc);
-    if (!b) {
-        flush();
-        b = compile(pc);
+        if (matches(*b)) {
+            found = b;
+            break;
+        }
+    if (!found) {
+        found = compile(pc);
+        if (!found) {
+            flush();
+            found = compile(pc);
+        }
     }
-    return active_[pc >> 2] = b;
+    Block** ways = active_[pc >> 2];
+    ways[1] = ways[0];
+    ways[0] = found;
+    return found;
 }
 
 uint32_t RspJit::run(uint32_t max_cycles) {
     if (!code_) return 0;
     const uint32_t pc = rsp_.s.pc & 0xFFC;
-    Block* b = active_[pc >> 2];
-    if (!b || !(b->entry == rsp_.s.pipe)) b = lookup(pc);
+    Block** ways = active_[pc >> 2];
+    Block* b = ways[0];
+    if (!b || !(b->entry == rsp_.s.pipe)) {
+        b = ways[1];
+        if (b && b->entry == rsp_.s.pipe) std::swap(ways[0], ways[1]);
+        else b = lookup(pc);
+    }
     if (!b || !b->fn) return 0;
     return b->fn(&rsp_.s, &rsp_, rsp_.mem_, max_cycles);
 }
@@ -181,6 +204,7 @@ RspJit::Block* RspJit::compile(uint32_t start) {
     blk->words_at = uint32_t(words_.size());
     const uint32_t n = len ? len : 1;
     for (uint32_t i = 0; i < n + 2; ++i) words_.push_back(start + 4 * i < 0x1000 ? imem_word(start + 4 * i) : 0);
+    max_span_ = std::max(max_span_, 4 * n + 8);
 
     if (len == 0) {
         Block* raw = blk.get();
@@ -475,19 +499,28 @@ RspJit::Block* RspJit::compile(uint32_t start) {
         Label to_c;
         e.alu_r_r(SUB, RBP, RCX);
         e.alu_m_r(ADD, RSP, 0, RCX);
-        e.mov_r64_imm(RCX, uint64_t(reinterpret_cast<uintptr_t>(&active_[0])));
-        e.mov64_r_mis(RCX, RCX, RAX, 1);  // active_[pc >> 2]: pc * 2 bytes
-        e.test64_r_r(RCX, RCX);
-        e.jcc(E, to_c);
-        for (int k = 0; k < 4; ++k) {
-            e.mov64_r_m(RDX, RBX, kPipe + 8 * k);
-            e.alu64_r_m(CMP, RDX, RCX, int32_t(offsetof(Block, entry)) + 8 * k);
-            e.jcc(NE, to_c);
+        // active_[pc >> 2][via]: pc * 4 bytes, mais 8 na via 1.
+        e.mov_r64_imm(R8, uint64_t(reinterpret_cast<uintptr_t>(&active_[0][0])));
+        e.mov_r_r(RDX, RAX);
+        e.shift_imm(SHL, RDX, 2);
+        e.alu64_r_r(ADD, R8, RDX);
+        for (int way = 0; way < 2; ++way) {
+            Label next_way;
+            Label& miss = way == 0 ? next_way : to_c;
+            e.mov64_r_m(RCX, R8, 8 * way);
+            e.test64_r_r(RCX, RCX);
+            e.jcc(E, miss);
+            for (int k = 0; k < 4; ++k) {
+                e.mov64_r_m(RDX, RBX, kPipe + 8 * k);
+                e.alu64_r_m(CMP, RDX, RCX, int32_t(offsetof(Block, entry)) + 8 * k);
+                e.jcc(NE, miss);
+            }
+            e.mov64_r_m(RCX, RCX, int32_t(offsetof(Block, body)));
+            e.test64_r_r(RCX, RCX);
+            e.jcc(E, to_c);
+            e.jmp_r(RCX);
+            if (way == 0) e.bind(next_way);
         }
-        e.mov64_r_m(RCX, RCX, int32_t(offsetof(Block, body)));
-        e.test64_r_r(RCX, RCX);
-        e.jcc(E, to_c);
-        e.jmp_r(RCX);
         e.bind(to_c);
         e.alu_r_r(XOR, RAX, RAX);
         e.jmp(epilogue);

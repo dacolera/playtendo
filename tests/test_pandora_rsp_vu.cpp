@@ -79,5 +79,57 @@ int main() {
         }
     }
     std::printf("%ld de %ld operacoes diferentes\n", fails, kIters);
-    return fails ? 1 : 0;
+
+    // Recompilador: o mesmo programa de operacoes vetoriais aleatorias (com
+    // algumas escalares no meio) no JIT e no interpretador, estado inteiro igual.
+    long jit_fails = 0, jit_runs = 0;
+    const long kProgs = 20000;
+    for (long it = 0; it < kProgs; ++it) {
+        uint32_t prog[33];
+        for (int k = 0; k < 32; ++k) {
+            const uint64_t r = next();
+            if ((r & 7) == 0) prog[k] = 0x24000000u | (uint32_t(r >> 8) & 0x03FFFFFFu & ~(31u << 16)) | ((1u + uint32_t(r >> 40) % 31) << 16);
+            else prog[k] = 0x4A000000u | (uint32_t(r >> 8) & 0x01FFFFFFu);
+        }
+        prog[32] = 0x0000000Du;  // BREAK
+        for (int k = 0; k < 33; ++k) {
+            const uint32_t w = prog[k];
+            const uint8_t be[4] = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w)};
+            std::memcpy(bus_a.mem + 0x1000 + 4 * k, be, 4);
+            std::memcpy(bus_b.mem + 0x1000 + 4 * k, be, 4);
+        }
+        a.power_on();
+        b.power_on();
+        randomize(a.s);
+        for (auto& g : a.s.gpr) g = uint32_t(next());
+        a.s.gpr[0] = 0;
+        a.set_pc(0);
+        b.s = a.s;
+        uint32_t ca = 0;
+        for (int guard = 0; guard < 64 && a.s.pc < 33 * 4 && ca < 200; ++guard) {
+            const uint32_t c = a.run_jit(200 - ca);
+            if (!c) {
+                ca += a.step();
+                continue;
+            }
+            ca += c;
+            ++jit_runs;
+        }
+        uint32_t cb = 0;
+        for (int guard = 0; guard < 400 && cb < ca; ++guard) cb += b.step();
+        if (cb != ca || std::memcmp(&a.s, &b.s, sizeof a.s) != 0) {
+            if (++jit_fails <= 10) {
+                std::printf("jit diferente: programa %ld (ciclos %u x %u)\n", it, ca, cb);
+                const auto* pa = reinterpret_cast<const uint8_t*>(&a.s);
+                const auto* pb = reinterpret_cast<const uint8_t*>(&b.s);
+                for (size_t i = 0; i < sizeof a.s; ++i)
+                    if (pa[i] != pb[i]) {
+                        std::printf("  primeiro byte diferente em %zu\n", i);
+                        break;
+                    }
+            }
+        }
+    }
+    std::printf("jit: %ld de %ld programas diferentes (%ld entradas no JIT)\n", jit_fails, kProgs, jit_runs);
+    return fails || jit_fails || !jit_runs ? 1 : 0;
 }
