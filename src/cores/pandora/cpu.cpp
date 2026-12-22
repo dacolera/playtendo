@@ -57,6 +57,15 @@ inline double as_d(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
 inline uint32_t bits_f(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
 inline uint64_t bits_d(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 
+// Chama f fora de linha: a conta fica entre a troca do modo de arredondamento
+// e a leitura das flags. Sem isso o otimizador pode mover a conta para fora da
+// janela, porque ela nao depende do MXCSR para ele (o GCC ignora
+// FENV_ACCESS).
+template <class F>
+[[gnu::noinline]] void fp_call(F& f) {
+    f();
+}
+
 // Executa f no modo de arredondamento do FCR31 e devolve as causas do host.
 #if defined(__x86_64__) && defined(__SSE2__)
 // No x86-64 as contas de float e double sao SSE: basta o MXCSR (campo RC nos
@@ -67,7 +76,7 @@ template <class F>
 uint32_t host_fp(uint32_t fcr31, F&& f) {
     const uint32_t saved = _mm_getcsr();
     _mm_setcsr((saved & ~0x603Fu) | kMxcsrRound[fcr31 & 3]);
-    f();
+    fp_call(f);
     const uint32_t e = _mm_getcsr();
     _mm_setcsr(saved & ~0x603Fu);
     uint32_t c = 0;
@@ -85,7 +94,7 @@ template <class F>
 uint32_t host_fp(uint32_t fcr31, F&& f) {
     std::feclearexcept(FE_ALL_EXCEPT);
     std::fesetround(kHostRound[fcr31 & 3]);
-    f();
+    fp_call(f);
     const int e = std::fetestexcept(FE_ALL_EXCEPT);
     std::fesetround(FE_TONEAREST);
     uint32_t c = 0;
