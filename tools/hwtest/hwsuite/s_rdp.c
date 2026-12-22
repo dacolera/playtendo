@@ -458,6 +458,66 @@ static void overwrite_list(void) {
     }
 }
 
+// Depois de um SYNC_FULL, o RDP segue no mesmo buffer? Lista: fill no alvo
+// A, SYNC_FULL, fill no alvo B, SYNC_FULL, tudo numa submissao so. Depois da
+// primeira interrupcao: modo 0 so espera, 1 confirma a interrupcao no MI, 2
+// confirma e reescreve DP_END com o mesmo valor, 3 confirma e escreve um
+// DP_START/DP_END novo so com o resto.
+static void sync_continue(void) {
+    const uint32_t ta = addr_tex + 0xE000, tb = addr_tex + 0xF000;
+    for (int mode = 0; mode < 4; ++mode) {
+        volatile uint16_t *pa = UNCACHED(ta), *pb = UNCACHED(tb);
+        for (int p = 0; p < 16; ++p) pa[p] = pb[p] = 0xFFFF;
+        cn = 0;
+        set_scissor();
+        put(u(0x2F, 56) | u(FILL, 52));
+        put(u(0x37, 56) | 0);
+        put(u(0x3F, 56) | u(2, 51) | u(15, 32) | ta);
+        fill_rect_incl(0, 0, 15, 0);
+        put(0x29ull << 56);
+        const int second = cn;
+        put(u(0x3F, 56) | u(2, 51) | u(15, 32) | tb);
+        fill_rect_incl(0, 0, 15, 0);
+        put(0x29ull << 56);
+        const uint32_t a = PhysicalAddr(cl);
+        disable_interrupts();
+        HW_MI_MODE = 0x800;
+        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = a;
+        DPC[1] = a + (uint32_t)cn * 8;
+        uint32_t t1 = 0, t2 = 0, st1 = 0;
+        while (!(HW_MI_INTR & 0x20) && C0_COUNT() - c0 < 4687500) {}
+        t1 = C0_COUNT() - c0;
+        st1 = DPC[3];
+        if (mode >= 1) HW_MI_MODE = 0x800;
+        if (mode == 2) DPC[1] = a + (uint32_t)cn * 8;
+        if (mode == 3) {
+            DPC[0] = a + (uint32_t)second * 8;
+            DPC[1] = a + (uint32_t)cn * 8;
+        }
+        const uint32_t c1 = C0_COUNT();
+        while (C0_COUNT() - c1 < 468750) {  // 10 ms
+            if (HW_MI_INTR & 0x20) {
+                t2 = C0_COUNT() - c0;
+                break;
+            }
+        }
+        const uint32_t st2 = DPC[3], cur = DPC[2] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        enable_interrupts();
+        int ca = 0, cb = 0;
+        for (int p = 0; p < 16; ++p) ca += pa[p] != 0xFFFF, cb += pb[p] != 0xFFFF;
+        out_printf("synccont,mode%d,first_irq,%lu,status1,%08lX,second_irq,%lu,status2,%08lX,cur_words,%ld,a,%d,b,%d\n", mode,
+                   (unsigned long)t1, (unsigned long)st1, (unsigned long)t2, (unsigned long)st2, (long)((cur - a) / 8), ca, cb);
+        // Se ficou preso, um SYNC_FULL novo para nao contaminar o resto.
+        if (!t2) {
+            cn = 0;
+            rdp_run();
+        }
+    }
+}
+
 // LOAD_TLUT: paleta de 16 cores carregada de enderecos com deslocamento 0 a
 // 7 bytes, lida por um retangulo CI4 de 16 texels (indices 0 a 15).
 static void tlut_odd(void) {
@@ -521,6 +581,7 @@ void suite_rdp_extra(void) {
     out_begin("rdpx");
     out_printf("kind,a,b,c,d,e,f,g,h\n");
     overwrite_list();
+    sync_continue();
     tlut_odd();
     distribution();
     out_end();

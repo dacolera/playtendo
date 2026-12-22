@@ -103,6 +103,16 @@ ciclos, o que domina os triangulos pequenos dos jogos 3D.
 - Nintendo 64 Programming Manual, cap. 12; n64brew, Reality Display Processor
   (contadores, ciclos dos syncs, linhas fora do scissor).
 
+## SYNC_FULL no meio de uma submissao
+
+No console (22/12/2026, quadros do Paper Mario e do Killer Instinct), o RDP
+termina tudo ate um SYNC_FULL, le umas 30 palavras adiante e para com
+DPC_STATUS 0x140 (cmd busy e DMA busy) se o resto do quadro estiver no mesmo
+buffer: so segue com uma submissao nova. Os jogos sempre submetem o que vem
+depois de um SYNC_FULL numa lista nova, por isso nunca travam. O Pandora segue
+executando o mesmo buffer. A hwsuite (`synccont` em rdpx) mede o que destrava
+o RDP: nada, confirmar a interrupcao, reescrever DP_END ou submeter de novo.
+
 ## A medir
 
 Cor de 8 bits, texturas de 4 e 8 bits, a fila interna de comandos (para o
