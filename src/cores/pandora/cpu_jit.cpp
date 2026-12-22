@@ -70,6 +70,27 @@ bool cop0_inline(uint32_t op) {
     return rd != 1 && rd != 6 && rd != 9 && rd != 10 && rd != 11;
 }
 bool is_cop1_branch(uint32_t op) { return (op >> 26) == 0x11 && ((op >> 21) & 31) == 8; }
+// Instrucoes que o bloco faz sempre com o mesmo custo (1 ciclo), sem
+// chamada, sem caminho frio e sem mexer em r14/ebp (ver plain): contas de
+// inteiros sem excecao, deslocamentos, LUI e HI/LO.
+bool fixed_cost(uint32_t op) {
+    switch (op >> 26) {
+    case 0x00:
+        switch (op & 0x3F) {
+        case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: case 0x0F:
+        case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x16: case 0x17:
+        case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x2A: case 0x2B: case 0x2D: case 0x2F:
+        case 0x38: case 0x3A: case 0x3B: case 0x3C: case 0x3E: case 0x3F:
+            return true;
+        default:
+            return false;
+        }
+    case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x19:
+        return true;
+    default:
+        return false;
+    }
+}
 bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
 
 } // namespace
@@ -1255,18 +1276,54 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         }
     }
 
+    // Limite: a instrucao i so roda com ebp > thr(i) (o desvio so entra com
+    // espaco para ele e o delay slot). ebp guarda o que resta do limite
+    // (limite - r14d), com sinal: extras do interpretador podem passar dele.
+    // Ele so muda nas instrucoes de custo variavel (acessos, stubs, helpers,
+    // falta no cache de instrucoes no comeco de linha, desvio): num trecho de
+    // instrucoes de custo fixo terminado por uma variavel (ou pela ultima),
+    // uma conferencia so, contra a ultima, vale por todas. Se ela falha, o
+    // trecho refaz-se fora da linha com a conferencia de cada instrucao e
+    // sempre sai antes de passar da ultima, como antes.
+    auto thr = [&](uint32_t k) { return branch_end && k + 2 == len ? k + 1 : k; };
+    std::vector<uint8_t> varpt(len, 1);
+    if (!idle && !cop0_block) {
+        for (uint32_t k = 0; k < len; ++k) {
+            const bool line = icached && (k == 0 || !((uint32_t(pc0) + 4 * k) & 31));
+            const bool last = (branch_end && k + 2 >= len) || (eret_end && k + 1 == len);
+            varpt[k] = line || last || !fixed_cost(word(paddr0 + 4 * k));
+        }
+    }
+    uint32_t seg_next = 0;  // proxima instrucao que abre trecho
     Label likely_skip;
     bool likely_used = false;
     uint64_t pc = pc0;
     for (uint32_t i = 0; i < len; ++i, pc += 4) {
         const uint32_t op = word(paddr0 + 4 * i);
         const bool br = branch_end && i + 2 == len;
-        // Limite: o desvio so entra com espaco para ele e o delay slot. ebp
-        // guarda o que resta do limite (limite - r14d), com sinal: extras do
-        // interpretador podem passar do limite.
-        if (i || !icached || idle) {  // com cache, a instrucao 0 ja passou pela conferencia (antes da etiqueta)
-            e.alu_r_imm(CMP, RBP, br ? i + 1 : i);
-            e.jcc(LE, before[i]);
+        if (!(i || !icached || idle)) {
+            seg_next = 1;  // com cache, a instrucao 0 ja passou pela conferencia (antes da etiqueta)
+        } else if (i >= seg_next) {
+            uint32_t m = i;
+            while (!varpt[m] && m + 1 < len) ++m;
+            if (m == i) {
+                e.alu_r_imm(CMP, RBP, thr(i));
+                e.jcc(LE, before[i]);
+            } else {
+                Label& seg_cold = cold_label();
+                e.alu_r_imm(CMP, RBP, thr(m));
+                e.jcc(LE, seg_cold);
+                deferred.push_back([&, i, m, sc = &seg_cold] {
+                    e.bind(*sc);
+                    for (uint32_t k = i; k <= m; ++k) {
+                        e.alu_r_imm(CMP, RBP, thr(k));
+                        e.jcc(LE, before[k]);
+                        if (k < m) plain(word(paddr0 + 4 * k), k, pc0 + 4 * k, false);
+                    }
+                    e.jmp(before[m]);  // nao chega aqui: ebp <= thr(m)
+                });
+            }
+            seg_next = m + 1;
         }
         if (icached && i && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, br, op, i);
         if (cop0_block || (eret_end && i + 1 == len)) {
