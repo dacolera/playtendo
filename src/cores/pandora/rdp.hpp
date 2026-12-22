@@ -368,7 +368,15 @@ private:
     // Primeira amostra da linha (primeira sublinha, deslocamento 0) coberta.
     static void persp_div(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);
     static void persp_raw(int32_t ss, int32_t st, int32_t sw, int32_t& out_s, int32_t& out_t);
-    void pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px) const;
+    // Divisoes de perspectiva (persp_raw, sem saturar) ja feitas na linha:
+    // a do pixel atual, a do ultimo pixel desenhado e a do vizinho seguinte.
+    struct LodReuse {
+        bool own_ok = false;
+        int32_t own_s = 0, own_t = 0;
+        int prev_x = INT32_MIN, next_x = INT32_MIN;
+        int32_t prev_s = 0, prev_t = 0, next_s = 0, next_t = 0;
+    };
+    void pixel_lod(const TriSetup& t, const TriRow& r, int x, const int64_t* v, Pixel& px, LodReuse& lr) const;
     template <class Row> static bool sample0(const Row& r, int x) {
         const int64_t sx = int64_t(x) << 16;
         return r.valid[0] && sx >= r.left[0] && sx < r.right[0];
