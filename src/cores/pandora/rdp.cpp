@@ -141,10 +141,27 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
     const bool xbus = r.status & 1;
     const bool async = async_ && !trace_ && !hook_;
     if (hook_ && r.current < r.end) hook_(hook_ctx_, 0, nullptr, 0, rdram_, hidden_.data(), rdram_size_);
-    // A lista na RDRAM e lida agora: espera se o trabalho pendente escreve ali.
-    if (async && !xbus && r.current < r.end && marked_range(r.current, r.end)) sync_slow();
+    // Entrega o lote de comandos lidos a thread do RDP.
+    auto submit = [&] {
+        if (batch_.empty()) return;
+        submitted_ += batch_.size();
+        {
+            std::lock_guard<std::mutex> lk(qm_);
+            if (queue_.empty()) queue_.swap(batch_);
+            else queue_.insert(queue_.end(), batch_.begin(), batch_.end());
+        }
+        batch_.clear();
+        qcv_.notify_one();
+    };
     while (r.current < r.end) {
         const uint32_t a = r.current;
+        // A lista na RDRAM e lida antes de executar: se o trabalho pendente,
+        // inclusive o dos comandos ja lidos desta mesma lista, escreve na
+        // palavra seguinte, entrega o lote e espera, como no modo sincrono.
+        if (async && !xbus && marked_range(a, a + 8)) {
+            submit();
+            sync_slow();
+        }
         uint64_t w;
         if (xbus) {
             w = 0;
@@ -168,16 +185,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
             s.cmd_len = 0;
         }
     }
-    if (!batch_.empty()) {
-        submitted_ += batch_.size();
-        {
-            std::lock_guard<std::mutex> lk(qm_);
-            if (queue_.empty()) queue_.swap(batch_);
-            else queue_.insert(queue_.end(), batch_.begin(), batch_.end());
-        }
-        batch_.clear();
-        qcv_.notify_one();
-    }
+    submit();
     if (!async && gpu_) gpu_->finish();
     r.status |= 0x80;            // buffer de comandos pronto
     r.status &= ~0x170u;         // pipe, cmd e tmem livres
@@ -2396,12 +2404,19 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
     case 0x3F: p.ci_range[0] = ~0ull; p.ci_range[1] = 0; p.ci_size = bits(w0, 51, 2); p.ci_width = bits(w0, 32, 10) + 1; p.ci_addr = bits(w0, 0, 26); break;
     case 0x2D: p.sc_yh = bits(w0, 32, 12); p.sc_yl = bits(w0, 0, 12); break;
     case 0x2F: p.other_modes = w0 & 0x00FFFFFFFFFFFFFFull; break;
-    case 0x30: {  // LOAD_TLUT: uma linha, passos de 2 ou 8 bytes (ver Rdp::load_tlut)
-        const uint64_t s0 = bits(w0, 44, 12) >> 2, row = bits(w0, 32, 12) >> 2;
-        const uint64_t len = ((bits(w0, 12, 12) >> 2) - s0 + 1) & 0xFFF;
+    case 0x30: {  // LOAD_TLUT: as contas de Rdp::load_tlut
+        const uint64_t yh = bits(w0, 32, 12), yl = bits(w0, 0, 12) | 3;
+        if ((yl >> 2) > (yh >> 2) || p.ti_size == 0) break;  // nada e lido
+        const uint64_t s0 = bits(w0, 44, 12) >> 2, row = yh >> 2;
+        const uint64_t xstart = yh < yl ? (bits(w0, 12, 12) >> 2) & 0xFFF : 0;
+        const uint64_t len = (xstart - s0 + 1) & 0xFFF;
         const uint64_t adv = p.ti_size == 2 ? 2 : 8, span = p.ti_size == 1 ? 8 : p.ti_size == 2 ? 1 : 2;
+        const uint64_t steps = (len + span - 1) / span;
+        if (!steps) break;
         const uint64_t lo = p.ti_addr + uint32_t(tex_bytes(row * p.ti_width + s0));
-        mark(lo, lo + (len + span - 1) / span * adv + 8, false);
+        // O passo e par: a paridade do endereco nao muda. Endereco par le so
+        // a meia palavra (2 bytes) por passo; impar le 8 bytes.
+        mark(lo, lo + (steps - 1) * adv + ((lo & 1) ? 8 : 2), false);
         break;
     }
     case 0x33: {  // LOAD_BLOCK
@@ -2412,10 +2427,17 @@ void Rdp::pre_command(const uint64_t* w, uint32_t op) {
         mark(lo, lo + words * 8, false);
         break;
     }
-    case 0x34: {  // LOAD_TILE
-        const uint64_t s0 = bits(w0, 44, 12) >> 2, t0 = bits(w0, 32, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, t1 = bits(w0, 0, 12) >> 2;
-        if (t1 >= t0 && s1 >= s0)
-            mark(p.ti_addr + tex_bytes(t0 * p.ti_width + s0), p.ti_addr + tex_bytes(t1 * p.ti_width + s1 + 1) + 4, false);
+    case 0x34: {  // LOAD_TILE: as contas de Rdp::load_tile
+        // A linha vai ate o fim da palavra de 64 bits em que termina; o ultimo
+        // texel lido, s1 da linha t1, tem 1 byte (4 e 8 bits), 2 ou 4.
+        const int64_t s0 = int64_t(bits(w0, 44, 12) >> 2), t0 = int64_t(bits(w0, 32, 12) >> 2), t1 = int64_t(bits(w0, 0, 12) >> 2);
+        const int64_t per_word = 16 >> p.ti_size;
+        const int64_t s1 = s0 + ((int64_t(bits(w0, 12, 12) >> 2) - s0) / per_word + 1) * per_word - 1;
+        if (t1 >= t0 && s1 >= s0) {
+            const uint64_t last = p.ti_size <= 1 ? 1 : p.ti_size == 2 ? 2 : 4;
+            mark(p.ti_addr + tex_bytes(uint64_t(t0) * p.ti_width + uint64_t(s0)),
+                 p.ti_addr + tex_bytes(uint64_t(t1) * p.ti_width + uint64_t(s1)) + last, false);
+        }
         break;
     }
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
