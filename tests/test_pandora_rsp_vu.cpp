@@ -89,7 +89,12 @@ int main() {
         uint32_t prog[34];
         for (int k = 0; k < 32; ++k) {
             const uint64_t r = next();
-            if ((r & 7) == 0) prog[k] = 0x24000000u | (uint32_t(r >> 8) & 0x03FFFFFFu & ~(31u << 16)) | ((1u + uint32_t(r >> 40) % 31) << 16);
+            if ((r & 15) == 1) {
+                // BEQ/BNE curto para a frente: com limite curto o par nao cabe,
+                // o interpretador faz o desvio e o JIT entra no delay slot.
+                const uint32_t rs = uint32_t(r >> 8) & 3, rt = uint32_t(r >> 12) & 3, off = 1 + uint32_t(r >> 16) % 4;
+                prog[k] = ((r & 16) ? 0x14000000u : 0x10000000u) | (rs << 21) | (rt << 16) | off;
+            } else if ((r & 7) == 0) prog[k] = 0x24000000u | (uint32_t(r >> 8) & 0x03FFFFFFu & ~(31u << 16)) | ((1u + uint32_t(r >> 40) % 31) << 16);
             else prog[k] = 0x4A000000u | (uint32_t(r >> 8) & 0x01FFFFFFu);
         }
         // Metade termina em BREAK; a outra volta ao comeco (J 0 e NOP), e o
