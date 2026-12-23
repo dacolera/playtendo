@@ -1174,6 +1174,7 @@ static uint8_t tfb[640 * 2 * 34] __attribute__((aligned(64)));
 static uint8_t tzb[640 * 2 * 34] __attribute__((aligned(64)));
 static uint8_t ttex[2 * 2048] __attribute__((aligned(64)));  // RGBA16 32x32, I4 64x64
 typedef struct { const char *name; uint32_t hi, lo; int z; } tmode_t;  // z: 0 sem, 1 passa, 2 falha
+static int tex_once, tex_half;  // um desenho so; Z inicial alternado (pixels impares falham)
 static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, uint32_t H, int setup_only) {
     static const char *tn[] = {"-", "rgba16", "i4", "i4const"};
     volatile uint64_t *L = UNCACHED(glist);
@@ -1181,12 +1182,13 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
     uint32_t n = setup_only ? 0 : (H == 1 ? 32768u : 131072u) / (W * H);
     if (!setup_only && n > 1500) n = 1500;
     if (!setup_only && n < 2) n = 2;
+    if (!setup_only && tex_once) n = 1;
     status("texgeo %s %s %s w %lu s %lu h %lu", tri ? "tri" : "rect", M->name, tn[tex], (unsigned long)W, (unsigned long)S, (unsigned long)H);
     // Buffers: cor 0x5555; Z no maximo (passa) ou zero (falha).
     const uint32_t bytes = S * 2 * H;
     const uint16_t zinit = M->z == 2 ? 0x0000 : 0xFFFC;
     uint16_t *cf = (uint16_t *)tfb, *zf = (uint16_t *)tzb;
-    for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = zinit;
+    for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = (tex_half && (i & 1)) ? 0 : zinit;
     data_cache_hit_writeback_invalidate(tfb, bytes);
     data_cache_hit_writeback_invalidate(tzb, bytes);
     uint32_t k = 0;
@@ -1274,7 +1276,7 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
     for (uint32_t i = 0; i < bytes / 2; ++i) {
         const uint16_t a = uc[i], b = uz[i];
         wr += a != 0x5555;
-        zwr += b != zinit;
+        zwr += b != ((tex_half && (i & 1)) ? 0 : zinit);
         sc = (sc << 1 | sc >> 31) ^ a;
         sz = (sz << 1 | sz >> 31) ^ b;
     }
@@ -1340,5 +1342,258 @@ void suite_tex_geo(void) {
             for (unsigned g = 0; g < sizeof GT / sizeof GT[0]; ++g)
                 if (!tex_row(1, &TX[mi], tex, GT[g].w, GT[g].s, 32, 0)) goto done;
 done:
+    out_end();
+}
+
+// Lote 3 (24/12): ring, zclean, narrow, syncn, env.
+
+// ring: a lista de um quadro entregue ao RDP pelo RSP por um anel na DMEM
+// (rsp_ring.S), como no Fox Sports. No jogo o quadro leva 1,6 vez o tempo da
+// lista isolada, e a mesma lista pelo XBUS copiada pela CPU so 13% a mais.
+// Varia: esperar o RDP parar a cada volta ou escrever adiantado com o RDP
+// ocupado (START e END pendentes), consulta sem parar ou rara, DPC_END por
+// comando ou por passada, anel de 1080 bytes (o do jogo) ou 2048. Linhas
+// rdram: a lista da RDRAM com o RSP parado, consultando DPC_STATUS ou
+// DPC_CURRENT sem parar.
+DEFINE_RSP_UCODE(rsp_ring);
+static uint8_t recbuf[184 * 1024] __attribute__((aligned(16)));
+static void rsp_halt(void) {
+    HW_SP_STATUS = 0x2;
+    while (!(HW_SP_STATUS & 0x1)) {}
+}
+void suite_ring(void) {
+    static const char *frames[] = {"FoxSportsCollegeHoops99", "007GoldenEyeUSAzip", "LegendofZeldaTheOcarinao", "Pilotwings64USAzip"};
+    static const uint32_t modes[] = {0, 4, 2, 1, 3};
+    static const uint32_t rings[] = {1080, 2048};
+    volatile uint32_t *dmem = (volatile uint32_t *)0xA4000000;
+    rsp_init();
+    out_begin("ring");
+    out_printf("name,src,mode,ring,rep,cpu,clock,buf,pipe,tmem,wrapw,roomw,sp,ok,crc_c,err\n");
+    for (unsigned f = 0; f < sizeof frames / sizeof frames[0]; ++f) {
+        // Linhas de referencia: RDRAM com o RSP parado e consultando.
+        for (int pm = 0; pm < 3; ++pm) {
+            for (int r = 0; r < 2; ++r) {
+                status("ring %s rdram %d", frames[f], pm);
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                if (!err && nsync != 1) err = "mais de um SYNC_FULL";
+                meas_t m = {0};
+                uint32_t crc = 0;
+                if (!err) {
+                    rsp_halt();
+                    if (pm) {
+                        rsp_load(&rsp_ring);
+                        HW_SP_PC = (uint32_t)pm * 8;
+                        HW_SP_STATUS = 0x1 | 0x4;
+                    }
+                    m = run();
+                    rsp_halt();
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                    crc = crc32_of(ci_addr, ci_width * 240 * (ci_size == 3 ? 4 : 2));
+                }
+                out_printf("%s,rdram,%s,0,%d,%lu,%lu,%lu,%lu,%lu,0,0,0,%d,%08lX,%s\n", frames[f], pm == 0 ? "none" : pm == 1 ? "pollst" : "pollcur", r,
+                           (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok,
+                           (unsigned long)crc, err ? err : "");
+                if (err) break;
+            }
+            out_flush();
+        }
+        for (unsigned ri = 0; ri < 2; ++ri) {
+            for (unsigned mi = 0; mi < sizeof modes / sizeof modes[0]; ++mi) {
+                for (int r = 0; r < 2; ++r) {
+                    status("ring %s modo %lu anel %lu", frames[f], (unsigned long)modes[mi], (unsigned long)rings[ri]);
+                    const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                    if (!err && nsync != 1) err = "mais de um SYNC_FULL";
+                    meas_t m = {0};
+                    uint32_t crc = 0, ww = 0, rw = 0, sp = 0;
+                    if (!err) {
+                        // Registros: tamanho em bytes (8 bytes) e o comando.
+                        const volatile uint64_t *w = UNCACHED(cmd_at);
+                        volatile uint64_t *rec = UNCACHED(recbuf);
+                        uint32_t k = 0, ncmd = 0;
+                        for (uint32_t i = 0; i < cut[0];) {
+                            const uint32_t n = words_of(w[i]);
+                            if ((k + n + 1 + 24) * 8 > sizeof recbuf) { err = "lista grande demais"; break; }
+                            rec[k++] = (uint64_t)(n * 8) << 32;
+                            for (uint32_t q = 0; q < n; ++q) rec[k++] = w[i + q];
+                            i += n;
+                            ++ncmd;
+                        }
+                        if (!err) {
+                            tmem_clear();
+                            rsp_halt();
+                            rsp_load(&rsp_ring);
+                            dmem[0xFC0 / 4] = PhysicalAddr(recbuf);
+                            dmem[0xFC4 / 4] = ncmd;
+                            dmem[0xFC8 / 4] = modes[mi];
+                            dmem[0xFCC / 4] = 0x400;
+                            dmem[0xFD0 / 4] = 0x400 + rings[ri];
+                            dmem[0xFE0 / 4] = dmem[0xFE4 / 4] = 0;
+                            disable_interrupts();
+                            HW_MI_MODE = 0x800;
+                            DPC[3] = 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+                            HW_SP_PC = 0;
+                            const uint32_t c0 = C0_COUNT();
+                            HW_SP_STATUS = 0x1 | 0x4;
+                            m.ok = 1;
+                            while (!(HW_MI_INTR & 0x20))
+                                if (C0_COUNT() - c0 > 3 * 46875000u) { m.ok = 0; break; }
+                            m.cpu = C0_COUNT() - c0;
+                            m.clock = DPC[4] & 0xFFFFFF;
+                            m.cmd = DPC[5] & 0xFFFFFF;
+                            m.pipe = DPC[6] & 0xFFFFFF;
+                            m.tmem = DPC[7] & 0xFFFFFF;
+                            sp = HW_SP_STATUS;
+                            HW_SP_STATUS = 0x2;
+                            while (!(HW_SP_STATUS & 0x1)) {}
+                            ww = dmem[0xFE0 / 4];
+                            rw = dmem[0xFE4 / 4];
+                            DPC[3] = 0x1;
+                            HW_MI_MODE = 0x800;
+                            enable_interrupts();
+                            if (!m.ok) err = "sem SYNC_FULL em 3 s";
+                            crc = crc32_of(ci_addr, ci_width * 240 * (ci_size == 3 ? 4 : 2));
+                        }
+                    }
+                    out_printf("%s,xbus,%lu,%lu,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lX,%d,%08lX,%s\n", frames[f], (unsigned long)modes[mi], (unsigned long)rings[ri], r,
+                               (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.pipe, (unsigned long)m.tmem,
+                               (unsigned long)ww, (unsigned long)rw, (unsigned long)sp, m.ok, (unsigned long)crc, err ? err : "");
+                    out_flush();
+                    if (err) break;
+                }
+            }
+        }
+    }
+    out_end();
+}
+
+// env: a lista da RDRAM com o video apagado e com uma DMA do PI (cartucho
+// para a RDRAM) correndo durante o desenho.
+void suite_env(void) {
+    static const char *frames[] = {"FoxSportsCollegeHoops99", "007GoldenEyeUSAzip"};
+    static const char *kn[] = {"none", "vi_off", "pi_dma"};
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000, *PI = (volatile uint32_t *)0xA4600000;
+    out_begin("env");
+    out_printf("name,env,rep,cpu,clock,buf,pipe,ok,err\n");
+    for (unsigned f = 0; f < 2; ++f)
+        for (int k = 0; k < 3; ++k)
+            for (int r = 0; r < 3; ++r) {
+                status("env %s %s", frames[f], kn[k]);
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                meas_t m = {0};
+                if (!err) {
+                    const uint32_t vc = VI[0];
+                    disable_interrupts();
+                    if (k == 1) VI[0] = vc & ~3u;  // tipo 0: sem imagem
+                    if (k == 2) {
+                        while (PI[4] & 3) {}
+                        PI[0] = PhysicalAddr(recbuf);
+                        PI[1] = 0x10001000;
+                        PI[3] = 128 * 1024 - 1;
+                    }
+                    m = run();
+                    while (PI[4] & 3) {}
+                    PI[4] = 2;
+                    VI[0] = vc;
+                    enable_interrupts();
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%lu,%lu,%d,%s\n", frames[f], kn[k], r, (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd,
+                           (unsigned long)m.pipe, m.ok, err ? err : "");
+                out_flush();
+            }
+    out_end();
+}
+
+// zclean: Z com um desenho so por linha (o texgeo repetia o retangulo e so o
+// primeiro passava): todos os pixels passam, todos falham, metade (pixels
+// impares falham). narrow: linhas de 1, 2 e 4 pixels sem Z.
+void suite_zclean(void) {
+    static const tmode_t ZP[] = {{"1c_z_pass", 0xEF000C3Fu, 0x00000034u, 1}, {"1c_zcmp_pass", 0xEF000C3Fu, 0x00000014u, 1},
+                                 {"1c_z_imrd_pass", 0xEF000C3Fu, 0x00504374u, 1}, {"2c_z_pass", 0xEF100C3Fu, 0x00000034u, 1}};
+    static const tmode_t ZF[] = {{"1c_z_fail", 0xEF000C3Fu, 0x00000034u, 2}, {"1c_zcmp_fail", 0xEF000C3Fu, 0x00000014u, 2},
+                                 {"1c_z_imrd_fail", 0xEF000C3Fu, 0x00504374u, 2}, {"2c_z_fail", 0xEF100C3Fu, 0x00000034u, 2}};
+    static const tmode_t ZH[] = {{"1c_z_half", 0xEF000C3Fu, 0x00000034u, 1}, {"1c_zcmp_half", 0xEF000C3Fu, 0x00000014u, 1},
+                                 {"1c_z_imrd_half", 0xEF000C3Fu, 0x00504374u, 1}, {"2c_z_half", 0xEF100C3Fu, 0x00000034u, 1}};
+    static const tmode_t NW[] = {{"1c", 0xEF000C3Fu, 0, 0}, {"1c_imrd", 0xEF000C3Fu, 0x00504344u, 0}, {"2c", 0xEF100C3Fu, 0, 0}};
+    static const struct { uint32_t w, s; } G[] = {{8, 320}, {32, 320}, {128, 320}, {320, 320}, {320, 640}, {640, 640}};
+    out_begin("zclean");
+    out_printf("kind,mode,tex,w,s,h,n,pipe,clock,buf,tmem,cpu,ok,wr,zwr,sum_c,sum_z\n");
+    tex_once = 1;
+    for (int v = 0; v < 3; ++v) {
+        const tmode_t *T = v == 0 ? ZP : v == 1 ? ZF : ZH;
+        tex_half = v == 2;
+        for (unsigned mi = 0; mi < 4; ++mi) {
+            for (int rep = 0; rep < 2; ++rep)
+                if (!tex_row(0, &T[mi], 0, 8, 320, 1, 1)) goto done;
+            for (unsigned g = 0; g < sizeof G / sizeof G[0]; ++g)
+                for (int rep = 0; rep < 2; ++rep)
+                    if (!tex_row(rep, &T[mi], 0, G[g].w, G[g].s, 32, 0)) goto done;
+        }
+    }
+    tex_once = tex_half = 0;
+    for (unsigned mi = 0; mi < 3; ++mi) {
+        if (!tex_row(0, &NW[mi], 0, 8, 320, 1, 1)) goto done;
+        for (uint32_t W = 1; W <= 16; W *= 2)
+            for (uint32_t H = 1; H <= 32; H += 31)
+                if (!tex_row(0, &NW[mi], 0, W, 320, H, 0)) goto done;
+    }
+done:
+    tex_once = tex_half = 0;
+    out_end();
+}
+
+// syncn: N retangulos de fill 8x1 e o SYNC_FULL numa lista so, com o RDP
+// parado antes; separa a latencia de partida do custo do SYNC_FULL e mostra
+// se ele se sobrepoe ao desenho anterior.
+void suite_syncn(void) {
+    static const uint32_t Ns[] = {0, 1, 2, 4, 16, 64, 256};
+    out_begin("syncn");
+    out_printf("n,rep,ticks,clock,buf,pipe,ok\n");
+    volatile uint64_t *L = UNCACHED(glist);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 63u) << 32) | PhysicalAddr(gfb);
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((64u << 2) << 12) | (64u << 2);
+    L[k++] = (uint64_t)0xEF300000u << 32;
+    L[k++] = ((uint64_t)0xF7000000u << 32) | 0x12341234u;
+    L[k++] = 0xE900000000000000ull;
+    const uint32_t prep = k, base = PhysicalAddr(glist);
+    for (unsigned ni = 0; ni < sizeof Ns / sizeof Ns[0]; ++ni) {
+        k = prep;
+        for (uint32_t i = 0; i < Ns[ni]; ++i) L[k++] = (uint64_t)(0xF6000000u | (7u << 2) << 12) << 32;
+        L[k++] = 0xE900000000000000ull;
+        for (int r = 0; r < 6; ++r) {
+            int ok = rdp_idle();
+            uint32_t ticks = 0, clock = 0, buf = 0, pipe = 0;
+            if (ok) {
+                disable_interrupts();
+                HW_MI_MODE = 0x800;
+                DPC[3] = 0x1;
+                DPC[0] = base;
+                DPC[1] = base + prep * 8;
+                uint32_t c0 = C0_COUNT();
+                while (!(HW_MI_INTR & 0x20))
+                    if (C0_COUNT() - c0 > 46875000) { ok = 0; break; }
+                HW_MI_MODE = 0x800;
+                c0 = C0_COUNT();
+                while (C0_COUNT() - c0 < 20000) {}
+                DPC[3] = 0x40 | 0x80 | 0x100 | 0x200;
+                const uint32_t t0 = C0_COUNT();
+                DPC[0] = base + prep * 8;
+                DPC[1] = base + k * 8;
+                while (!(HW_MI_INTR & 0x20))
+                    if (C0_COUNT() - t0 > 46875000) { ok = 0; break; }
+                ticks = C0_COUNT() - t0;
+                clock = DPC[4] & 0xFFFFFF;
+                buf = DPC[5] & 0xFFFFFF;
+                pipe = DPC[6] & 0xFFFFFF;
+                HW_MI_MODE = 0x800;
+                enable_interrupts();
+            }
+            out_printf("%lu,%d,%lu,%lu,%lu,%lu,%d\n", (unsigned long)Ns[ni], r, (unsigned long)ticks, (unsigned long)clock, (unsigned long)buf, (unsigned long)pipe, ok);
+            if (!ok) { out_end(); return; }
+        }
+        out_flush();
+    }
     out_end();
 }
