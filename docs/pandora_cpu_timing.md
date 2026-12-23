@@ -49,8 +49,11 @@ O RDP guarda, por trecho de tempo, que trafego faz na RDRAM (so escrita:
 fill, copy, desenho sem Z; leitura e escrita: Z, leitura da imagem, cargas
 da TMEM) e em quais bancos de 1 MB (`RdpTiming::traffic`, `Rdp::traffic_add`).
 O core poe os trechos no relogio (`SysState::dp_seg_*`) e a CPU, enquanto o
-RDP desenha (`CpuState::rdp_busy_until`), pergunta o custo de cada acesso
-que vai a RDRAM (`PandoraCore::rdram_contention`). Ciclos a mais da CPU:
+RDP desenha (`CpuState::rdp_busy_until`), cobra cada acesso que vai a RDRAM
+pela janela do trecho atual (`CpuState::cont_from`/`cont_to`, custos por
+tipo e banco em `cont_pen`/`cont_loss`, montada por
+`PandoraCore::rdram_window`), sem chamada fora dela; o JIT faz a conta em
+linha. Ciclos a mais da CPU:
 
 | Acesso | Outro banco, fill | Outro banco, Z | Mesmo banco, fill | Mesmo banco, Z |
 |---|---|---|---|---|
@@ -64,15 +67,17 @@ A falta de instrucoes no mesmo banco nao foi medida (a do outro banco mais
 a diferenca entre os bancos na falta de dados). A falta de dados desconta
 as linhas sujas da pilha que voltam no meio do teste.
 
-O RDP perde, por ciclo de disputa da CPU, 29/16 (fill) e 19/16 (Z) ciclos
-da CPU nas leituras, ajustado ao console:
+O RDP perde, por ciclo de disputa da CPU, 28/16 (fill) e 18/16 (Z) ciclos
+da CPU nas leituras, ajustado ao console. A perda se acumula na CPU
+(`CpuState::rdp_loss`) e o RDP atrasa de uma vez na troca de janela e no
+fim do lote:
 
 | Teste (ciclos do RCP) | Console | Pandora |
 |---|---|---|
 | Z sozinho | 838624 | 843098 |
-| Z com a CPU lendo no banco dele | 1066913 | 1075661 |
+| Z com a CPU lendo no banco dele | 1066913 | 1071029 |
 | fill sozinho | 361536 | 372606 |
-| fill com a CPU lendo no banco dele | 630103 | 631784 |
+| fill com a CPU lendo no banco dele | 630103 | 624942 |
 
 Nas escritas a perda ainda nao foi medida: fica 8/16. Os RDPTest CPU e RSP
 do PeterLemon, que escrevem texto sem cache no banco do fill e leem o
@@ -81,7 +86,16 @@ RDP com a CPU escrevendo e lendo nos dois bancos (linhas `rdp ... ucwrite`
 e `ucread b0`, com o numero de acessos da CPU na ultima coluna).
 
 Com isso todas as linhas de memoria do hwsuite ficam a menos de 4% do
-console. Custo no host: 3% a 4% nos jogos medidos.
+console. Custo no host contra o #199: Indiana 2,6%, Rogue Squadron 4,7%,
+SM64 6,1% (o SM64 passa a desenhar mais quadros).
+
+START_VALID (DPC_STATUS 0x400) so fica ligado enquanto um DPC_START gravado
+espera a lista anterior acabar. Antes qualquer DPC_END com o RDP ocupado o
+ligava ate a fila inteira acabar: o microcodigo do Indiana Jones (anel de
+comandos, espera o bit antes de dar a volta) parava o RSP por ~1,3 milhao
+de ciclos, o yield chegava um quadro depois, a tarefa de audio rodava com a
+lista ja sendo reescrita e gravava por DMA sobre o vetor de excecao
+(0x80000180): o jogo travava na cena do jipe.
 
 ## Falta
 

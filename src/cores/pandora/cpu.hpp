@@ -20,10 +20,11 @@ public:
     virtual void phys_write(uint32_t paddr, uint64_t value, int size) = 0;
     // Linha de interrupcao externa do RCP (MI): vai para IP2.
     virtual bool rcp_irq() const = 0;
-    // Ciclos a mais de um acesso da CPU a RDRAM com o RDP desenhando (tipo
-    // em Cpu::Rdram), no ciclo `at` da CPU. So chamado antes de
-    // CpuState::rdp_busy_until.
-    virtual uint32_t rdram_contention(uint32_t, uint32_t, uint64_t) { return 0; }
+    // Disputa da RDRAM com o RDP: a CPU, no ciclo `at` (antes de
+    // CpuState::rdp_busy_until) e fora da janela cont_from..cont_to, pede a
+    // janela que cobre `at` (custos por tipo e banco em cont_pen e
+    // cont_loss) e entrega a perda do RDP acumulada em rdp_loss.
+    virtual void rdram_window(uint64_t) {}
 };
 
 struct TlbEntry {
@@ -48,6 +49,13 @@ struct CpuState {
     uint64_t cycles = 0;           // ciclos da CPU desde que ligou
     uint64_t wb_free = 0;          // ciclo em que o buffer de escrita sem cache esvazia
     uint64_t rdp_busy_until = 0;   // ate quando o RDP desenha (ciclo da CPU; o core atualiza)
+    // Janela de disputa (CpuBus::rdram_window), em ciclos da CPU: ciclos a
+    // mais da CPU e perda do RDP (1/16 de ciclo) por [tipo * 8 + banco].
+    uint64_t cont_from = 0, cont_to = 0;
+    uint32_t rdp_loss = 0;         // perda do RDP ainda nao entregue, em 1/16 de ciclo da CPU
+    uint32_t cont_pad_ = 0;
+    uint8_t cont_pen[40] = {};
+    uint16_t cont_loss[40] = {};
     uint32_t index = 0, random = 31, page_mask = 0, wired = 0;
     uint32_t count = 0, compare = 0, status = 0, cause = 0;
     uint32_t config = 0, ll_addr = 0, watch_lo = 0, watch_hi = 0;
@@ -243,13 +251,20 @@ private:
     uint32_t time_base_ = 0;
     void uncached_rdram(bool write, uint32_t paddr);
 public:
-    // Tipos de acesso a RDRAM para CpuBus::rdram_contention.
+    // Tipos de acesso a RDRAM (indice de CpuState::cont_pen).
     enum Rdram : uint32_t { kUncachedRead, kUncachedWrite, kDlineFill, kDlineWriteback, kIlineFill };
 private:
     // Disputa com o RDP no ciclo atual (0 com o RDP parado).
-    uint32_t contention(uint32_t paddr, uint32_t type) {
-        const uint64_t now = s.cycles + time_base_ + extra_;
-        return now < s.rdp_busy_until ? bus_.rdram_contention(paddr, type, now) : 0;
+    uint32_t contention(uint32_t paddr, uint32_t type) { return contention_at(paddr, type, s.cycles + time_base_ + extra_); }
+    uint32_t contention_at(uint32_t paddr, uint32_t type, uint64_t now) {
+        if (now >= s.rdp_busy_until) return 0;
+        if (now < s.cont_from || now >= s.cont_to) {
+            bus_.rdram_window(now);
+            if (now >= s.rdp_busy_until || now < s.cont_from || now >= s.cont_to) return 0;
+        }
+        const uint32_t i = type * 8 + ((paddr >> 20) & 7);
+        s.rdp_loss += s.cont_loss[i];
+        return s.cont_pen[i];
     }
     uint32_t dline_paddr(uint32_t idx) const { return (s.dtag[idx] & ~0xFFFu) | ((idx << 4) & 0xFF0); }
     std::FILE* trace_ = nullptr;
