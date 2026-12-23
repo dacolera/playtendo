@@ -95,6 +95,44 @@ static void tmem_clear(void) {
     rdp_run();
 }
 
+// Carga paralela durante o replay (suite_load): o que o jogo faz na RDRAM
+// enquanto o RDP desenha.
+static int load_kind;
+static uint32_t load_pos;
+static uint32_t load_buf[8192] __attribute__((aligned(16)));
+#define SPR(n) REG32(0xA4040000 + 4 * (n))
+static inline void load_step(void) {
+    switch (load_kind) {
+    case 1:  // DMA do SP (RDRAM -> DMEM, 4 KB) no banco da imagem de cor
+    case 2:  // ... num outro banco
+    case 6:
+        if (!(SPR(4) & 0xC)) {
+            const uint32_t a = load_kind == 2 ? ((ci_addr + 0x100000) & 0x3FF000) : (ci_addr & 0x3FF000);
+            SPR(0) = 0;
+            SPR(1) = a + (load_pos & 0x3000);
+            SPR(2) = 0xFFF;
+            load_pos += 0x1000;
+        }
+        if (load_kind != 6) break;
+        /* fallthrough */
+    case 3: {  // CPU com cache: le e escreve uma linha nova (falta e write-back)
+        volatile uint32_t *b = load_buf;
+        const uint32_t i = (load_pos * 4) & 8191;  // 32 KB: 4x o cache de dados
+        b[i] = b[i] + 1;
+        load_pos += 1;
+        break;
+    }
+    case 4: {  // CPU sem cache no banco da imagem de cor
+        const volatile uint32_t *u = UNCACHED(ci_addr & 0x3FF000);
+        (void)u[load_pos & 0x3FF];
+        load_pos += 8;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static meas_t run(void) {
     tmem_clear();
     meas_t m = {0};
@@ -111,7 +149,7 @@ static meas_t run(void) {
         DPC[0] = cmd_at + from * 8;
         DPC[1] = cmd_at + to * 8;
         while (!(HW_MI_INTR & 0x20))
-            if (C0_COUNT() - c0 > 46875000) {  // 1 s
+            if (load_step(), C0_COUNT() - c0 > 46875000) {  // 1 s
                 t = ~0u;
                 break;
             }
@@ -333,5 +371,45 @@ void suite_replay(void) {
         if (stop) break;
     }
     if (idx) fclose(idx);
+    out_end();
+}
+
+// Replays sob carga: alguns quadros com DMA do SP, CPU com e sem cache e o VI
+// lendo 640 pixels por linha (como o Fox Sports College Hoops '99), cada um
+// sozinho e juntos. Mede o tempo e o pipe do RDP.
+void suite_load(void) {
+    static const char *frames[] = {"FoxSportsCollegeHoops99", "007GoldenEyeUSAzip", "StarWarsRogueSquadronUSA", "DonkeyKong64USAzip"};
+    static const char *kinds[] = {"none", "spdma_same", "spdma_other", "cpu_cached", "cpu_uncached", "vi640", "all"};
+    out_begin("load");
+    out_printf("name,load,rep,pipe,cpu,ok,err\n");
+    for (unsigned f = 0; f < sizeof frames / sizeof frames[0]; ++f) {
+        for (int k = 0; k < 7; ++k) {
+            status("carga %s %s", frames[f], kinds[k]);
+            for (int r = 0; r < 2; ++r) {
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                meas_t m = {0};
+                if (!err) {
+                    uint32_t vw = 0, vx = 0, vo = 0;
+                    if (k == 5 || k == 6) {  // VI: 640 pixels de 16 bits por linha da imagem de cor
+                        vw = VI_REG(2); vx = VI_REG(12); vo = VI_REG(1);
+                        VI_REG(1) = ci_addr;
+                        VI_REG(2) = 640;
+                        VI_REG(12) = 0x400;
+                    }
+                    load_kind = k == 5 ? 0 : k;
+                    load_pos = 0;
+                    m = run();
+                    load_kind = 0;
+                    while (SPR(4) & 0xC) {}
+                    if (k == 5 || k == 6) { VI_REG(1) = vo; VI_REG(2) = vw; VI_REG(12) = vx; }
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%d,%s\n", frames[f], kinds[k], r, (unsigned long)m.pipe, (unsigned long)m.cpu, m.ok, err ? err : "");
+                log_step("carga %s %s %d: %s", frames[f], kinds[k], r, err ? err : "ok");
+                if (err) break;
+            }
+            out_flush();
+        }
+    }
     out_end();
 }
