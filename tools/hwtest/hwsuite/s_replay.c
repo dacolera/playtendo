@@ -785,3 +785,69 @@ void suite_xbus_isolate(void) {
     }
     out_end();
 }
+
+// Custo do fill pela geometria. No xbusiso o console desenhou retangulos de
+// 64x64 em 16 bits com largura de imagem 64 a 38 ciclos por linha; o
+// modelo (13,3 + 0,2823 por byte, medido em imagens largas) da 49. Suspeita:
+// a parte fixa e a troca de pagina da RDRAM (2 KB), que linhas de 128 bytes
+// quase nao fazem. Mede largura do retangulo W, largura da imagem S (o passo
+// entre linhas), altura H e cor de 16 ou 32 bits, lista na RDRAM.
+static uint8_t gfb[128 * 1024] __attribute__((aligned(64)));
+static uint64_t glist[4200] __attribute__((aligned(16)));
+void suite_fill_geo(void) {
+    static const uint32_t Ws[] = {8, 16, 32, 64, 128, 320};
+    static const uint32_t Ss[] = {64, 320, 1024};
+    static const uint32_t Hs[] = {1, 32};
+    out_begin("fillgeo");
+    out_printf("bpp,w,s,h,n,pipe,clock,cpu,ok\n");
+    volatile uint64_t *L = UNCACHED(glist);
+    for (int b = 0; b < 2; ++b) {
+        const uint32_t bytes = b ? 4 : 2;
+        for (unsigned si = 0; si < 3; ++si) {
+            const uint32_t S = Ss[si];
+            for (unsigned wi = 0; wi < 6; ++wi) {
+                const uint32_t W = Ws[wi];
+                if (W > S) continue;
+                for (unsigned hi = 0; hi < 2; ++hi) {
+                    const uint32_t H = Hs[hi];
+                    if (S * bytes * H > sizeof gfb) continue;
+                    uint32_t n = (H == 1 ? 262144u : 1048576u) / (W * bytes * H);
+                    if (n > 4000) n = 4000;
+                    if (n < 4) n = 4;
+                    status("fillgeo %lu bpp w %lu s %lu h %lu", (unsigned long)bytes * 8, (unsigned long)W, (unsigned long)S, (unsigned long)H);
+                    uint32_t k = 0;
+                    L[k++] = 0xE700000000000000ull;
+                    L[k++] = ((uint64_t)(0xFF000000u | (b ? 3u : 2u) << 19 | (S - 1)) << 32) | PhysicalAddr(gfb);
+                    L[k++] = ((uint64_t)0xED000000u << 32) | ((W << 2) << 12) | (H << 2);  // tesoura no retangulo (12 bits)
+                    L[k++] = (uint64_t)0xEF300000u << 32;
+                    L[k++] = ((uint64_t)0xF7000000u << 32) | 0x12345678u;
+                    const uint32_t xl = (W - 1) << 2, yl = (H - 1) << 2;
+                    for (uint32_t r = 0; r < n; ++r) L[k++] = ((uint64_t)(0xF6000000u | xl << 12 | yl) << 32);
+                    L[k++] = 0xE900000000000000ull;
+                    meas_t m = {0};
+                    if (rdp_idle()) {
+                        disable_interrupts();
+                        HW_MI_MODE = 0x800;
+                        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+                        const uint32_t c0 = C0_COUNT();
+                        DPC[0] = PhysicalAddr(glist);
+                        DPC[1] = PhysicalAddr(glist) + k * 8;
+                        m.ok = 1;
+                        while (!(HW_MI_INTR & 0x20))
+                            if (C0_COUNT() - c0 > 46875000) { m.ok = 0; break; }
+                        m.cpu = C0_COUNT() - c0;
+                        m.clock = DPC[4] & 0xFFFFFF;
+                        m.pipe = DPC[6] & 0xFFFFFF;
+                        HW_MI_MODE = 0x800;
+                        enable_interrupts();
+                    }
+                    out_printf("%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%d\n", (unsigned long)bytes * 8, (unsigned long)W, (unsigned long)S,
+                               (unsigned long)H, (unsigned long)n, (unsigned long)m.pipe, (unsigned long)m.clock, (unsigned long)m.cpu, m.ok);
+                    out_flush();
+                    if (!m.ok) { out_end(); return; }
+                }
+            }
+        }
+    }
+    out_end();
+}
