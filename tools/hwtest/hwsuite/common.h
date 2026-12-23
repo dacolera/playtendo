@@ -66,6 +66,8 @@ void suite_fill_geo(void);
 void suite_span_geo(void);
 void suite_submit(void);
 void suite_load3(void);
+void suite_start(void);
+void suite_tex_geo(void);
 void suite_mem(void);
 void suite_cpu(void);
 void suite_rsp(void);

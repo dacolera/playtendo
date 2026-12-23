@@ -1079,3 +1079,266 @@ void suite_load3(void) {
     }
     out_end();
 }
+
+// Lote 2 (24/12): uma ROM, duas suites.
+
+// start: latencia de partida do RDP. Tempo do DPC_END ate a interrupcao do
+// SYNC_FULL para: so o SYNC_FULL depois de outro SYNC_FULL (RDP de todo
+// parado); um retangulo de fill 8x1 e o SYNC_FULL na mesma lista; e o
+// retangulo numa lista, espera o estado limpar e mais D ticks, e o SYNC_FULL
+// em continuacao (so DPC_END). O submit mostrou retomada quase de graca no
+// meio da lista; o modelo cobra 54 ciclos em toda partida.
+void suite_start(void) {
+    static const uint32_t Ds[] = {0, 100, 1000, 10000, 100000};
+    out_begin("start");
+    out_printf("case,d,rep,ticks,clock,buf,pipe,ok\n");
+    volatile uint64_t *L = UNCACHED(glist);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 63u) << 32) | PhysicalAddr(gfb);
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((64u << 2) << 12) | (64u << 2);
+    L[k++] = (uint64_t)0xEF300000u << 32;
+    L[k++] = ((uint64_t)0xF7000000u << 32) | 0x12341234u;
+    L[k++] = 0xE900000000000000ull;
+    const uint32_t prep = k;
+    L[k++] = (uint64_t)(0xF6000000u | (7u << 2) << 12) << 32;  // retangulo 8x1
+    L[k++] = 0xE900000000000000ull;
+    const uint32_t base = PhysicalAddr(glist);
+    for (int c = 0; c < 3; ++c) {
+        for (unsigned di = 0; di < (c == 2 ? 5u : 1u); ++di) {
+            for (int r = 0; r < 8; ++r) {
+                int ok = rdp_idle();
+                uint32_t ticks = 0, clock = 0, buf = 0, pipe = 0;
+                if (ok) {
+                    disable_interrupts();
+                    HW_MI_MODE = 0x800;
+                    DPC[3] = 0x1;
+                    DPC[0] = base;
+                    DPC[1] = base + prep * 8;
+                    uint32_t c0 = C0_COUNT();
+                    while (!(HW_MI_INTR & 0x20))
+                        if (C0_COUNT() - c0 > 46875000) { ok = 0; break; }
+                    HW_MI_MODE = 0x800;
+                    c0 = C0_COUNT();
+                    while (C0_COUNT() - c0 < 20000) {}  // tudo parado
+                    DPC[3] = 0x40 | 0x80 | 0x100 | 0x200;
+                    uint32_t t0;
+                    if (c == 0) {  // so o SYNC_FULL
+                        t0 = C0_COUNT();
+                        DPC[0] = base + (prep + 1) * 8;
+                        DPC[1] = base + (prep + 2) * 8;
+                    } else if (c == 1) {  // retangulo + SYNC_FULL
+                        t0 = C0_COUNT();
+                        DPC[0] = base + prep * 8;
+                        DPC[1] = base + (prep + 2) * 8;
+                    } else {  // retangulo; espera; SYNC_FULL em continuacao
+                        DPC[0] = base + prep * 8;
+                        DPC[1] = base + (prep + 1) * 8;
+                        const uint32_t w0 = C0_COUNT();
+                        while ((DPC[3] & (0x40 | 0x100 | 0x200 | 0x400)) && C0_COUNT() - w0 < 46875000) {}
+                        const uint32_t w1 = C0_COUNT();
+                        while (C0_COUNT() - w1 < Ds[di]) {}
+                        t0 = C0_COUNT();
+                        DPC[1] = base + (prep + 2) * 8;
+                    }
+                    while (!(HW_MI_INTR & 0x20))
+                        if (C0_COUNT() - t0 > 46875000) { ok = 0; break; }
+                    ticks = C0_COUNT() - t0;
+                    clock = DPC[4] & 0xFFFFFF;
+                    buf = DPC[5] & 0xFFFFFF;
+                    pipe = DPC[6] & 0xFFFFFF;
+                    HW_MI_MODE = 0x800;
+                    enable_interrupts();
+                }
+                out_printf("%s,%lu,%d,%lu,%lu,%lu,%lu,%d\n", c == 0 ? "sync" : c == 1 ? "rect_sync" : "rect_wait_sync", (unsigned long)(c == 2 ? Ds[di] : 0),
+                           r, (unsigned long)ticks, (unsigned long)clock, (unsigned long)buf, (unsigned long)pipe, ok);
+                if (!ok) { out_end(); return; }
+            }
+            out_flush();
+        }
+    }
+    out_end();
+}
+
+// texgeo: retangulos e triangulos por modo, textura e geometria, com os
+// pixels conferidos. A telemetria do Fox Sports mostrou um retangulo
+// texturizado de 552x168 em 1 ciclo com leitura da imagem (imagem de 640)
+// a 3,72 ciclos por pixel; o modelo da 2,10 e o retangulo liso no mesmo
+// modo mede 2,15 em 320. Varre: modo (1 e 2 ciclos, copia; leitura da
+// imagem; Z passando e falhando), textura (RGBA16 1:1, I4 1:1, I4 parada
+// como no jogo), largura 8 a 640, imagem de 320 e 640, altura 1 e 32. Os
+// triangulos sao retangulos pelo caminho do triangulo (lados verticais).
+// Cada linha traz todos os contadores, quantos pixels de cor e de Z mudaram
+// e a soma dos dois buffers; n = 0 e so o preparo.
+static uint8_t tfb[640 * 2 * 34] __attribute__((aligned(64)));
+static uint8_t tzb[640 * 2 * 34] __attribute__((aligned(64)));
+static uint8_t ttex[2 * 2048] __attribute__((aligned(64)));  // RGBA16 32x32, I4 64x64
+typedef struct { const char *name; uint32_t hi, lo; int z; } tmode_t;  // z: 0 sem, 1 passa, 2 falha
+static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, uint32_t H, int setup_only) {
+    static const char *tn[] = {"-", "rgba16", "i4", "i4const"};
+    volatile uint64_t *L = UNCACHED(glist);
+    const uint32_t cyc = (M->hi >> 20) & 3;
+    uint32_t n = setup_only ? 0 : (H == 1 ? 32768u : 131072u) / (W * H);
+    if (!setup_only && n > 1500) n = 1500;
+    if (!setup_only && n < 2) n = 2;
+    status("texgeo %s %s %s w %lu s %lu h %lu", tri ? "tri" : "rect", M->name, tn[tex], (unsigned long)W, (unsigned long)S, (unsigned long)H);
+    // Buffers: cor 0x5555; Z no maximo (passa) ou zero (falha).
+    const uint32_t bytes = S * 2 * H;
+    const uint16_t zinit = M->z == 2 ? 0x0000 : 0xFFFC;
+    uint16_t *cf = (uint16_t *)tfb, *zf = (uint16_t *)tzb;
+    for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = zinit;
+    data_cache_hit_writeback_invalidate(tfb, bytes);
+    data_cache_hit_writeback_invalidate(tzb, bytes);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | (S - 1)) << 32) | PhysicalAddr(tfb);
+    L[k++] = ((uint64_t)0xFE000000u << 32) | PhysicalAddr(tzb);
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((W << 2) << 12) | (H << 2);
+    L[k++] = ((uint64_t)M->hi << 32) | M->lo;
+    L[k++] = tex ? 0xFC119623FF2FFFFFull : 0xFCFFFFFFFFFDF6FBull;
+    L[k++] = ((uint64_t)0xFA000000u << 32) | 0x80808080u;  // SET_PRIM_COLOR
+    L[k++] = ((uint64_t)0xFB000000u << 32) | 0x80808080u;  // SET_ENV_COLOR
+    L[k++] = ((uint64_t)0xEE000000u << 32) | 0x10000000u;  // SET_PRIM_DEPTH
+    if (tex == 1) {  // RGBA16 32x32
+        L[k++] = ((uint64_t)(0xFD100000u | 31u) << 32) | PhysicalAddr(ttex);
+        L[k++] = ((uint64_t)0xF5100000u << 32) | 0x07000000u;
+        L[k++] = 0xE600000000000000ull;
+        L[k++] = ((uint64_t)0xF3000000u << 32) | 0x073FF100u;
+        L[k++] = 0xE700000000000000ull;
+        L[k++] = ((uint64_t)0xF5101000u << 32) | 0x00014050u;
+        L[k++] = ((uint64_t)0xF2000000u << 32) | 0x0007C07Cu;
+    } else if (tex) {  // I4 64x64, carregada como 16 bits
+        L[k++] = ((uint64_t)(0xFD900000u) << 32) | (PhysicalAddr(ttex) + 2048);
+        L[k++] = ((uint64_t)0xF5900000u << 32) | 0x07000000u;
+        L[k++] = 0xE600000000000000ull;
+        L[k++] = ((uint64_t)0xF3000000u << 32) | 0x073FF200u;
+        L[k++] = 0xE700000000000000ull;
+        L[k++] = ((uint64_t)0xF5800800u << 32) | 0x00018060u;
+        L[k++] = ((uint64_t)0xF2000000u << 32) | 0x000FC0FCu;
+    }
+    const uint32_t ds = tex == 3 ? 1 : cyc == 2 ? 0x1000 : 0x400, dt = tex == 3 ? 1 : 0x400;
+    for (uint32_t r = 0; r < n; ++r) {
+        if (tri) {
+            // Lados verticais: XH = 0 (lado maior, a esquerda), XM = XL = W.
+            const uint32_t op = 0x08u | (tex ? 2u : 0u) | (M->z ? 1u : 0u);
+            L[k++] = ((uint64_t)(op << 24 | 0x00800000u | (H << 2)) << 32) | ((uint64_t)(H << 2) << 16) | 0;
+            L[k++] = (uint64_t)(W << 16) << 32;
+            L[k++] = 0;
+            L[k++] = (uint64_t)(W << 16) << 32;
+            if (tex) {
+                const uint64_t st = tex == 3 ? 1 : 32;  // texel por pixel em s10.5
+                L[k++] = tex == 3 ? (uint64_t)0x0080 << 48 : 0;
+                L[k++] = st << 48;
+                L[k++] = 0;
+                L[k++] = 0;
+                L[k++] = st << 32;   // DtDe
+                L[k++] = st << 32;   // DtDy
+                L[k++] = 0;
+                L[k++] = 0;
+            }
+            if (M->z) {
+                L[k++] = (uint64_t)0x10000000u << 32;
+                L[k++] = 0;
+            }
+        } else if (tex) {
+            const uint32_t xl = (cyc == 2 ? W - 1 : W) << 2, yl = (cyc == 2 ? H - 1 : H) << 2;
+            L[k++] = ((uint64_t)(0xE4000000u | xl << 12 | yl) << 32);
+            L[k++] = ((uint64_t)(tex == 3 ? 0x0080u : 0u) << 48) | ((uint64_t)ds << 16) | dt;
+        } else {
+            L[k++] = ((uint64_t)(0xF6000000u | (W << 2) << 12 | (H << 2)) << 32);
+        }
+    }
+    L[k++] = 0xE900000000000000ull;
+    meas_t m = {0};
+    if (rdp_idle()) {
+        disable_interrupts();
+        HW_MI_MODE = 0x800;
+        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = PhysicalAddr(glist);
+        DPC[1] = PhysicalAddr(glist) + k * 8;
+        m.ok = 1;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 2 * 46875000u) { m.ok = 0; break; }
+        m.cpu = C0_COUNT() - c0;
+        m.clock = DPC[4] & 0xFFFFFF;
+        m.cmd = DPC[5] & 0xFFFFFF;
+        m.pipe = DPC[6] & 0xFFFFFF;
+        m.tmem = DPC[7] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        enable_interrupts();
+    }
+    // Pixels: quantos mudaram e a soma de cada buffer (linhas 0..H-1).
+    const volatile uint16_t *uc = UNCACHED(tfb), *uz = UNCACHED(tzb);
+    uint32_t wr = 0, zwr = 0, sc = 0, sz = 0;
+    for (uint32_t i = 0; i < bytes / 2; ++i) {
+        const uint16_t a = uc[i], b = uz[i];
+        wr += a != 0x5555;
+        zwr += b != zinit;
+        sc = (sc << 1 | sc >> 31) ^ a;
+        sz = (sz << 1 | sz >> 31) ^ b;
+    }
+    out_printf("%s,%s,%s,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%d,%lu,%lu,%08lX,%08lX\n", tri ? "tri" : "rect", M->name, tn[tex], (unsigned long)W,
+               (unsigned long)S, (unsigned long)H, (unsigned long)n, (unsigned long)m.pipe, (unsigned long)m.clock, (unsigned long)m.cmd,
+               (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok, (unsigned long)wr, (unsigned long)zwr, (unsigned long)sc, (unsigned long)sz);
+    out_flush();
+    return m.ok;
+}
+void suite_tex_geo(void) {
+    static const tmode_t PL[] = {  // sem textura
+        {"1c", 0xEF000C3Fu, 0x00000000u, 0},
+        {"1c_imrd", 0xEF000C3Fu, 0x00504344u, 0},
+        {"1c_z", 0xEF000C3Fu, 0x00000034u, 1},
+        {"1c_zfail", 0xEF000C3Fu, 0x00000034u, 2},
+        {"1c_z_imrd", 0xEF000C3Fu, 0x00504374u, 1},
+        {"2c", 0xEF100C3Fu, 0x00000000u, 0},
+        {"2c_imrd", 0xEF100C3Fu, 0x00504344u, 0}};
+    static const tmode_t TX[] = {  // com textura
+        {"1c", 0xEF000C3Fu, 0x00000000u, 0},
+        {"1c_imrd", 0xEF000C3Fu, 0x00504344u, 0},  // o modo do Fox Sports
+        {"1c_z", 0xEF000C3Fu, 0x00000034u, 1},
+        {"1c_zfail", 0xEF000C3Fu, 0x00000034u, 2},
+        {"1c_z_imrd", 0xEF000C3Fu, 0x00504374u, 1},
+        {"2c", 0xEF100C3Fu, 0x00000000u, 0},
+        {"2c_imrd", 0xEF100C3Fu, 0x00504344u, 0}};
+    static const tmode_t CP = {"copy", 0xEF200C3Fu, 0x00000000u, 0};
+    static const struct { uint32_t w, s; } G[] = {{8, 320}, {32, 320}, {128, 320}, {320, 320}, {8, 640}, {32, 640}, {128, 640}, {320, 640}, {552, 640}, {640, 640}};
+    static const struct { uint32_t w, s; } GT[] = {{32, 320}, {320, 320}, {32, 640}, {320, 640}, {640, 640}};
+    // Texturas: RGBA16 com alfa ligado; I4 em degraus.
+    uint16_t *t16 = (uint16_t *)ttex;
+    for (uint32_t i = 0; i < 1024; ++i) t16[i] = (uint16_t)(((i * 2654435761u) >> 16) | 1);
+    for (uint32_t i = 0; i < 2048; ++i) ttex[2048 + i] = (uint8_t)(i * 37 + (i >> 5));
+    data_cache_hit_writeback_invalidate(ttex, sizeof ttex);
+    out_begin("texgeo");
+    out_printf("kind,mode,tex,w,s,h,n,pipe,clock,buf,tmem,cpu,ok,wr,zwr,sum_c,sum_z\n");
+    // Retangulos lisos.
+    for (unsigned mi = 0; mi < sizeof PL / sizeof PL[0]; ++mi) {
+        if (!tex_row(0, &PL[mi], 0, 8, 320, 1, 1)) goto done;
+        for (unsigned g = 0; g < sizeof G / sizeof G[0]; ++g)
+            for (uint32_t H = 1; H <= 32; H += 31)
+                if (!tex_row(0, &PL[mi], 0, G[g].w, G[g].s, H, 0)) goto done;
+    }
+    // Retangulos com textura.
+    for (int tex = 1; tex <= 3; ++tex) {
+        for (unsigned mi = 0; mi < sizeof TX / sizeof TX[0]; ++mi) {
+            if (!tex_row(0, &TX[mi], tex, 8, 320, 1, 1)) goto done;
+            for (unsigned g = 0; g < sizeof G / sizeof G[0]; ++g)
+                for (uint32_t H = 1; H <= 32; H += 31)
+                    if (!tex_row(0, &TX[mi], tex, G[g].w, G[g].s, H, 0)) goto done;
+        }
+    }
+    if (!tex_row(0, &CP, 1, 8, 320, 1, 1)) goto done;
+    for (unsigned g = 0; g < sizeof G / sizeof G[0]; ++g)
+        for (uint32_t H = 1; H <= 32; H += 31)
+            if (!tex_row(0, &CP, 1, G[g].w, G[g].s, H, 0)) goto done;
+    // Triangulos (por ultimo: caminho novo no teste).
+    for (unsigned mi = 0; mi < sizeof PL / sizeof PL[0]; ++mi)
+        for (unsigned g = 0; g < sizeof GT / sizeof GT[0]; ++g)
+            if (!tex_row(1, &PL[mi], 0, GT[g].w, GT[g].s, 32, 0)) goto done;
+    for (int tex = 1; tex <= 3; tex += 2)
+        for (unsigned mi = 0; mi < sizeof TX / sizeof TX[0]; ++mi)
+            for (unsigned g = 0; g < sizeof GT / sizeof GT[0]; ++g)
+                if (!tex_row(1, &TX[mi], tex, GT[g].w, GT[g].s, 32, 0)) goto done;
+done:
+    out_end();
+}
