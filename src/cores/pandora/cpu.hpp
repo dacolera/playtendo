@@ -257,8 +257,11 @@ private:
     // Disputa com o RDP no ciclo atual (0 com o RDP parado).
     uint32_t contention(uint32_t paddr, uint32_t type) { return contention_at(paddr, type, s.cycles + time_base_ + extra_); }
     uint32_t contention_at(uint32_t paddr, uint32_t type, uint64_t now) {
-        if (now >= s.rdp_busy_until) return 0;
-        if (now < s.cont_from || now >= s.cont_to) {
+        // Depois do fim do RDP so com perda pendente (rdp_loss): entregue, o
+        // fim anda e o acesso pode cair nele. Assim o resultado nao depende
+        // de quando a perda foi entregue (o JIT encerra lotes em outros pontos).
+        if (now >= s.rdp_busy_until && s.rdp_loss < 16) return 0;
+        if (now >= s.rdp_busy_until || now < s.cont_from || now >= s.cont_to) {
             bus_.rdram_window(now);
             if (now >= s.rdp_busy_until || now < s.cont_from || now >= s.cont_to) return 0;
         }

@@ -81,9 +81,13 @@ bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
 // Com o RDP parado, out = 0 e segue para done; fora da janela, salta para
 // call (quem chama faz a chamada a CpuJitHelpers::cont). Usa tmp.
 static void cont_window(Emitter& e, Reg now, Reg paddr, int bank, uint32_t type, Reg out, Reg tmp, Label& call, Label& done) {
-    Label zero;
+    Label zero, busy;
     e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
-    e.jcc(AE, zero);
+    e.jcc(B, busy);
+    e.alu_m_imm(CMP, RBX, int32_t(offsetof(CpuState, rdp_loss)), 16);  // perda pendente: pode mover o fim
+    e.jcc(AE, call);
+    e.jmp(zero);
+    e.bind(busy);
     e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, cont_from)));
     e.jcc(B, call);
     e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, cont_to)));
@@ -1623,7 +1627,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         // Delay slot.
         ++i;
         pc += 4;
-        if (icached && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i);
+        // O indice entra no ciclo da falta (disputa com o RDP).
+        if (icached && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, false, 0, i);
         plain(word(paddr0 + 4 * i), i, pc, true);
         auto to_const = [&](uint32_t n, uint64_t next) { to_next(n, next); };
         const uint32_t kind = op >> 26;
