@@ -159,6 +159,15 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch3.h")
+    status("lote 3: ring, env, zclean, syncn");
+    suite_ring();
+    suite_env();
+    suite_zclean();
+    suite_syncn();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch2.h")
     status("lote 2: start, texgeo");
     suite_start();
