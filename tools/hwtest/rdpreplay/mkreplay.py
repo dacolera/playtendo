@@ -129,7 +129,7 @@ def ranges(lists, rdram_size):
 # continua separado), com os trechos juntos dentro dele (alinhamento de 4 KB
 # mantido). Do console ficam de fora o comeco do banco 0 (codigo e heap da
 # ROM) e o fim do ultimo banco (pilha).
-ROM_RESERVED = 0x180000
+ROM_RESERVED = 0x190000
 STACK_RESERVED = 0x040000
 
 
@@ -145,15 +145,17 @@ def plan(segs, ram):
     free = {b: [max(b << 20, ROM_RESERVED), ((b + 1) << 20) - (STACK_RESERVED if b == nb - 1 else 0)] for b in range(nb)}
     free = {b: r for b, r in free.items() if r[1] > r[0]}
     order = sorted(banks, key=lambda b: -sum(e - s for s, e in banks[b]))
-    if len(order) > nb:
-        return None
     mapping = []  # (antigo inicio, antigo fim, novo inicio)
     used = set()
     for gb in order:
         size = sum(e - s for s, e in banks[gb])
         cands = sorted((b for b in free if b not in used), key=lambda b: -(free[b][1] - free[b][0]))
         if not cands or free[cands[0]][1] - free[cands[0]][0] < size:
-            return None
+            # Sem banco proprio sobrando (a ROM ocupa o banco 0): divide um
+            # banco com outro trecho, o que muda so a disputa de bancos do Z.
+            cands = sorted((b for b in free if free[b][1] - free[b][0] >= size), key=lambda b: free[b][1] - free[b][0])
+            if not cands:
+                return None
         cb = cands[0]
         used.add(cb)
         at = free[cb][0]
