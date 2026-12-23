@@ -19,6 +19,9 @@
 //   --time       imprime o tempo de CPU da thread da emulacao e o de relogio,
 //                fps e o tempo de cada quadro (media, p50, p99, maximo)
 //   --frametimes ARQ grava o tempo de cada quadro (ms, um por linha)
+//   --vi-origins ARQ grava o VI_ORIGIN no fim de cada quadro (hex, um por
+//                linha) e imprime GAMEFPS: as trocas por segundo sao a taxa de
+//                quadros do proprio jogo (59,94 campos por segundo no NTSC)
 //   --pak        liga o Controller Pak (formatado) no controle 1
 //   --sweep      aperta Start e A em ciclos e classifica a imagem do VI no fim:
 //                ok, black (uma cor so e parada por 10 s) ou frozen (parada
@@ -97,7 +100,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     uint64_t frames = 60, trace_from = 0, trace_count = 0;
-    std::string frametimes_path;
+    std::string frametimes_path, vi_origins_path;
     bool rdp_trace = false, rsp_jit = true, cpu_jit = true, emux = false, rdp_gpu = false;
     int rdp_threads = -1;
     std::string png, fb_path, pif_path, dump_dir, wav_path, save_path, rdram_path;
@@ -140,6 +143,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--time") timing = true;
         else if (a == "--frametimes" && i + 1 < argc) { frametimes_path = argv[++i]; timing = true; }
+        else if (a == "--vi-origins" && i + 1 < argc) vi_origins_path = argv[++i];
         else if (a == "--rdp-trace") rdp_trace = true;
         else if (a == "--sweep") sweep = true;
         else if (a == "--pak") pak = true;
@@ -236,6 +240,7 @@ int main(int argc, char** argv) {
     std::vector<double> ft;  // ms por quadro (relogio)
     if (timing) ft.reserve(frames);
     timespec prev = w0;
+    std::vector<uint32_t> origins;
     for (uint64_t i = 0; i < frames; ++i) {
         // Varredura: Start e A alternados a cada 5 s, apertados por 6 quadros,
         // para passar das telas de titulo.
@@ -252,6 +257,7 @@ int main(int argc, char** argv) {
         if (sweep) in.port[0].buttons = (i >= 300 && i % 300 < 6) ? (((i / 300) & 1) ? playtendo::BTN_START : playtendo::BTN_A) : 0;
         capture.frame = i;
         core.run_frame(in, true);
+        if (!vi_origins_path.empty()) origins.push_back(core.vi().origin);
         if (!wav_path.empty()) {
             const auto a = core.get_audio_samples();
             wav.insert(wav.end(), a.begin(), a.end());
@@ -284,6 +290,16 @@ int main(int argc, char** argv) {
             ft.push_back(1000.0 * secs(prev, now));
             prev = now;
         }
+    }
+    if (!vi_origins_path.empty()) {
+        uint64_t flips = 0;
+        for (size_t k = 1; k < origins.size(); ++k) flips += origins[k] != origins[k - 1];
+        if (FILE* f = std::fopen(vi_origins_path.c_str(), "w")) {
+            for (const uint32_t o : origins) std::fprintf(f, "%06X\n", o);
+            std::fclose(f);
+        }
+        if (origins.size() > 1)
+            std::printf("GAMEFPS %.2f\n", double(flips) * 59.94 / double(origins.size() - 1));
     }
     if (timing) {
         timespec c1{}, w1{};
