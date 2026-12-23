@@ -5,7 +5,7 @@ BUILD_DIR = build
 include $(N64_INST)/include/n64.mk
 
 OBJS = $(BUILD_DIR)/main.o $(BUILD_DIR)/s_rdp.o $(BUILD_DIR)/s_replay.o $(BUILD_DIR)/s_mem.o \
-       $(BUILD_DIR)/s_cpu.o $(BUILD_DIR)/s_rsp.o $(BUILD_DIR)/s_io.o $(BUILD_DIR)/s_sync.o $(BUILD_DIR)/rsp_bench.o
+       $(BUILD_DIR)/s_cpu.o $(BUILD_DIR)/s_rsp.o $(BUILD_DIR)/s_io.o $(BUILD_DIR)/s_sync.o $(BUILD_DIR)/rsp_bench.o $(BUILD_DIR)/rsp_dmem.o
 
 # filesystem/rp/*.bin e filesystem/rp/index.txt vem de pack.sh (quadros de
 # jogos: nao vao para o repositorio).

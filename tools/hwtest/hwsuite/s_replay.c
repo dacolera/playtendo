@@ -211,7 +211,7 @@ static uint32_t words_of(uint64_t w) {
 // A CPU copia trechos de comandos inteiros para as duas metades da DMEM e
 // encadeia: antes de reescrever uma metade espera o START pendente sair (o
 // RDP ja passou para a outra). Cada SYNC_FULL fecha uma submissao.
-#define XHALF 0x800u
+static uint32_t XHALF = 0x800u;
 static meas_t run_xbus(void) {
     tmem_clear();
     meas_t m = {0};
@@ -484,6 +484,52 @@ void suite_load2(void) {
                 if (err) break;
             }
             out_flush();
+        }
+    }
+    out_end();
+}
+
+// XBUS com o RSP rodando: o RDP le os comandos da DMEM enquanto o RSP gira
+// sem tocar nela, le palavras, escreve palavras ou le vetores (rsp_dmem.S,
+// DMEM de 0x800 em diante). Os comandos ficam em duas metades de 1 KB. A
+// mesma carga com os comandos na RDRAM serve de controle.
+DEFINE_RSP_UCODE(rsp_dmem);
+void suite_rsp_xbus(void) {
+    static const char *frames[] = {"FoxSportsCollegeHoops99", "DonkeyKong64USAzip"};
+    static const char *modes[] = {"none", "spin", "lw", "sw", "lqv"};
+    rsp_init();
+    out_begin("rspxbus");
+    out_printf("name,src,rsp,rep,pipe,cpu,ok,err\n");
+    for (unsigned f = 0; f < sizeof frames / sizeof frames[0]; ++f) {
+        for (int src = 0; src < 2; ++src) {
+            for (int md = 0; md < 5; ++md) {
+                status("rspxbus %s %s %s", frames[f], src ? "xbus" : "rdram", modes[md]);
+                for (int r = 0; r < 2; ++r) {
+                    const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                    meas_t m = {0};
+                    if (!err) {
+                        if (md) {
+                            HW_SP_STATUS = 0x2;  // para e carrega
+                            while (!(HW_SP_STATUS & 0x1)) {}
+                            rsp_load(&rsp_dmem);
+                            HW_SP_PC = (uint32_t)(md - 1) * 8;
+                            HW_SP_STATUS = 0x1 | 0x4;
+                        }
+                        XHALF = 0x400u;
+                        m = src ? run_xbus() : run();
+                        XHALF = 0x800u;
+                        if (md) {
+                            HW_SP_STATUS = 0x2;
+                            while (!(HW_SP_STATUS & 0x1)) {}
+                        }
+                        if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                    }
+                    out_printf("%s,%s,%s,%d,%lu,%lu,%d,%s\n", frames[f], src ? "xbus" : "rdram", modes[md], r, (unsigned long)m.pipe,
+                               (unsigned long)m.cpu, m.ok, err ? err : "");
+                    if (err) break;
+                }
+                out_flush();
+            }
         }
     }
     out_end();
