@@ -125,6 +125,17 @@ static inline void load_step(void) {
             b[(load_ops * 4) & 8191] = load_ops;
             break;
         }
+        case 14:  // AI tocando silencio: repoe o buffer quando ha vaga
+            if (REG32(0xA450000C) & 0x80000000u) return;
+            REG32(0xA4500000) = PhysicalAddr(load_buf);
+            REG32(0xA4500004) = 4096;
+            break;
+        case 15:  // SI: leitura de 64 bytes da PIF para a RDRAM
+            if (REG32(0xA4800018) & 3) return;
+            REG32(0xA4800018) = 0;
+            REG32(0xA4800000) = PhysicalAddr(load_buf) + 8192;
+            REG32(0xA4800004) = 0x1FC007C0;
+            break;
         case 13: {  // CPU sem cache
             const volatile uint32_t *u = UNCACHED(ci_addr & 0x3FF000);
             (void)u[(load_ops * 2) & 0x3FF];
@@ -847,6 +858,223 @@ void suite_fill_geo(void) {
                     if (!m.ok) { out_end(); return; }
                 }
             }
+        }
+    }
+    out_end();
+}
+
+// Lote de 23/12 (uma ROM, tres suites, da mais segura para a menos).
+
+// spangeo: como o fillgeo, para retangulos em 1 ciclo (simples, com leitura
+// da imagem, com Z) e 2 ciclos, 16 bits: largura W, largura da imagem S
+// (passo entre linhas) e altura H. A linha de 1 ciclo tem parte fixa de 14 a
+// 34 no modelo; o fill mostrou que a parte fixa media era troca de pagina.
+static uint8_t gzb[64 * 1024] __attribute__((aligned(64)));
+void suite_span_geo(void) {
+    static const struct { const char *name; uint32_t hi, lo; } M[] = {
+        {"1c", 0xEF000000u, 0x00000000u},
+        {"1c_imrd", 0xEF000000u, 0x00504040u},   // force_blend + leitura da imagem
+        {"1c_z", 0xEF000000u, 0x00000034u},      // z_compare + z_update, Z do primitivo
+        {"1c_z_imrd", 0xEF000000u, 0x00504074u},
+        {"2c", 0xEF100000u, 0x00000000u}};
+    static const uint32_t Ws[] = {8, 32, 128, 320};
+    static const uint32_t Ss[] = {64, 320, 1024};
+    static const uint32_t Hs[] = {1, 32};
+    out_begin("spangeo");
+    out_printf("mode,w,s,h,n,pipe,clock,cpu,ok,ci,zi\n");
+    volatile uint64_t *L = UNCACHED(glist);
+    for (unsigned mi = 0; mi < sizeof M / sizeof M[0]; ++mi) {
+        for (unsigned si = 0; si < 3; ++si) {
+            const uint32_t S = Ss[si];
+            for (unsigned wi = 0; wi < 4; ++wi) {
+                const uint32_t W = Ws[wi];
+                if (W > S) continue;
+                for (unsigned hi = 0; hi < 2; ++hi) {
+                    const uint32_t H = Hs[hi];
+                    uint32_t n = (H == 1 ? 65536u : 262144u) / (W * H);
+                    if (n > 2000) n = 2000;
+                    if (n < 4) n = 4;
+                    status("spangeo %s w %lu s %lu h %lu", M[mi].name, (unsigned long)W, (unsigned long)S, (unsigned long)H);
+                    uint32_t k = 0;
+                    L[k++] = 0xE700000000000000ull;
+                    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | (S - 1)) << 32) | PhysicalAddr(gfb);
+                    L[k++] = ((uint64_t)0xFE000000u << 32) | PhysicalAddr(gzb);
+                    L[k++] = ((uint64_t)0xED000000u << 32) | ((W << 2) << 12) | (H << 2);
+                    L[k++] = ((uint64_t)M[mi].hi << 32) | M[mi].lo;
+                    L[k++] = 0xFCFFFFFFFFFDF6FBull;                     // combinador: cor do primitivo
+                    L[k++] = ((uint64_t)0xFA000000u << 32) | 0x80808080u;  // SET_PRIM_COLOR
+                    L[k++] = ((uint64_t)0xEE000000u << 32) | 0x10000000u;  // SET_PRIM_DEPTH
+                    const uint32_t xl = W << 2, yl = H << 2;  // 1 e 2 ciclos: borda de fora
+                    for (uint32_t r = 0; r < n; ++r) L[k++] = ((uint64_t)(0xF6000000u | xl << 12 | yl) << 32);
+                    L[k++] = 0xE900000000000000ull;
+                    // Z no maximo: toda escrita passa na comparacao.
+                    volatile uint16_t *z = UNCACHED(gzb);
+                    for (uint32_t i = 0; i < sizeof gzb / 2; ++i) z[i] = 0xFFFC;
+                    meas_t m = {0};
+                    if (rdp_idle()) {
+                        disable_interrupts();
+                        HW_MI_MODE = 0x800;
+                        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+                        const uint32_t c0 = C0_COUNT();
+                        DPC[0] = PhysicalAddr(glist);
+                        DPC[1] = PhysicalAddr(glist) + k * 8;
+                        m.ok = 1;
+                        while (!(HW_MI_INTR & 0x20))
+                            if (C0_COUNT() - c0 > 46875000) { m.ok = 0; break; }
+                        m.cpu = C0_COUNT() - c0;
+                        m.clock = DPC[4] & 0xFFFFFF;
+                        m.pipe = DPC[6] & 0xFFFFFF;
+                        HW_MI_MODE = 0x800;
+                        enable_interrupts();
+                    }
+                    out_printf("%s,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%d,%08lX,%08lX\n", M[mi].name, (unsigned long)W, (unsigned long)S, (unsigned long)H,
+                               (unsigned long)n, (unsigned long)m.pipe, (unsigned long)m.clock, (unsigned long)m.cpu, m.ok,
+                               (unsigned long)PhysicalAddr(gfb), (unsigned long)PhysicalAddr(gzb));
+                    out_flush();
+                    if (!m.ok) { out_end(); return; }
+                }
+            }
+        }
+    }
+    out_end();
+}
+
+// submit: custo de retomar o RDP. No Fox Sports o RSP entrega os comandos
+// aos poucos pelo XBUS e o RDP para e volta muitas vezes por quadro. 256
+// retangulos de fill 64x8 entregues em pedacos de K comandos: so DPC_END
+// (continua a lista) ou DPC_START + DPC_END (lista nova), esperando o RDP
+// parar e mais D ticks antes do pedaco seguinte; lista na RDRAM ou na DMEM
+// (escrita uma vez, com o RSP parado). busy = soma dos tempos entre a
+// entrega e o RDP parar; os contadores do DP mostram o que ele conta parado.
+void suite_submit(void) {
+    static const uint32_t Ks[] = {256, 64, 16, 4, 1};
+    static const uint32_t Ds[] = {0, 200, 2000};
+    out_begin("submit");
+    out_printf("src,style,k,d,rep,busy,cpu,clock,buf,pipe,ok\n");
+    volatile uint64_t *L = UNCACHED(glist);
+    volatile uint32_t *dmem = (volatile uint32_t *)0xA4000000;
+    HW_SP_STATUS = 0x2;
+    while (!(HW_SP_STATUS & 0x1)) {}
+    for (int src = 0; src < 2; ++src) {
+        // Preparo (modo e imagem) numa lista propria com SYNC_FULL.
+        uint32_t k = 0;
+        L[k++] = 0xE700000000000000ull;
+        L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 63u) << 32) | PhysicalAddr(gfb);
+        L[k++] = ((uint64_t)0xED000000u << 32) | ((64u << 2) << 12) | (64u << 2);
+        L[k++] = (uint64_t)0xEF300000u << 32;
+        L[k++] = ((uint64_t)0xF7000000u << 32) | 0x12341234u;
+        L[k++] = 0xE900000000000000ull;
+        const uint32_t prep = k;
+        const uint32_t rect_hi = 0xF6000000u | (63u << 2) << 12 | (7u << 2);
+        for (uint32_t r = 0; r < 256; ++r) L[k++] = (uint64_t)rect_hi << 32;
+        if (src)
+            for (uint32_t r = 0; r < 256; ++r) dmem[r * 2] = rect_hi, dmem[r * 2 + 1] = 0;
+        const uint32_t base = src ? 0 : PhysicalAddr(glist) + prep * 8;
+        for (int style = 0; style < 2; ++style) {
+            for (unsigned ki = 0; ki < 5; ++ki) {
+                for (unsigned di = 0; di < 3; ++di) {
+                    const uint32_t K = Ks[ki], D = Ds[di];
+                    if (K == 256 && D) continue;
+                    status("submit %s %s k %lu d %lu", src ? "xbus" : "rdram", style ? "start" : "end", (unsigned long)K, (unsigned long)D);
+                    for (int r = 0; r < 2; ++r) {
+                        int ok = rdp_idle();
+                        uint32_t busy = 0, cpu = 0, clock = 0, buf = 0, pipe = 0;
+                        if (ok) {
+                            disable_interrupts();
+                            HW_MI_MODE = 0x800;
+                            DPC[3] = 0x1;
+                            DPC[0] = PhysicalAddr(glist);
+                            DPC[1] = PhysicalAddr(glist) + prep * 8;
+                            uint32_t c0 = C0_COUNT();
+                            while (!(HW_MI_INTR & 0x20))
+                                if (C0_COUNT() - c0 > 46875000) { ok = 0; break; }
+                            HW_MI_MODE = 0x800;
+                            DPC[3] = (src ? 0x2 : 0x1) | 0x40 | 0x80 | 0x100 | 0x200;
+                            c0 = C0_COUNT();
+                            for (uint32_t i = 0; i < 256 && ok; i += K) {
+                                const uint32_t t0 = C0_COUNT();
+                                if (style || i == 0) DPC[0] = base + i * 8;
+                                DPC[1] = base + (i + K) * 8;
+                                while ((DPC[3] & (0x40 | 0x100 | 0x200 | 0x400)) || (DPC[2] & 0xFFFFFF) != ((base + (i + K) * 8) & 0xFFFFFF))
+                                    if (C0_COUNT() - t0 > 46875000) { ok = 0; break; }
+                                const uint32_t t1 = C0_COUNT();
+                                busy += t1 - t0;
+                                while (C0_COUNT() - t1 < D) {}
+                            }
+                            cpu = C0_COUNT() - c0;
+                            clock = DPC[4] & 0xFFFFFF;
+                            buf = DPC[5] & 0xFFFFFF;
+                            pipe = DPC[6] & 0xFFFFFF;
+                            // SYNC_FULL de fecho: solta o pipe.
+                            DPC[3] = 0x1;
+                            DPC[0] = PhysicalAddr(glist) + (prep - 1) * 8;
+                            DPC[1] = PhysicalAddr(glist) + prep * 8;
+                            const uint32_t c1 = C0_COUNT();
+                            while (!(HW_MI_INTR & 0x20))
+                                if (C0_COUNT() - c1 > 46875000) { ok = 0; break; }
+                            HW_MI_MODE = 0x800;
+                            enable_interrupts();
+                        }
+                        out_printf("%s,%s,%lu,%lu,%d,%lu,%lu,%lu,%lu,%lu,%d\n", src ? "xbus" : "rdram", style ? "start" : "end", (unsigned long)K,
+                                   (unsigned long)D, r, (unsigned long)busy, (unsigned long)cpu, (unsigned long)clock, (unsigned long)buf,
+                                   (unsigned long)pipe, ok);
+                        out_flush();
+                        if (!ok) { out_end(); return; }
+                    }
+                }
+            }
+        }
+    }
+    out_end();
+}
+
+// load3: o que o Fox Sports tem ligado alem de CPU e RSP: o AI tocando (uma
+// interrupcao por campo no jogo) e a leitura da PIF pelo SI (uma por quadro).
+void suite_load3(void) {
+    static const struct { int kind; uint32_t gap; const char *name; } K[] = {
+        {0, 0, "none"}, {14, 0, "ai_32k"}, {15, 2000, "si_g2000"}, {15, 0, "si_g0"}, {0, 0, "none_after"}};
+    const char *frame = "FoxSportsCollegeHoops99";
+    out_begin("load3");
+    out_printf("load,rep,pipe,cpu,ops,ok,err\n");
+    for (unsigned k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        status("carga3 %s", K[k].name);
+        for (int r = 0; r < 2; ++r) {
+            const char *err = rdp_idle() ? load(frame) : "RDP nao parou";
+            meas_t m = {0};
+            if (!err) {
+                if (K[k].kind == 14) {
+                    memset(load_buf, 0, 4096);
+                    data_cache_hit_writeback_invalidate(load_buf, 4096);
+                    REG32(0xA4500010) = 48681812 / 32000 - 1;
+                    REG32(0xA4500014) = 15;
+                    REG32(0xA4500008) = 1;
+                }
+                // SI fora da mascara do MI: a leitura da PIF feita aqui nao
+                // pode cair no tratador de joybus da libdragon.
+                const uint32_t si_mask = REG32(0xA430000C) & 0x2;
+                if (K[k].kind == 15) REG32(0xA430000C) = 0x4;
+                load_kind = K[k].kind;
+                load_gap = K[k].gap;
+                load_ops = 0;
+                load_next = C0_COUNT();
+                m = run();
+                load_kind = 0;
+                if (K[k].kind == 14) {
+                    REG32(0xA4500008) = 0;
+                    REG32(0xA450000C) = 0;
+                }
+                if (K[k].kind == 15) {
+                    const uint32_t w0 = C0_COUNT();
+                    while ((REG32(0xA4800018) & 3) && C0_COUNT() - w0 < 46875000) {}
+                    REG32(0xA4800018) = 0;
+                    if (si_mask) REG32(0xA430000C) = 0x8;
+                }
+                if (!m.ok) err = "sem SYNC_FULL em 1 s";
+            }
+            out_printf("%s,%d,%lu,%lu,%lu,%d,%s\n", K[k].name, r, (unsigned long)m.pipe, (unsigned long)m.cpu, (unsigned long)load_ops, m.ok,
+                       err ? err : "");
+            out_flush();
+            if (err) break;
         }
     }
     out_end();
