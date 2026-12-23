@@ -61,6 +61,7 @@ void suite_load2(void);
 void suite_rsp_xbus(void);
 void suite_rsp_rate(void);
 void suite_xbus_dma(void);
+void suite_xbus_isolate(void);
 void suite_mem(void);
 void suite_cpu(void);
 void suite_rsp(void);

@@ -663,3 +663,125 @@ void suite_xbus_dma(void) {
     }
     out_end();
 }
+
+// Separa as duas causas possiveis do travamento do xbusdma no console (o RDP
+// terminou cedo ou nao terminou com DMAs do SP raras, uma a cada ~8000
+// ciclos do RSP): (1) a CPU escreve os comandos na DMEM durante a DMA e a
+// escrita se perde; (2) a busca do XBUS le errado durante a DMA.
+// dmemcpu: a CPU escreve e le de volta 512 palavras da DMEM 0x000 a 0x7FF
+// com o RSP parado ou fazendo DMAs seguidas na DMEM 0x800; conta as
+// palavras erradas. xbusfill: uma lista fixa de retangulos na DMEM, escrita
+// uma vez com o RSP parado; depois o RDP a le 4 vezes (so registradores do
+// DP) com o RSP fazendo DMAs; confere a cor no framebuffer.
+static uint16_t xfb[64 * 64] __attribute__((aligned(64)));
+static uint32_t xfill_words;
+static void xfill_build(uint32_t color) {
+    volatile uint32_t *dmem = (volatile uint32_t *)0xA4000000;
+    uint32_t n = 0;
+#define XPUT(hi, lo) (dmem[n++] = (hi), dmem[n++] = (lo))
+    XPUT(0xE7000000u, 0);                                    // SYNC_PIPE
+    XPUT(0xFF10003Fu, PhysicalAddr(xfb));                    // SET_COLOR_IMAGE 16 bits, 64 de largura
+    XPUT(0xED000000u, 0x00100100u);                          // SET_SCISSOR 64x64
+    XPUT(0xEF300000u, 0);                                    // SET_OTHER_MODES: fill
+    XPUT(0xF7000000u, color);                                // SET_FILL_COLOR
+    for (int r = 0; r < 200; ++r) XPUT(0xF60FC0FCu, 0);      // FILL_RECTANGLE 0..63
+    XPUT(0xE9000000u, 0);                                    // SYNC_FULL
+#undef XPUT
+    xfill_words = n;
+}
+static void rsp_dma_go(int dir, uint32_t len, uint32_t gap) {
+    HW_SP_STATUS = 0x2;
+    while (!(HW_SP_STATUS & 0x1)) {}
+    while (HW_SP_STATUS & 0xC) {}
+    rsp_load(&rsp_xdma);
+    REG32(0xA4000FF0) = 0;
+    REG32(0xA4000FF4) = gap;
+    REG32(0xA4000FEC) = len - 1;
+    REG32(0xA4000FF8) = PhysicalAddr(xdma_buf);
+    HW_SP_PC = (uint32_t)dir * 8;
+    HW_SP_STATUS = 0x1 | 0x4;
+}
+static uint32_t rsp_dma_stop(void) {
+    HW_SP_STATUS = 0x2;
+    while (!(HW_SP_STATUS & 0x1)) {}
+    while (HW_SP_STATUS & 0xC) {}
+    return REG32(0xA4000FF0);
+}
+void suite_xbus_isolate(void) {
+    static const struct { int dir; uint32_t len, gap; const char *name; } L[] = {
+        {-1, 0, 0, "none"}, {1, 64, 4000, "wr64_g4000"}, {0, 64, 4000, "rd64_g4000"}, {1, 1024, 4000, "wr1k_g4000"},
+        {0, 1024, 4000, "rd1k_g4000"}, {1, 1024, 250, "wr1k_g250"}, {0, 1024, 250, "rd1k_g250"}, {1, 1024, 0, "wr1k_g0"},
+        {0, 1024, 0, "rd1k_g0"}};
+    const int NL = sizeof L / sizeof L[0];
+    rsp_init();
+    data_cache_hit_writeback_invalidate(xdma_buf, sizeof xdma_buf);
+    volatile uint32_t *dmem = (volatile uint32_t *)0xA4000000;
+    out_begin("dmemcpu");
+    out_printf("load,words,bad,first_bad,count\n");
+    for (int l = 0; l < NL; ++l) {
+        status("dmemcpu %s", L[l].name);
+        if (L[l].dir >= 0) rsp_dma_go(L[l].dir, L[l].len, L[l].gap);
+        uint32_t bad = 0, first = ~0u;
+        for (int pass = 0; pass < 8; ++pass) {
+            for (uint32_t i = 0; i < 512; ++i) dmem[i] = 0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)pass;
+            for (uint32_t i = 0; i < 512; ++i)
+                if (dmem[i] != (0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)pass)) {
+                    if (first == ~0u) first = pass * 512 + i;
+                    ++bad;
+                }
+        }
+        const uint32_t cnt = L[l].dir >= 0 ? rsp_dma_stop() : 0;
+        out_printf("%s,4096,%lu,%ld,%lu\n", L[l].name, (unsigned long)bad, first == ~0u ? -1L : (long)first, (unsigned long)cnt);
+        out_flush();
+    }
+    out_end();
+    out_begin("xbusfill");
+    out_printf("load,rep,cpu,pipe,count,pix_ok,ok,err\n");
+    volatile uint16_t *fb = UNCACHED(xfb);
+    for (int l = 0; l < NL; ++l) {
+        for (int r = 0; r < 2; ++r) {
+            status("xbusfill %s %d", L[l].name, r);
+            const char *err = rdp_idle() ? 0 : "RDP nao parou";
+            meas_t m = {0};
+            uint32_t cnt = 0, pix = 0;
+            if (!err) {
+                // FILL_COLOR de 32 bits: as duas metades iguais (pixels pares e impares).
+                const uint32_t c16 = 0x0421u * (uint32_t)(l * 2 + r + 1);
+                const uint32_t color = c16 << 16 | c16;
+                for (int i = 0; i < 64 * 64; ++i) fb[i] = 0;
+                HW_SP_STATUS = 0x2;
+                while (!(HW_SP_STATUS & 0x1)) {}
+                xfill_build(color);
+                if (L[l].dir >= 0) rsp_dma_go(L[l].dir, L[l].len, L[l].gap);
+                disable_interrupts();
+                HW_MI_MODE = 0x800;
+                DPC[3] = 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+                const uint32_t c0 = C0_COUNT();
+                for (int pass = 0; pass < 4 && !err; ++pass) {
+                    DPC[0] = 0;
+                    DPC[1] = xfill_words * 4;
+                    while (!(HW_MI_INTR & 0x20))
+                        if (C0_COUNT() - c0 > 46875000) { err = "sem SYNC_FULL em 1 s"; break; }
+                    HW_MI_MODE = 0x800;
+                }
+                m.cpu = C0_COUNT() - c0;
+                m.pipe = DPC[6] & 0xFFFFFF;
+                m.ok = !err;
+                DPC[3] = 0x1;
+                HW_MI_MODE = 0x800;
+                enable_interrupts();
+                cnt = L[l].dir >= 0 ? rsp_dma_stop() : 0;
+                const uint16_t want = (uint16_t)color;
+                pix = fb[0] == want && fb[63] == want && fb[64 * 63] == want && fb[64 * 64 - 1] == want && fb[64 * 32 + 32] == want;
+            }
+            out_printf("%s,%d,%lu,%lu,%lu,%lu,%d,%s\n", L[l].name, r, (unsigned long)m.cpu, (unsigned long)m.pipe, (unsigned long)cnt,
+                       (unsigned long)pix, m.ok, err ? err : "");
+            out_flush();
+            if (err) {
+                out_end();
+                return;
+            }
+        }
+    }
+    out_end();
+}
