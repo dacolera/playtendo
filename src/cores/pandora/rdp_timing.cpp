@@ -63,23 +63,49 @@ static double fill_row(double bytes) {
     return 38.3 + 0.2975 * (bytes - 128);
 }
 
-// Uma linha (span) de px pixels. Medidas com imagem de 16 bits:
-// - fill: fill_row (retangulos somam a troca de pagina); copy:
-//   8 + 0,29 por byte;
-// - 1 e 2 ciclos: base + px * max(pipeline, memoria). O pipeline faz 1 pixel
-//   por ciclo (2 ciclos: 1 a cada 2). A memoria soma por pixel: escrita da
-//   cor 0,92, leitura da imagem 1,13 (os dois escalam com o tamanho da cor),
-//   leitura do Z 1,31, escrita do Z 0,61 e mais 0,75 com cor e Z no mesmo
-//   banco de 1 MB. A base e 14, mais 12 com leitura da imagem e 8 com Z; com
-//   Z uma linha nunca custa menos de 62.
+// Linha de 1 ciclo, 2 ciclos e copy sem Z numa imagem de 16 bits, medida no
+// console (hwsuite texgeo, retangulos de 32 linhas; liso, texturizado e pelo
+// caminho do triangulo dao o mesmo numero, e a largura da imagem muda menos
+// de 2%). Ciclos por linha em 8, 32, 128, 320 e 640 pixels; entre os pontos
+// a reta, fora deles a reta do trecho vizinho.
+struct RowTable { double c[5]; };
+constexpr double kRowPx[5] = {8, 32, 128, 320, 640};
+constexpr RowTable kRow1c = {{23.0, 45.7, 144.9, 345.0, 679.4}};
+constexpr RowTable kRow1cImrd = {{44.7, 94.9, 280.8, 693.3, 1384.9}};
+constexpr RowTable kRow2c = {{22.7, 78.2, 273.2, 662.3, 1321.6}};
+constexpr RowTable kRow2cImrd = {{49.1, 113.8, 294.7, 687.7, 1347.4}};
+constexpr RowTable kRowCopy = {{21.4, 27.6, 86.8, 212.8, 425.3}};
+static double row_table(const RowTable& t, double px) {
+    int i = 0;
+    while (i < 3 && px > kRowPx[i + 1]) ++i;
+    const double c = t.c[i] + (t.c[i + 1] - t.c[i]) * (px - kRowPx[i]) / (kRowPx[i + 1] - kRowPx[i]);
+    return c > 1.0 ? c : 1.0;
+}
+
+// Uma linha (span) de px pixels:
+// - fill: fill_row (retangulos somam a troca de pagina);
+// - imagem de 16 bits sem Z: as tabelas acima;
+// - o resto (Z, imagem de 8 ou 32 bits): base + px * max(pipeline, memoria).
+//   O pipeline faz 1 pixel por ciclo (2 ciclos: 1 a cada 2). A memoria soma
+//   por pixel: escrita da cor 0,92, leitura da imagem 1,13 (os dois escalam
+//   com o tamanho da cor), leitura do Z 1,31, escrita do Z 0,61 e mais 0,75
+//   com cor e Z no mesmo banco de 1 MB. A base e 14, mais 12 com leitura da
+//   imagem e 8 com Z; com Z uma linha nunca custa menos de 62; copy: 8 +
+//   0,29 por byte.
+// O Z conta como se todo pixel passasse no teste (texgeo: com todos passando
+// a linha de 320 custa 1175, o modelo da 1171). O pixel que falha custa so a
+// leitura do Z, 1,30 por pixel mais 30 por linha, e o modelo ainda nao sabe
+// quantos falham: o custo sai antes do desenho.
 double RdpTiming::line(double px, bool rect) const {
     (void)rect;
     const uint32_t cycle = uint32_t(other_modes_ >> 52) & 3;
     const double bytes = ci_size_ == 3 ? 4.0 : ci_size_ == 2 ? 2.0 : 1.0;
     if (cycle == 3) return fill_row(bytes * px);
-    if (cycle == 2) return 8.0 + 0.29 * bytes * px;
+    if (cycle == 2) return ci_size_ == 2 ? row_table(kRowCopy, px) : 8.0 + 0.29 * bytes * px;
     const double sz = bytes / 2;
     const bool imrd = other_modes_ & 0x40, zr = other_modes_ & 0x10, zw = other_modes_ & 0x20;
+    if (ci_size_ == 2 && !zr && !zw)
+        return row_table(cycle == 1 ? (imrd ? kRow2cImrd : kRow2c) : (imrd ? kRow1cImrd : kRow1c), px);
     double mem = 0.92 * sz;
     double base = 14.0;
     if (imrd) {
