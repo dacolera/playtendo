@@ -292,7 +292,7 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         in_batch_ = false;
         const uint32_t c = used - batch_synced_;
         sys_.now += c;
-        rdp_loss_apply(2 * sys_.now);
+        rdp_loss_apply();
         // O RSP fica para tras e alcanca a CPU em lotes: quando a janela enche
         // ou antes de a CPU tocar em algo que ele enxerga (ver phys_read/phys_write).
         sys_.rsp_debt += int32_t(c * 2);
@@ -437,6 +437,7 @@ void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
 // ate a lista anterior acabar; um DPC_END que so estende a lista atual (o
 // anel de comandos dos microcodigos com FIFO) nao liga START_VALID.
 void PandoraCore::dp_submit(uint64_t at, bool new_list) {
+    rdp_loss_apply();  // a perda ate aqui vem antes da lista nova
     const uint64_t cost = rdp_.take_timing(dp_syncs_, dp_segs_);
     if (!cost) {
         if (new_list) sys_.dp_list_begin = std::max(at, sys_.dp_until);
@@ -517,7 +518,8 @@ constexpr uint32_t kRdpLoss[2][2] = {{28, 18}, {8, 8}};
 // `at`; entre trechos, uma janela sem custo ate o proximo.
 void PandoraCore::rdram_window(uint64_t at) {
     const uint64_t h = 2 * uint64_t(int64_t(at) + cpu_off_);
-    rdp_loss_apply(h);
+    rdp_loss_apply();
+    loss_h_ = h;  // janela vazia: nada a perder ate a proxima
     CpuState& c = cpu_.s;
     auto cpu_at = [&](uint64_t half) { return uint64_t(int64_t((half + 1) / 2) - cpu_off_); };
     uint64_t next = sys_.dp_until;
@@ -530,6 +532,7 @@ void PandoraCore::rdram_window(uint64_t at) {
             continue;
         }
         seg_hint_ = k;
+        loss_h_ = sys_.dp_seg_from[k];
         const uint32_t kind = sys_.dp_seg_kind[k] - 1u;
         for (uint32_t t = 0; t < 5; ++t) {
             const bool write = t == Cpu::kUncachedWrite || t == Cpu::kDlineWriteback;
@@ -549,11 +552,15 @@ void PandoraCore::rdram_window(uint64_t at) {
     c.cont_to = std::max(at + 1, cpu_at(next));
 }
 
-void PandoraCore::rdp_loss_apply(uint64_t h) {
+// A perda acumulada na janela atual atrasa o RDP a partir do comeco do
+// trecho dela (loss_h_): o resultado nao depende de quando ela e entregue
+// (fim de lote, troca de janela, lista nova), entao o JIT, que encerra lotes
+// em outros pontos, fica igual ao interpretador.
+void PandoraCore::rdp_loss_apply() {
     const uint32_t d = cpu_.s.rdp_loss / 16;
     if (!d) return;
     cpu_.s.rdp_loss %= 16;
-    dp_delay(h, 2ull * d);
+    dp_delay(loss_h_, 2ull * d);
 }
 
 // O RDP atrasa d meios ciclos a partir de h: o que ainda vem depois anda.
@@ -571,7 +578,7 @@ void PandoraCore::dp_delay(uint64_t h, uint64_t d) {
     }
     // A janela da CPU anda com o trecho dela (d par: d / 2 ciclos da CPU).
     CpuState& c = cpu_.s;
-    const uint64_t hc = uint64_t(int64_t(h / 2) - cpu_off_);
+    const uint64_t hc = uint64_t(int64_t((h + 1) / 2) - cpu_off_);  // como cpu_at em rdram_window
     if (c.cont_to > hc) c.cont_to += d / 2;
     if (c.cont_from > hc) c.cont_from += d / 2;
     cpu_rdp_window(false);
