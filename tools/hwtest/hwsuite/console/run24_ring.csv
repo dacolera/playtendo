@@ -1,0 +1,57 @@
+name,src,mode,ring,rep,cpu,clock,buf,pipe,tmem,wrapw,roomw,sp,ok,crc_c,err
+FoxSportsCollegeHoops99,rdram,none,0,0,1078558,1438079,1437644,1437807,41396,0,0,0,1,83FD8438,
+FoxSportsCollegeHoops99,rdram,none,0,1,1078474,1437967,1437562,1437697,41010,0,0,0,1,83FD8438,
+FoxSportsCollegeHoops99,rdram,pollst,0,0,1076667,1435558,1435147,1435298,41142,0,0,0,1,83FD8438,
+FoxSportsCollegeHoops99,rdram,pollst,0,1,1078129,1437507,1437112,1437247,41336,0,0,0,1,83FD8438,
+FoxSportsCollegeHoops99,rdram,pollcur,0,0,1077896,1437197,1436782,1436933,40896,0,0,0,1,97947310,
+FoxSportsCollegeHoops99,rdram,pollcur,0,1,1078900,1438535,1438140,1438275,41348,0,0,0,1,83FD8438,
+FoxSportsCollegeHoops99,xbus,0,1080,0,140625033,2950703,275862,2950581,0,0,0,0,0,05232B29,sem SYNC_FULL em 3 s
+FoxSportsCollegeHoops99,xbus,4,1080,0,140625033,2950703,89841,2950546,1118,0,0,0,0,9AF6EC20,sem SYNC_FULL em 3 s
+FoxSportsCollegeHoops99,xbus,2,1080,0,140625062,2950741,275878,2950619,0,0,0,0,0,05232B29,sem SYNC_FULL em 3 s
+FoxSportsCollegeHoops99,xbus,1,1080,0,613736,818349,801886,818126,20700,0,0,0,1,D58520E0,
+FoxSportsCollegeHoops99,xbus,1,1080,1,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,3,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,0,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,4,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,2,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,1,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+FoxSportsCollegeHoops99,xbus,3,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,rdram,none,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,rdram,pollst,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,rdram,pollcur,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,0,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,4,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,2,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,1,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,3,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,0,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,4,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,2,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,1,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+007GoldenEyeUSAzip,xbus,3,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,rdram,none,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,rdram,pollst,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,rdram,pollcur,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,0,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,4,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,2,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,1,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,3,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,0,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,4,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,2,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,1,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+LegendofZeldaTheOcarinao,xbus,3,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,rdram,none,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,rdram,pollst,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,rdram,pollcur,0,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,0,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,4,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,2,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,1,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,3,1080,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,0,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,4,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,2,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,1,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
+Pilotwings64USAzip,xbus,3,2048,0,0,0,0,0,0,0,0,0,0,00000000,RDP nao parou
