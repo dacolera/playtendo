@@ -50,8 +50,21 @@ uint32_t RdpTiming::whole(double c) {
     return r;
 }
 
+// Linha do fill pelos bytes escritos, sem troca de pagina da RDRAM
+// (hwsuite fillgeo no console, 16 e 32 bits iguais pelos bytes): 16 B 13,0,
+// 32 B 16,1, 64 B 24,3, 128 B 38,3 e dai 0,2975 por byte (256 B 76,2, 640 B
+// 190,3). A parte fixa encolhe com a largura: o pipeline do fill sobrepoe a
+// escrita da linha anterior.
+static double fill_row(double bytes) {
+    if (bytes <= 16) return 9.9 + 0.194 * bytes;
+    if (bytes <= 32) return 13.0 + 0.194 * (bytes - 16);
+    if (bytes <= 64) return 16.1 + 0.256 * (bytes - 32);
+    if (bytes <= 128) return 24.3 + 0.219 * (bytes - 64);
+    return 38.3 + 0.2975 * (bytes - 128);
+}
+
 // Uma linha (span) de px pixels. Medidas com imagem de 16 bits:
-// - fill: 13,3 + 0,2823 por byte escrito (16 e 32 bits medidos); copy:
+// - fill: fill_row (retangulos somam a troca de pagina); copy:
 //   8 + 0,29 por byte;
 // - 1 e 2 ciclos: base + px * max(pipeline, memoria). O pipeline faz 1 pixel
 //   por ciclo (2 ciclos: 1 a cada 2). A memoria soma por pixel: escrita da
@@ -63,7 +76,7 @@ double RdpTiming::line(double px, bool rect) const {
     (void)rect;
     const uint32_t cycle = uint32_t(other_modes_ >> 52) & 3;
     const double bytes = ci_size_ == 3 ? 4.0 : ci_size_ == 2 ? 2.0 : 1.0;
-    if (cycle == 3) return 13.3 + 0.2823 * bytes * px;
+    if (cycle == 3) return fill_row(bytes * px);
     if (cycle == 2) return 8.0 + 0.29 * bytes * px;
     const double sz = bytes / 2;
     const bool imrd = other_modes_ & 0x40, zr = other_modes_ & 0x10, zw = other_modes_ & 0x20;
@@ -154,6 +167,21 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
         if (x1 <= x0 || y1 <= y0) return whole(kPrim + kWord * words);
         const double rows = std::floor(y1 - y0);
         draw_traffic();
+        if (cycle == 3) {
+            // Fill: cada linha que comeca numa pagina de 2 KB da RDRAM
+            // diferente da linha anterior custa 5,5 ciclos a mais; o retangulo
+            // custa 1,8 alem das linhas e nunca menos de 24 (fillgeo: passo
+            // de 128 B, 640 B e 2 KB entre as linhas; altura 1 e 32).
+            const uint32_t bpp = ci_size_ == 3 ? 4 : ci_size_ == 2 ? 2 : 1;
+            const uint32_t stride = ci_width_ * bpp, xs = uint32_t(x0) * bpp;
+            uint32_t a = ci_addr_ + uint32_t(y0) * stride + xs, changes = 0;
+            for (uint32_t r = 0, n = uint32_t(rows); r < n; ++r, a += stride) {
+                changes += (a >> 11) != fill_page_;
+                fill_page_ = a >> 11;
+            }
+            const double c = 1.8 + rows * fill_row(double(x1 - x0) * bpp) + 5.5 * changes;
+            return whole(after + std::max(24.0, c));
+        }
         return whole(kPrim + kWord * words + after + rows * line(x1 - x0, true));
     }
     case 0x33: case 0x34: case 0x30:
