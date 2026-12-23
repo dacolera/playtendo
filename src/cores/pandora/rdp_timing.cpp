@@ -36,6 +36,7 @@ void RdpTiming::sync_from(const RdpState& s) {
     zi_addr_ = s.zi_addr;
     ti_size_ = s.ti_size;
     ti_width_ = s.ti_width ? s.ti_width : 1;
+    ti_addr_ = s.ti_addr;
     sc_xh_ = s.sc_xh;
     sc_yh_ = s.sc_yh;
     sc_xl_ = s.sc_xl;
@@ -83,8 +84,25 @@ double RdpTiming::line(double px, bool rect) const {
     return (zr || zw) ? std::max(c, 62.0) : c;
 }
 
+// Desenho: fill e copy so escrevem a cor; 1 e 2 ciclos leem tambem com Z ou
+// com leitura da imagem.
+void RdpTiming::draw_traffic() {
+    const uint32_t cycle = uint32_t(other_modes_ >> 52) & 3;
+    const uint8_t cb = uint8_t(1u << ((ci_addr_ >> 20) & 7));
+    if (cycle >= 2) {
+        traffic_ = 1;
+        banks_ = cb;
+        return;
+    }
+    const bool z = other_modes_ & 0x30;
+    traffic_ = (z || (other_modes_ & 0x40)) ? 2 : 1;
+    banks_ = uint8_t(cb | (z ? 1u << ((zi_addr_ >> 20) & 7) : 0));
+}
+
 uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     const uint64_t w0 = w[0];
+    traffic_ = 0;
+    banks_ = 0;
     const double sx0 = double(sc_xh_) / 4, sx1 = double(sc_xl_) / 4;
     const double sy0 = double(sc_yh_) / 4, sy1 = double(sc_yl_) / 4;
     const double sw = sx1 > sx0 ? sx1 - sx0 : 0;
@@ -97,7 +115,7 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     case 0x26: return whole(25);  // SYNC_LOAD
     case 0x2D: sc_xh_ = bits(w0, 44, 12); sc_yh_ = bits(w0, 32, 12); sc_xl_ = bits(w0, 12, 12); sc_yl_ = bits(w0, 0, 12); break;
     case 0x2F: other_modes_ = w0 & 0x00FFFFFFFFFFFFFFull; break;
-    case 0x3D: ti_size_ = bits(w0, 51, 2); ti_width_ = bits(w0, 32, 10) + 1; break;
+    case 0x3D: ti_size_ = bits(w0, 51, 2); ti_width_ = bits(w0, 32, 10) + 1; ti_addr_ = bits(w0, 0, 26); break;
     case 0x3E: zi_addr_ = bits(w0, 0, 26); break;
     case 0x3F: ci_size_ = bits(w0, 51, 2); ci_width_ = bits(w0, 32, 10) + 1; ci_addr_ = bits(w0, 0, 26); break;
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: {
@@ -119,6 +137,7 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
         const double skipped = std::max(0.0, std::min(yl, sy0) - yh);
         const uint32_t words = 4 + ((op & 4) ? 8 : 0) + ((op & 2) ? 8 : 0) + ((op & 1) ? 2 : 0);
         const double span = rows > 0 ? rows * line(px / rows, false) : 0.0;
+        if (span > 0) draw_traffic();
         return whole(kPrim + kWord * words + after + skipped + span);
     }
     case 0x24: case 0x25: case 0x36: {
@@ -134,8 +153,17 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
         const double words = op == 0x36 ? 1 : 2;
         if (x1 <= x0 || y1 <= y0) return whole(kPrim + kWord * words);
         const double rows = std::floor(y1 - y0);
+        draw_traffic();
         return whole(kPrim + kWord * words + after + rows * line(x1 - x0, true));
     }
+    case 0x33: case 0x34: case 0x30:
+        traffic_ = 2;
+        banks_ = uint8_t(1u << ((ti_addr_ >> 20) & 7));
+        break;
+    default:
+        break;
+    }
+    switch (op) {
     case 0x33: {  // LOAD_BLOCK
         const uint64_t texels = (bits(w0, 12, 12) - bits(w0, 44, 12) + 1) & 0xFFF;
         return whole(kWord + 12.0 + kLoadByte * double((texels << ti_size_) / 2));

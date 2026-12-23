@@ -407,16 +407,18 @@ void Cpu::iline_fill(uint32_t idx, uint32_t paddr) {
 // cache, o custo do barramento e nullptr (o acesso vai a RDRAM).
 uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     if (!cached_) {
-        if (paddr < 0x03F00000) uncached_rdram(write);
+        if (paddr < 0x03F00000) uncached_rdram(write, paddr);
         else if (!write) extra_ += bus_cost(paddr);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
         if ((s.dtag[idx] & 1) && s.ddirty[idx]) {
+            extra_ += contention(dline_paddr(idx), kDlineWriteback);
             extra_ += kDcacheWriteback;
             dline_writeback(idx);
         }
+        extra_ += contention(paddr, kDlineFill);
         dline_fill(idx, paddr);
         s.dtag[idx] = tag;
         s.ddirty[idx] = 0;
@@ -429,11 +431,16 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
 
 // Acesso sem cache a RDRAM: espera o buffer de escrita esvaziar; a escrita
 // entra nele, a leitura paga o barramento inteiro.
-void Cpu::uncached_rdram(bool write) {
+void Cpu::uncached_rdram(bool write, uint32_t paddr) {
     const uint64_t now = s.cycles + time_base_ + extra_;
     if (s.wb_free > now) extra_ += uint32_t(s.wb_free - now);
-    if (write) s.wb_free = s.cycles + time_base_ + extra_ + kRdramUncachedStore;
-    else extra_ += kRdramUncachedLoad;
+    if (write) {
+        const uint32_t c = contention(paddr, kUncachedWrite);  // o buffer demora mais a esvaziar
+        s.wb_free = s.cycles + time_base_ + extra_ + kRdramUncachedStore + c;
+    } else {
+        extra_ += contention(paddr, kUncachedRead);
+        extra_ += kRdramUncachedLoad;
+    }
 }
 
 // Busca de instrucao: falha no cache enche a linha; sem cache, o barramento
@@ -445,6 +452,7 @@ const uint8_t* Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
     }
     const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.itag[idx] != tag) {
+        extra_ += contention(paddr, kIlineFill);
         iline_fill(idx, paddr);
         s.itag[idx] = tag;
         extra_ += kIcacheMiss;
@@ -485,6 +493,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x08: s.itag[ii] = from_tag_lo(s.tag_lo & 0x80); ijit(); break;         // I: Index_Store_Tag
     case 0x10: if (s.itag[ii] == tag) { s.itag[ii] &= ~1u; ijit(); } break;      // I: Hit_Invalidate
     case 0x14:                                                                    // I: Fill
+        extra_ += contention(paddr, kIlineFill);
         iline_fill(ii, paddr);
         s.itag[ii] = tag;
         extra_ += kIcacheMiss;
@@ -498,6 +507,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x01:                                                                    // D: Index_Write_Back_Invalidate
         if ((s.dtag[di] & 1) && s.ddirty[di]) {
+            extra_ += contention(dline_paddr(di), kDlineWriteback);
             extra_ += kDcacheWriteback;
             dline_writeback(di);
         }
@@ -511,6 +521,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x0D:                                                                    // D: Create_Dirty_Exclusive
         if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) {
+            extra_ += contention(dline_paddr(di), kDlineWriteback);
             extra_ += kDcacheWriteback;
             dline_writeback(di);
         }
@@ -521,6 +532,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x15:                                                                    // D: Hit_Write_Back_Invalidate
         if (s.dtag[di] == tag) {
             if (s.ddirty[di]) {
+                extra_ += contention(dline_paddr(di), kDlineWriteback);
                 extra_ += kDcacheWriteback;
                 dline_writeback(di);
             }
@@ -530,6 +542,7 @@ void Cpu::cache_op(uint32_t op) {
         break;
     case 0x19:                                                                    // D: Hit_Write_Back
         if (s.dtag[di] == tag && s.ddirty[di]) {
+            extra_ += contention(dline_paddr(di), kDlineWriteback);
             extra_ += kDcacheWriteback;
             dline_writeback(di);
             s.ddirty[di] = 0;

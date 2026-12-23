@@ -72,6 +72,12 @@ struct SysState {
     uint64_t dp_from = 0, dp_until = 0, dp_acc = 0, dp_pipe_base = ~0ull, dp_buf_base = ~0ull;
     uint64_t dp_list_begin = 0;  // quando o RDP comeca a ultima lista recebida (ate la START_VALID continua)
     uint64_t dp_irq[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+    // Trafego do RDP na RDRAM pela frente (Rdp::TrafficSeg), em meios ciclos
+    // da CPU, para a disputa com a CPU: [from, to), tipo e bancos.
+    static constexpr uint32_t kDpSegs = 32;
+    uint64_t dp_seg_from[kDpSegs] = {}, dp_seg_to[kDpSegs] = {};
+    uint8_t dp_seg_kind[kDpSegs] = {}, dp_seg_banks[kDpSegs] = {};
+    uint32_t dp_seg_n = 0, pad_ = 0;
 };
 
 static_assert(std::has_unique_object_representations_v<ViRegs>);
@@ -152,6 +158,11 @@ private:
     uint64_t phys_read(uint32_t paddr, int size) override;
     void phys_write(uint32_t paddr, uint64_t value, int size) override;
     bool rcp_irq() const override { return (mi_.intr & mi_.mask) != 0; }
+    uint32_t rdram_contention(uint32_t paddr, uint32_t type, uint64_t at) override;
+    void dp_delay(uint64_t from, uint64_t d);   // o RDP perde d meios ciclos a partir de from
+    void cpu_rdp_window();                      // CpuState::rdp_busy_until do lote atual
+    int64_t cpu_off_ = 0;                       // sys_.now - ciclos da CPU no lote
+    uint32_t seg_hint_ = 0;                     // trecho da ultima consulta de disputa
 
     // RspBus
     uint8_t* sp_mem() override { return spmem_; }
@@ -199,6 +210,7 @@ private:
     void dp_submit(uint64_t at);                // comandos lidos agora (meios ciclos): tempo do hardware
     uint64_t dp_busy_total(uint64_t at) const;  // meios ciclos ocupados ate at
     std::vector<uint64_t> dp_syncs_;
+    std::vector<Rdp::TrafficSeg> dp_segs_;
     void ai_push();
     void ai_start_next();
     void ai_tick(uint32_t cycles);

@@ -173,23 +173,51 @@ void suite_mem(void) {
     // O RDP com a CPU disputando: a carga de Z sozinha e com a CPU lendo sem
     // cache no banco 2 (e no banco 0) ate o RDP acabar.
     out_printf("# rdp sob disputa: pipe (ciclos do RCP)\n");
-    for (int mode = 0; mode < 4; ++mode) {
-        uint32_t lo = ~0u;
+    // Modos 4 a 11: a CPU escrevendo sem cache (banco 2 e 0) e lendo (banco
+    // 0 e 2), e quantas vezes ela acessou (ultima coluna).
+    static const struct { const char *name; int load, cpu; } modes[12] = {
+        {"rdp zrect alone", 2, 0},           {"rdp zrect + cpu ucread b2", 2, 1},
+        {"rdp fill16 alone", 1, 0},          {"rdp fill16 + cpu ucread b2", 1, 1},
+        {"rdp fill16 + cpu ucwrite b2", 1, 2}, {"rdp zrect + cpu ucwrite b2", 2, 2},
+        {"rdp fill16 + cpu ucwrite b0", 1, 3}, {"rdp zrect + cpu ucwrite b0", 2, 3},
+        {"rdp fill16 + cpu ucread b0", 1, 4},  {"rdp zrect + cpu ucread b0", 2, 4},
+        {"rdp fill16 + cpu ucread b2 n", 1, 5}, {"rdp zrect + cpu ucread b2 n", 2, 5},
+    };
+    for (int mode = 0; mode < 12; ++mode) {
+        uint32_t lo = ~0u, nlo = 0;
         for (int r = 0; r < 3; ++r) {
             zclear();
-            rdp_load(mode >= 2 ? 1 : 2);
+            rdp_load(modes[mode].load);
             rdp_start();
-            if (mode & 1) {
+            uint32_t n = 0;
+            const int c = modes[mode].cpu;
+            if (c == 1) {  // o laco das primeiras rodadas, sem contar
                 volatile uint32_t *p = UNCACHED(SAME_BANK_BUF);
                 uint32_t s = 0;
                 while (!(HW_MI_INTR & 0x20)) s += p[s & 1023];
                 sink += s;
+            } else if (c == 4 || c == 5) {
+                volatile uint32_t *p = UNCACHED(c == 5 ? SAME_BANK_BUF : PhysicalAddr(cpu_buf));
+                uint32_t s = 0;
+                while (!(HW_MI_INTR & 0x20)) {
+                    s += p[n & 1023];
+                    ++n;
+                }
+                sink += s;
+            } else if (c == 2 || c == 3) {
+                volatile uint32_t *p = UNCACHED(c == 2 ? SAME_BANK_BUF : PhysicalAddr(cpu_buf));
+                while (!(HW_MI_INTR & 0x20)) {
+                    p[n & 1023] = n;
+                    ++n;
+                }
             }
             const meas_t m = rdp_wait();
-            if (m.pipe < lo) lo = m.pipe;
+            if (m.pipe < lo) {
+                lo = m.pipe;
+                nlo = n;
+            }
         }
-        static const char *names[4] = {"rdp zrect alone", "rdp zrect + cpu ucread b2", "rdp fill16 alone", "rdp fill16 + cpu ucread b2"};
-        out_printf("%s,pipe,%lu,%lu,0\n", names[mode], (unsigned long)lo, (unsigned long)lo);
+        out_printf("%s,pipe,%lu,%lu,%lu\n", modes[mode].name, (unsigned long)lo, (unsigned long)lo, (unsigned long)nlo);
     }
     out_end();
 }

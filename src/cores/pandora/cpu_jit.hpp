@@ -24,6 +24,7 @@ struct CpuJitCtx {
     uint8_t exit = 0;        // pedido para sair do bloco depois da instrucao atual
     uint8_t near_fp = 0;     // MXCSR do host no padrao (arredondamento ao mais proximo, sem FTZ/DAZ, excecoes mascaradas)
     uint8_t pad_[2] = {};
+    uint64_t now_tmp = 0;    // ciclo da falta de dados em curso (disputa com o RDP, dmiss)
 };
 
 class CpuJit {
@@ -75,6 +76,7 @@ private:
     EnterFn enter_ = nullptr;
     const uint8_t* epilogue_ = nullptr;  // eax = ciclos; restaura e volta
     const uint8_t* ret_ = nullptr;       // volta com os ciclos ja acumulados (r14d)
+    const uint8_t* thunk_icont_ = nullptr;       // CpuJitHelpers::icont (disputa da falta de instrucoes)
     const uint8_t* thunk_exec_ = nullptr;        // salto para CpuJitHelpers::exec (alcancavel por rel32)
     const uint8_t* thunk_exec_delay_ = nullptr;
     const uint8_t* thunk_exec_cop0_ = nullptr;

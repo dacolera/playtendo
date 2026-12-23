@@ -43,10 +43,49 @@ Modelo (`Cpu::dcache_access`, `Cpu::uncached_rdram` e os stubs do JIT):
 - Nas ROMs de teste, 120 imagens mudaram: 118 sao o mesmo quadro um campo
   antes ou depois (telas entrelacadas), as outras 2 mostram contadores de tempo e uma descompressao em andamento.
 
+## Disputa da RDRAM com o RDP
+
+O RDP guarda, por trecho de tempo, que trafego faz na RDRAM (so escrita:
+fill, copy, desenho sem Z; leitura e escrita: Z, leitura da imagem, cargas
+da TMEM) e em quais bancos de 1 MB (`RdpTiming::traffic`, `Rdp::traffic_add`).
+O core poe os trechos no relogio (`SysState::dp_seg_*`) e a CPU, enquanto o
+RDP desenha (`CpuState::rdp_busy_until`), pergunta o custo de cada acesso
+que vai a RDRAM (`PandoraCore::rdram_contention`). Ciclos a mais da CPU:
+
+| Acesso | Outro banco, fill | Outro banco, Z | Mesmo banco, fill | Mesmo banco, Z |
+|---|---|---|---|---|
+| leitura sem cache | 1 | 5 | 18 | 14 |
+| escrita sem cache | 13 | 13 | 28 | 21 |
+| falta de dados | 1 | 3 | 16 | 14 |
+| linha suja de volta | 8 | 10 | 24 | 17 |
+| falta de instrucoes | 12 | 11 | 27 | 23 |
+
+A falta de instrucoes no mesmo banco nao foi medida (a do outro banco mais
+a diferenca entre os bancos na falta de dados). A falta de dados desconta
+as linhas sujas da pilha que voltam no meio do teste.
+
+O RDP perde, por ciclo de disputa da CPU, 29/16 (fill) e 19/16 (Z) ciclos
+da CPU nas leituras, ajustado ao console:
+
+| Teste (ciclos do RCP) | Console | Pandora |
+|---|---|---|
+| Z sozinho | 838624 | 843098 |
+| Z com a CPU lendo no banco dele | 1066913 | 1075661 |
+| fill sozinho | 361536 | 372606 |
+| fill com a CPU lendo no banco dele | 630103 | 631784 |
+
+Nas escritas a perda ainda nao foi medida: fica 8/16. Os RDPTest CPU e RSP
+do PeterLemon, que escrevem texto sem cache no banco do fill e leem o
+DPC_STATUS parado no console, pedem menos de 17/16. O hwsuite agora mede o
+RDP com a CPU escrevendo e lendo nos dois bancos (linhas `rdp ... ucwrite`
+e `ucread b0`, com o numero de acessos da CPU na ultima coluna).
+
+Com isso todas as linhas de memoria do hwsuite ficam a menos de 4% do
+console. Custo no host: 3% a 4% nos jogos medidos.
+
 ## Falta
 
-- Disputa da RDRAM com o RDP: no console a CPU fica ate 50% mais lenta no
-  mesmo banco do RDP, e o RDP de 27% a 74% mais lento com a CPU acessando.
+- Perda do RDP nas escritas da CPU (proxima rodada do hwsuite).
 - Load-use: no console o lw custa 1 e a espera do uso seguinte 1; o modelo
   cobra 1 em toda leitura.
 - mfc0/mtc0, latencias da FPU (add.s, mul.s, mul.d), bal.
