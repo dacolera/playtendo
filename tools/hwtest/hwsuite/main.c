@@ -181,6 +181,8 @@ int main(void) {
     suite_io();
     status("replays...");
     suite_replay();
+    status("RDP: SYNC_FULL no meio do buffer...");
+    suite_rdp_last();
     status("FIM (execucao %d). pode desligar.", run_no);
     for (;;) {}
 }

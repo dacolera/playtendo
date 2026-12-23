@@ -13,6 +13,7 @@ na RAM, entre `@@PTHW <bateria>@@` e `@@END@@` (no emulador:
 | `rsp` | microbenchmarks do RSP (`rsp_bench.S`), medidos no proprio RSP pelo DPC_CLOCK |
 | `io` | periodo e linhas do VI em 320x240 e 640x480i, DMA e fila do AI, DMA do PI, SI e PIF |
 | `replay` | quadros de jogos capturados no Pandora: tempo, CRC da cor e do Z, imagens em `pthw_img_<quadro>_c.bin` e `_z.bin` |
+| `rdpsync` | roda por ultimo: lista com dois SYNC_FULL numa submissao so (o console para no primeiro e fica com status 0xC0, o que estraga os testes seguintes) |
 
 Os quadros de jogos nao vao para o repositorio: `pack.sh` monta
 `filesystem/rp/` a partir de capturas `pandora_run ROM --frames N+7 --pak
