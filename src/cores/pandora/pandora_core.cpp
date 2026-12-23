@@ -511,6 +511,14 @@ constexpr uint8_t kRdramPenalty[5][2][2] = {
 // PeterLemon (texto escrito sem cache no banco do fill) leem o DPC_STATUS
 // parado no console, o que pede menos de 17; fica 8 ate a medida do hwsuite.
 constexpr uint32_t kRdpLoss[2][2] = {{28, 18}, {8, 8}};
+// Faltas de cache e write-back atrasam o RDP mesmo quando a CPU quase nao
+// espera (outro banco): ciclos da CPU por acesso, em 1/16, pelo tipo
+// (Cpu::Rdram). hwsuite load2 no console, com o RDP do quadro do Fox Sports
+// e a CPU num outro banco, de 500 a 2000 ticks entre os acessos: falta de
+// leitura 8 a 10 ticks do COUNT (~18 ciclos), falta com a linha suja de volta
+// 10 a 14 (~26: 8 do write-back). A falta de instrucoes nao foi medida: a de
+// dados mais os 16 bytes a mais da linha (0,234 ciclo por byte, como na DMA).
+constexpr uint32_t kRdpLossFixed[5] = {0, 0, 18 * 16, 8 * 16, 22 * 16};
 } // namespace
 
 // Janela de disputa da CPU no ciclo `at` (Cpu::contention_at): entrega antes
@@ -539,7 +547,7 @@ void PandoraCore::rdram_window(uint64_t at) {
             for (uint32_t b = 0; b < 8; ++b) {
                 const uint32_t pen = kRdramPenalty[t][(sys_.dp_seg_banks[k] >> b) & 1][kind];
                 c.cont_pen[t * 8 + b] = uint8_t(pen);
-                c.cont_loss[t * 8 + b] = uint16_t(pen * kRdpLoss[write][kind]);
+                c.cont_loss[t * 8 + b] = uint16_t(kRdpLossFixed[t] ? kRdpLossFixed[t] : pen * kRdpLoss[write][kind]);
             }
         }
         c.cont_from = cpu_at(sys_.dp_seg_from[k]);
@@ -1324,6 +1332,11 @@ void PandoraCore::si_dma(bool to_pif) {
 // o RSP em dia) processa as linhas que ja terminaram.
 namespace {
 uint64_t sp_dma_row_cost(uint32_t len) { return (uint64_t((len & 0xFF8) + 8) * 20 + 36) / 37; }
+// Atraso do RDP por linha de DMA do SP (meios ciclos): o RDP perde 0,234
+// ciclo da CPU por byte, em qualquer banco, sem custo fixo (hwsuite load2 no
+// console: 256 B, 1 KB e 4 KB custam 30, 118 e 480 ticks do COUNT, iguais
+// com pausas de 0 a 8000 ticks entre as DMAs). E 87% da duracao da linha.
+uint64_t sp_dma_rdp_stall(uint32_t len) { return uint64_t((len & 0xFF8) + 8) * 15 / 32; }
 } // namespace
 
 void PandoraCore::sp_dma(bool to_sp, uint32_t reg) {
@@ -1343,6 +1356,7 @@ void PandoraCore::sp_dma_start(uint64_t t) {
     sp_.cur_dram = sp_.p_dram;
     sp_.len = sp_.p_len & ~7u;
     sys_.sp_dma_at = t + sp_dma_row_cost(sp_.len);
+    dp_delay(t, sp_dma_rdp_stall(sp_.len));
 }
 
 // Copia a linha em curso e avanca os enderecos.
@@ -1382,6 +1396,7 @@ void PandoraCore::sp_dma_advance(uint64_t t) {
             sp_.len = (sp_.len & ~0xFF000u) | ((count - 1) << 12);
             sp_.cur_dram = (sp_.cur_dram + (sp_.len >> 20)) & 0xFFFFF8;
             sys_.sp_dma_at = at + sp_dma_row_cost(sp_.len);
+            dp_delay(at, sp_dma_rdp_stall(sp_.len));
             continue;
         }
         sp_.len = (sp_.len & 0xFFF00000) | 0xFF8;  // contador esgotado: len = -8, count = 0
