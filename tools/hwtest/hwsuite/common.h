@@ -57,6 +57,7 @@ extern uint32_t bank_base, addr_c, addr_zs, addr_zo, addr_tex;
 void suite_rdp(void);
 void suite_replay(void);
 void suite_load(void);
+void suite_load2(void);
 void suite_mem(void);
 void suite_cpu(void);
 void suite_rsp(void);

@@ -99,9 +99,42 @@ static void tmem_clear(void) {
 // enquanto o RDP desenha.
 static int load_kind;
 static uint32_t load_pos;
+// Suite load2: tamanho da DMA do SP, pausa entre operacoes (ciclos do COUNT)
+// e quantas operacoes a carga fez.
+static uint32_t load_len = 0xFFF, load_gap, load_ops, load_next;
 static uint32_t load_buf[8192] __attribute__((aligned(16)));
 #define SPR(n) REG32(0xA4040000 + 4 * (n))
 static inline void load_step(void) {
+    if (load_kind >= 10) {  // load2: uma operacao, depois a pausa
+        const uint32_t now = C0_COUNT();
+        if ((int32_t)(now - load_next) < 0) return;
+        switch (load_kind) {
+        case 10:  // DMA do SP de load_len + 1 bytes
+            if (SPR(4) & 0xC) return;
+            SPR(0) = 0;
+            SPR(1) = (ci_addr & 0x3FF000) + ((load_ops * 0x1000) & 0x3000);
+            SPR(2) = load_len;
+            break;
+        case 11: {  // CPU: falta de leitura (linha limpa)
+            const volatile uint32_t *b = load_buf;
+            (void)b[(load_ops * 4) & 8191];
+            break;
+        }
+        case 12: {  // CPU: escrita numa linha nova (falta + write-back da suja)
+            volatile uint32_t *b = load_buf;
+            b[(load_ops * 4) & 8191] = load_ops;
+            break;
+        }
+        case 13: {  // CPU sem cache
+            const volatile uint32_t *u = UNCACHED(ci_addr & 0x3FF000);
+            (void)u[(load_ops * 2) & 0x3FF];
+            break;
+        }
+        }
+        ++load_ops;
+        load_next = C0_COUNT() + load_gap;
+        return;
+    }
     switch (load_kind) {
     case 1:  // DMA do SP (RDRAM -> DMEM, 4 KB) no banco da imagem de cor
     case 2:  // ... num outro banco
@@ -406,6 +439,48 @@ void suite_load(void) {
                 }
                 out_printf("%s,%s,%d,%lu,%lu,%d,%s\n", frames[f], kinds[k], r, (unsigned long)m.pipe, (unsigned long)m.cpu, m.ok, err ? err : "");
                 log_step("carga %s %s %d: %s", frames[f], kinds[k], r, err ? err : "ok");
+                if (err) break;
+            }
+            out_flush();
+        }
+    }
+    out_end();
+}
+
+// Lei da disputa: o quadro do Fox Sports sob cada carga em ritmos diferentes.
+// Conta as operacoes para tirar o custo de cada uma no RDP.
+void suite_load2(void) {
+    static const struct { int kind; uint32_t len; const char *name; } K[] = {
+        {10, 0xFF, "spdma256"}, {10, 0x3FF, "spdma1k"}, {10, 0xFFF, "spdma4k"},
+        {11, 0, "cpu_rdmiss"}, {12, 0, "cpu_wrmiss"}, {13, 0, "cpu_uncached"}};
+    static const uint32_t gaps[] = {0, 500, 2000, 8000};  // ticks do COUNT (2 ciclos da CPU)
+    const char *frame = "FoxSportsCollegeHoops99";
+    out_begin("load2");
+    out_printf("load,gap,rep,pipe,cpu,ops,ok,err\n");
+    for (int r = 0; r < 2; ++r) {
+        const char *err = rdp_idle() ? load(frame) : "RDP nao parou";
+        meas_t m = err ? (meas_t){0} : run();
+        out_printf("none,0,%d,%lu,%lu,0,%d,%s\n", r, (unsigned long)m.pipe, (unsigned long)m.cpu, m.ok, err ? err : "");
+    }
+    for (unsigned k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        for (unsigned g = 0; g < sizeof gaps / sizeof gaps[0]; ++g) {
+            status("carga2 %s pausa %lu", K[k].name, (unsigned long)gaps[g]);
+            for (int r = 0; r < 2; ++r) {
+                const char *err = rdp_idle() ? load(frame) : "RDP nao parou";
+                meas_t m = {0};
+                if (!err) {
+                    load_kind = K[k].kind;
+                    load_len = K[k].len;
+                    load_gap = gaps[g];
+                    load_ops = 0;
+                    load_next = C0_COUNT();
+                    m = run();
+                    load_kind = 0;
+                    while (SPR(4) & 0xC) {}
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%lu,%d,%lu,%lu,%lu,%d,%s\n", K[k].name, (unsigned long)gaps[g], r, (unsigned long)m.pipe, (unsigned long)m.cpu,
+                           (unsigned long)load_ops, m.ok, err ? err : "");
                 if (err) break;
             }
             out_flush();

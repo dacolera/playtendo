@@ -161,6 +161,7 @@ int main(void) {
     out_end();
 #if __has_include("only_load.h")
     status("so os replays sob carga");
+    suite_load2();
     suite_load();
     status("FIM (execucao %d). pode desligar.", run_no);
     for (;;) {}
