@@ -34,6 +34,7 @@ private:
     void draw_traffic();
     uint32_t sc_xh_ = 0, sc_yh_ = 0, sc_xl_ = 0, sc_yl_ = 0;
     double frac_ = 0;  // fracao de ciclo que sobra entre comandos
+    uint32_t fill_page_ = ~0u;  // pagina de 2 KB da RDRAM da ultima linha do fill
     // Custo de uma linha de px pixels no modo atual (spans de 1 e 2 ciclos,
     // fill e copy).
     double line(double px, bool rect) const;
