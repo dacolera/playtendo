@@ -58,6 +58,7 @@ void suite_rdp(void);
 void suite_replay(void);
 void suite_load(void);
 void suite_load2(void);
+void suite_rsp_xbus(void);
 void suite_mem(void);
 void suite_cpu(void);
 void suite_rsp(void);
