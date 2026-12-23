@@ -159,6 +159,30 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch4.h") || __has_include("only_batch4b.h")
+    // Ordem segura: sinteticos primeiro, replicas e video depois. O 4b e o
+    // mesmo conjunto sem arquivos, para carregar depois do IPL3 de um jogo.
+#if __has_include("only_batch4b.h")
+    out_begin("variant");
+    out_printf("boot\nretail\n");
+    out_end();
+#endif
+    status("lote 4: zclean, syncn, loadgeo");
+    rdp_reset();
+    suite_zclean();
+    rdp_reset();
+    suite_syncn();
+    rdp_reset();
+    suite_load_geo();
+#if __has_include("only_batch4.h")
+    rdp_reset();
+    suite_replay();
+    rdp_reset();
+    suite_env2();
+#endif
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch3.h")
     status("lote 3: ring, env, zclean, syncn");
     suite_ring();
