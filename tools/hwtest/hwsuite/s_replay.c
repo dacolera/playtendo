@@ -534,3 +534,63 @@ void suite_rsp_xbus(void) {
     }
     out_end();
 }
+
+// O RSP perde ritmo com o RDP desenhando? Conta as voltas de cada modo de
+// rsp_rate.S (so registradores, lqv da DMEM, DMA de 1 KB lendo ou escrevendo
+// a RDRAM) com o RDP parado por 1 s, desenhando da RDRAM ou da DMEM (XBUS).
+DEFINE_RSP_UCODE(rsp_rate);
+static uint8_t rate_buf[1024] __attribute__((aligned(16)));
+void suite_rsp_rate(void) {
+    static const char *frames[] = {"FoxSportsCollegeHoops99", "DonkeyKong64USAzip"};
+    static const char *modes[] = {"alu", "lqv", "dmard", "dmawr"};
+    static const char *rdps[] = {"idle", "rdram", "xbus"};
+    rsp_init();
+    data_cache_hit_writeback_invalidate(rate_buf, sizeof rate_buf);
+    out_begin("rsprate");
+    out_printf("name,rsp,rdp,rep,count,cpu,pipe,ok,err\n");
+    for (unsigned f = 0; f < sizeof frames / sizeof frames[0]; ++f) {
+        for (int md = 0; md < 4; ++md) {
+            for (int rd = 0; rd < 3; ++rd) {
+                status("rsprate %s %s %s", frames[f], modes[md], rdps[rd]);
+                for (int r = 0; r < 2; ++r) {
+                    const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                    meas_t m = {0};
+                    uint32_t cnt = 0;
+                    if (!err) {
+                        HW_SP_STATUS = 0x2;
+                        while (!(HW_SP_STATUS & 0x1)) {}
+                        rsp_load(&rsp_rate);
+                        REG32(0xA4000FF0) = 0;
+                        REG32(0xA4000FF8) = PhysicalAddr(rate_buf);
+                        HW_SP_PC = (uint32_t)md * 8;
+                        XHALF = 0x400u;
+                        if (rd == 0) {
+                            disable_interrupts();
+                            HW_SP_STATUS = 0x1 | 0x4;
+                            const uint32_t c0 = C0_COUNT();
+                            while (C0_COUNT() - c0 < 1000000) {}
+                            HW_SP_STATUS = 0x2;
+                            m.cpu = C0_COUNT() - c0;
+                            m.ok = 1;
+                            enable_interrupts();
+                        } else {
+                            HW_SP_STATUS = 0x1 | 0x4;
+                            m = rd == 1 ? run() : run_xbus();
+                            HW_SP_STATUS = 0x2;
+                        }
+                        XHALF = 0x800u;
+                        while (!(HW_SP_STATUS & 0x1)) {}
+                        while (HW_SP_STATUS & 0xC) {}
+                        cnt = REG32(0xA4000FF0);
+                        if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                    }
+                    out_printf("%s,%s,%s,%d,%lu,%lu,%lu,%d,%s\n", frames[f], modes[md], rdps[rd], r, (unsigned long)cnt,
+                               (unsigned long)m.cpu, (unsigned long)m.pipe, m.ok, err ? err : "");
+                    if (err) break;
+                }
+                out_flush();
+            }
+        }
+    }
+    out_end();
+}
