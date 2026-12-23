@@ -92,7 +92,7 @@ public:
     void load_hidden(const uint8_t* src) {
         for (size_t i = 0; i < hidden_.size(); ++i) hidden_[i] = (src[i >> 2] >> ((i & 3) * 2)) & 3;
     }
-    void power_on() { sync(); s = RdpState{}; refresh_pre(); timing_.reset(); t_cost_ = 0; t_syncs_.clear(); }
+    void power_on() { sync(); s = RdpState{}; refresh_pre(); timing_.reset(); t_cost_ = 0; t_syncs_.clear(); t_segs_.clear(); }
     // Escrita de DP_START/DP_END; devolve true se um SYNC_FULL pediu interrupcao.
     void write_start(DpRegs& r, uint32_t v);
     bool write_end(DpRegs& r, uint32_t v);
@@ -131,11 +131,19 @@ public:
     // Tempo do hardware dos comandos lidos desde a ultima chamada (RdpTiming):
     // devolve os ciclos do RDP de todos e passa o fim de cada SYNC_FULL, em
     // ciclos desde o comeco do lote. O vetor e trocado (sem copia).
-    uint64_t take_timing(std::vector<uint64_t>& syncs) {
+    // segs: trechos com o mesmo trafego na RDRAM (RdpTiming::traffic), pelo
+    // fim de cada um nos mesmos ciclos; trechos curtos se juntam ao anterior.
+    struct TrafficSeg {
+        uint64_t end;
+        uint8_t kind, banks;
+    };
+    uint64_t take_timing(std::vector<uint64_t>& syncs, std::vector<TrafficSeg>& segs) {
         const uint64_t c = t_cost_;
         t_cost_ = 0;
         syncs.clear();
         syncs.swap(t_syncs_);
+        segs.clear();
+        segs.swap(t_segs_);
         return c;
     }
     ~Rdp();
@@ -253,6 +261,8 @@ private:
     RdpTiming timing_;  // na thread principal, na ordem dos comandos lidos
     uint64_t t_cost_ = 0;
     std::vector<uint64_t> t_syncs_;
+    std::vector<TrafficSeg> t_segs_;
+    void traffic_add(uint8_t kind, uint8_t banks);
     struct Pre {  // estado que a thread principal acompanha para as marcas
         uint32_t ti_size = 0, ti_width = 1, ti_addr = 0;
         uint32_t ci_size = 0, ci_width = 1, ci_addr = 0, zi_addr = 0;

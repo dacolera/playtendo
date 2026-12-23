@@ -177,6 +177,7 @@ bool Rdp::write_end(DpRegs& r, uint32_t v) {
             // desde o comeco do lote (take_timing).
             t_cost_ += timing_.cost(s.cmd, op);
             if (op == 0x29) t_syncs_.push_back(t_cost_);
+            traffic_add(timing_.traffic(), timing_.banks());
             if (async) {
                 ++cmd_seq_;
                 pre_command(s.cmd, op);
@@ -2721,6 +2722,25 @@ void Rdp::set_threads(unsigned helpers) {
     threads_ = helpers;
     pool_.reset();
     if (helpers) pool_ = std::make_unique<WorkerPool>(helpers);
+}
+
+// Trechos de trafego do RDP (take_timing). Comando sem trafego (estado,
+// sincronismo) estica o trecho anterior; trecho com menos de kMinSeg ciclos
+// se junta ao seguinte (uniao dos bancos, o trafego mais pesado), para a fila
+// do core continuar curta.
+void Rdp::traffic_add(uint8_t kind, uint8_t banks) {
+    constexpr uint64_t kMinSeg = 1000;
+    if (!t_segs_.empty()) {
+        TrafficSeg& b = t_segs_.back();
+        const uint64_t from = t_segs_.size() >= 2 ? t_segs_[t_segs_.size() - 2].end : 0;
+        if (kind == 0 || (b.kind == kind && b.banks == banks) || b.end - from < kMinSeg) {
+            b.end = t_cost_;
+            if (kind > b.kind) b.kind = kind;
+            b.banks |= banks;
+            return;
+        }
+    }
+    t_segs_.push_back({t_cost_, kind, banks});
 }
 
 } // namespace playtendo::pandora

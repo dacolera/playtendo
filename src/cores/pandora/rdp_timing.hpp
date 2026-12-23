@@ -20,10 +20,18 @@ public:
     uint32_t cost(const uint64_t* w, uint32_t op);
     // Atraso do RDP parado ate o primeiro comando de uma lista.
     static constexpr uint32_t kStartLatency = 54;
+    // Trafego na RDRAM do ultimo comando, para a disputa com a CPU: 0 nenhum,
+    // 1 so escrita (fill, copy, desenho sem Z nem leitura da imagem), 2
+    // leitura e escrita (Z, leitura da imagem, cargas da TMEM); mask = bancos
+    // de 1 MB tocados (bit n = banco n).
+    uint8_t traffic() const { return traffic_; }
+    uint8_t banks() const { return banks_; }
 
 private:
     uint64_t other_modes_ = 0;
-    uint32_t ci_size_ = 0, ci_width_ = 1, ci_addr_ = 0, zi_addr_ = 0, ti_size_ = 0, ti_width_ = 1;
+    uint32_t ci_size_ = 0, ci_width_ = 1, ci_addr_ = 0, zi_addr_ = 0, ti_size_ = 0, ti_width_ = 1, ti_addr_ = 0;
+    uint8_t traffic_ = 0, banks_ = 0;
+    void draw_traffic();
     uint32_t sc_xh_ = 0, sc_yh_ = 0, sc_xl_ = 0, sc_yl_ = 0;
     double frac_ = 0;  // fracao de ciclo que sobra entre comandos
     // Custo de uma linha de px pixels no modo atual (spans de 1 e 2 ciclos,

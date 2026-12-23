@@ -20,6 +20,10 @@ public:
     virtual void phys_write(uint32_t paddr, uint64_t value, int size) = 0;
     // Linha de interrupcao externa do RCP (MI): vai para IP2.
     virtual bool rcp_irq() const = 0;
+    // Ciclos a mais de um acesso da CPU a RDRAM com o RDP desenhando (tipo
+    // em Cpu::Rdram), no ciclo `at` da CPU. So chamado antes de
+    // CpuState::rdp_busy_until.
+    virtual uint32_t rdram_contention(uint32_t, uint32_t, uint64_t) { return 0; }
 };
 
 struct TlbEntry {
@@ -43,6 +47,7 @@ struct CpuState {
     uint64_t latch = 0;            // ultimo valor escrito em qualquer registro do COP0
     uint64_t cycles = 0;           // ciclos da CPU desde que ligou
     uint64_t wb_free = 0;          // ciclo em que o buffer de escrita sem cache esvazia
+    uint64_t rdp_busy_until = 0;   // ate quando o RDP desenha (ciclo da CPU; o core atualiza)
     uint32_t index = 0, random = 31, page_mask = 0, wired = 0;
     uint32_t count = 0, compare = 0, status = 0, cause = 0;
     uint32_t config = 0, ll_addr = 0, watch_lo = 0, watch_hi = 0;
@@ -236,7 +241,17 @@ private:
     // Ciclos do bloco nativo antes desta instrucao, quando ela vem do JIT
     // (CpuJitHelpers); 0 no passo a passo. Agora = s.cycles + time_base_ + extra_.
     uint32_t time_base_ = 0;
-    void uncached_rdram(bool write);
+    void uncached_rdram(bool write, uint32_t paddr);
+public:
+    // Tipos de acesso a RDRAM para CpuBus::rdram_contention.
+    enum Rdram : uint32_t { kUncachedRead, kUncachedWrite, kDlineFill, kDlineWriteback, kIlineFill };
+private:
+    // Disputa com o RDP no ciclo atual (0 com o RDP parado).
+    uint32_t contention(uint32_t paddr, uint32_t type) {
+        const uint64_t now = s.cycles + time_base_ + extra_;
+        return now < s.rdp_busy_until ? bus_.rdram_contention(paddr, type, now) : 0;
+    }
+    uint32_t dline_paddr(uint32_t idx) const { return (s.dtag[idx] & ~0xFFFu) | ((idx << 4) & 0xFF0); }
     std::FILE* trace_ = nullptr;
     uint64_t trace_from_ = 0, trace_count_ = 0;
     uint8_t rdp_ld_[kRdpMarks] = {};

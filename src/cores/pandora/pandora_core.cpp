@@ -283,6 +283,8 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         const uint32_t budget = cycles_to_event(limit);
         batch_base_ = cpu_.s.cycles;
         batch_synced_ = 0;
+        cpu_off_ = int64_t(sys_.now) - int64_t(cpu_.s.cycles);
+        cpu_rdp_window();
         in_batch_ = true;
         const uint32_t used = cpu_.run(budget);
         in_batch_ = false;
@@ -429,7 +431,7 @@ void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
 // aconteceu, mas no hardware o RDP leva o tempo de RdpTiming, depois do que
 // ja tinha na fila. Cada SYNC_FULL interrompe quando o desenho chega nele.
 void PandoraCore::dp_submit(uint64_t at) {
-    const uint64_t cost = rdp_.take_timing(dp_syncs_);
+    const uint64_t cost = rdp_.take_timing(dp_syncs_, dp_segs_);
     if (!cost) return;
     uint64_t begin = std::max(at, sys_.dp_until);
     if (begin > sys_.dp_until) {  // estava parado: fecha o trecho ocupado anterior
@@ -439,12 +441,107 @@ void PandoraCore::dp_submit(uint64_t at) {
     }
     sys_.dp_until = begin + cost * 3;
     sys_.dp_list_begin = begin;
+    // Trechos de trafego: tira os que ja passaram e poe os novos (fila cheia:
+    // o novo se junta ao ultimo).
+    uint32_t keep = 0;
+    for (uint32_t k = 0; k < sys_.dp_seg_n; ++k) {
+        if (sys_.dp_seg_to[k] <= at) continue;
+        sys_.dp_seg_from[keep] = sys_.dp_seg_from[k];
+        sys_.dp_seg_to[keep] = sys_.dp_seg_to[k];
+        sys_.dp_seg_kind[keep] = sys_.dp_seg_kind[k];
+        sys_.dp_seg_banks[keep] = sys_.dp_seg_banks[k];
+        ++keep;
+    }
+    sys_.dp_seg_n = keep;
+    uint64_t prev = 0;
+    for (const Rdp::TrafficSeg& g : dp_segs_) {
+        const uint64_t from = begin + prev * 3, to = begin + g.end * 3;
+        prev = g.end;
+        if (!g.kind || to <= from) continue;
+        uint32_t& n = sys_.dp_seg_n;
+        if (n == SysState::kDpSegs) {
+            sys_.dp_seg_to[n - 1] = to;
+            sys_.dp_seg_kind[n - 1] = std::max(sys_.dp_seg_kind[n - 1], g.kind);
+            sys_.dp_seg_banks[n - 1] |= g.banks;
+            continue;
+        }
+        sys_.dp_seg_from[n] = from;
+        sys_.dp_seg_to[n] = to;
+        sys_.dp_seg_kind[n] = g.kind;
+        sys_.dp_seg_banks[n] = g.banks;
+        ++n;
+    }
+    cpu_rdp_window();
     for (const uint64_t c : dp_syncs_) {
         const uint64_t t = (begin + c * 3 + 1) / 2;  // ciclo da CPU
         uint64_t* slot = std::find(sys_.dp_irq, sys_.dp_irq + 4, ~0ull);
         if (slot == sys_.dp_irq + 4) slot = sys_.dp_irq + 3;  // fila cheia: as duas ultimas viram uma
         *slot = t;
     }
+}
+
+// Disputa da RDRAM entre a CPU e o RDP, medida no console com
+// tools/hwtest/hwsuite (docs/pandora_cpu_timing.md). Ciclos a mais da CPU
+// por acesso, pelo tipo (Cpu::Rdram), banco de 1 MB (outro, o mesmo que o
+// RDP usa) e trafego do RDP (so escrita: fill; leitura e escrita: Z). A
+// falta de instrucoes no mesmo banco nao foi medida: a do outro banco mais
+// a diferenca entre os bancos na falta de dados.
+namespace {
+constexpr uint8_t kRdramPenalty[5][2][2] = {
+    {{1, 5}, {18, 14}},    // leitura sem cache
+    {{13, 13}, {28, 21}},  // escrita sem cache (o buffer de escrita demora mais)
+    {{1, 3}, {16, 14}},    // falta de dados
+    {{8, 10}, {24, 17}},   // linha suja de volta
+    {{12, 11}, {27, 23}},  // falta de instrucoes
+};
+// O RDP perde, por ciclo de disputa da CPU, kRdpLoss / 16 ciclos da CPU
+// [leitura, escrita][fill, Z]. Leitura ajustada para a CPU lendo sem cache
+// no banco do RDP o tempo todo: Z 838624 -> 1066913 ciclos do RCP, fill
+// 361536 -> 630103. Escrita ainda sem medida: os RDPTest CPU e RSP do
+// PeterLemon (texto escrito sem cache no banco do fill) leem o DPC_STATUS
+// parado no console, o que pede menos de 17; fica 8 ate a medida do hwsuite.
+constexpr uint32_t kRdpLoss[2][2] = {{29, 19}, {8, 8}};
+} // namespace
+
+uint32_t PandoraCore::rdram_contention(uint32_t paddr, uint32_t type, uint64_t at) {
+    const uint64_t h = 2 * uint64_t(int64_t(at) + cpu_off_);
+    // Comeca pelo trecho da ultima consulta: o tempo so anda para frente.
+    const uint32_t n = sys_.dp_seg_n;
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint32_t k = (seg_hint_ + j) % n;
+        if (h < sys_.dp_seg_from[k] || h >= sys_.dp_seg_to[k]) continue;
+        seg_hint_ = k;
+        const uint32_t kind = sys_.dp_seg_kind[k] - 1u;
+        const uint32_t same = (sys_.dp_seg_banks[k] >> ((paddr >> 20) & 7)) & 1;
+        const uint32_t pen = kRdramPenalty[type][same][kind];
+        const bool write = type == Cpu::kUncachedWrite || type == Cpu::kDlineWriteback;
+        const uint64_t loss = uint64_t(pen) * kRdpLoss[write][kind] / 16;
+        if (loss) dp_delay(h, 2 * loss);
+        return pen;
+    }
+    return 0;
+}
+
+// O RDP atrasa d meios ciclos a partir de h: o que ainda vem depois anda.
+void PandoraCore::dp_delay(uint64_t h, uint64_t d) {
+    if (sys_.dp_until <= h) return;
+    sys_.dp_until += d;
+    if (sys_.dp_list_begin > h) sys_.dp_list_begin += d;
+    for (uint64_t& t : sys_.dp_irq)
+        if (t != ~0ull && 2 * t > h) t += d / 2;
+    for (uint32_t k = 0; k < sys_.dp_seg_n; ++k) {
+        if (sys_.dp_seg_to[k] > h) sys_.dp_seg_to[k] += d;
+        if (sys_.dp_seg_from[k] > h) sys_.dp_seg_from[k] += d;
+    }
+    cpu_rdp_window();
+}
+
+// Ate quando o RDP desenha, no relogio da CPU (0: parado).
+void PandoraCore::cpu_rdp_window() {
+    const uint64_t now2 = 2 * sys_.now;
+    uint64_t end = 0;
+    for (uint32_t k = 0; k < sys_.dp_seg_n; ++k) end = std::max(end, sys_.dp_seg_to[k]);
+    cpu_.s.rdp_busy_until = end > now2 ? uint64_t(int64_t((end + 1) / 2) - cpu_off_) : 0;
 }
 
 uint64_t PandoraCore::dp_busy_total(uint64_t at) const {
