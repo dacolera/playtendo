@@ -129,6 +129,67 @@ static meas_t run(void) {
     return m;
 }
 
+static uint32_t words_of(uint64_t w) {
+    const uint32_t op = (uint32_t)(w >> 56) & 0x3F;
+    if (op >= 0x08 && op <= 0x0F) return 4 + ((op & 4) ? 8 : 0) + ((op & 2) ? 8 : 0) + ((op & 1) ? 2 : 0);
+    return (op == 0x24 || op == 0x25) ? 2 : 1;
+}
+
+// A mesma lista lida pelo RDP da DMEM (XBUS), como nos jogos em que o RSP
+// entrega os comandos por um buffer na DMEM (Fox Sports College Hoops '99).
+// A CPU copia trechos de comandos inteiros para as duas metades da DMEM e
+// encadeia: antes de reescrever uma metade espera o START pendente sair (o
+// RDP ja passou para a outra). Cada SYNC_FULL fecha uma submissao.
+#define XHALF 0x800u
+static meas_t run_xbus(void) {
+    tmem_clear();
+    meas_t m = {0};
+    const volatile uint64_t *w = UNCACHED(cmd_at);
+    volatile uint32_t *dmem = (volatile uint32_t *)0xA4000000;
+    disable_interrupts();
+    HW_MI_MODE = 0x800;
+    DPC[3] = 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;  // XBUS e contadores zerados
+    const uint32_t c0 = C0_COUNT();
+    uint32_t t = 0, from = 0, half = 0;
+    for (uint32_t k = 0; k < nsync && !t; ++k) {
+        const uint32_t to = cut[k];
+        uint32_t i = from;
+        while (i < to && !t) {
+            uint32_t n = 0;
+            while (i + n < to && n + words_of(w[i + n]) <= XHALF / 8) n += words_of(w[i + n]);
+            while (DPC[3] & 0x400)
+                if (C0_COUNT() - c0 > 46875000) { t = ~0u; break; }
+            const uint32_t base = half * XHALF;
+            for (uint32_t q = 0; q < n; ++q) {
+                const uint64_t v = w[i + q];
+                dmem[(base >> 2) + q * 2] = (uint32_t)(v >> 32);
+                dmem[(base >> 2) + q * 2 + 1] = (uint32_t)v;
+            }
+            DPC[0] = base;
+            DPC[1] = base + n * 8;
+            i += n;
+            half ^= 1;
+        }
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 46875000) {
+                t = ~0u;
+                break;
+            }
+        HW_MI_MODE = 0x800;
+        from = to;
+    }
+    m.cpu = C0_COUNT() - c0;
+    m.clock = DPC[4] & 0xFFFFFF;
+    m.cmd = DPC[5] & 0xFFFFFF;
+    m.pipe = DPC[6] & 0xFFFFFF;
+    m.tmem = DPC[7] & 0xFFFFFF;
+    m.ok = t == 0;
+    DPC[3] = 0x1;  // XBUS desligado
+    HW_MI_MODE = 0x800;
+    enable_interrupts();
+    return m;
+}
+
 static uint32_t crc32_of(uint32_t addr, uint32_t len) {
     uint32_t c = 0xFFFFFFFF;
     const volatile uint8_t *p = UNCACHED(addr);
@@ -247,6 +308,26 @@ void suite_replay(void) {
                        (unsigned long)zi_addr, r, (unsigned long)m[r].pipe, (unsigned long)m[r].cmd, (unsigned long)m[r].tmem,
                        (unsigned long)m[r].clock, (unsigned long)m[r].cpu, m[r].ok, (unsigned long)crc_c, (unsigned long)crc_z,
                        err ? err : "");
+        // A mesma lista pela DMEM (XBUS): mesmo formato, nome com @xbus.
+        if (!err) {
+            meas_t mx[REPS] = {0};
+            const char *xerr = NULL;
+            for (int r = 0; r < REPS && !xerr; ++r) {
+                if (!rdp_idle()) { xerr = "RDP nao parou"; break; }
+                xerr = load(name);
+                if (xerr) break;
+                log_step("%s rep %d: xbus", name, r);
+                mx[r] = run_xbus();
+                log_step("%s rep %d: xbus ok=%d cpu=%lu status=%08lX", name, r, mx[r].ok, (unsigned long)mx[r].cpu, (unsigned long)DPC[3]);
+                if (!mx[r].ok) xerr = "xbus sem SYNC_FULL em 1 s";
+            }
+            const uint32_t xc = xerr ? 0 : crc32_of(ci_addr, clen), xz = xerr ? 0 : crc32_of(zi_addr, zlen);
+            for (int r = 0; r < REPS; ++r)
+                out_printf("%s@xbus,%lu,%lu,%lu,%06lX,%lu,%lu,%06lX,%d,%lu,%lu,%lu,%lu,%lu,%d,%08lX,%08lX,%s\n", name, (unsigned long)nlists,
+                           (unsigned long)total, (unsigned long)nsync, (unsigned long)ci_addr, (unsigned long)ci_size, (unsigned long)ci_width,
+                           (unsigned long)zi_addr, r, (unsigned long)mx[r].pipe, (unsigned long)mx[r].cmd, (unsigned long)mx[r].tmem,
+                           (unsigned long)mx[r].clock, (unsigned long)mx[r].cpu, mx[r].ok, (unsigned long)xc, (unsigned long)xz, xerr ? xerr : "");
+        }
         out_flush();
         log_step("%s: fim %s", name, err ? err : "ok");
         if (stop) break;
