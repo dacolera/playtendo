@@ -283,13 +283,16 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         const uint32_t budget = cycles_to_event(limit);
         batch_base_ = cpu_.s.cycles;
         batch_synced_ = 0;
-        cpu_off_ = int64_t(sys_.now) - int64_t(cpu_.s.cycles);
-        cpu_rdp_window();
+        const int64_t off = int64_t(sys_.now) - int64_t(cpu_.s.cycles);
+        const bool moved = off != cpu_off_;
+        cpu_off_ = off;
+        cpu_rdp_window(moved);
         in_batch_ = true;
         const uint32_t used = cpu_.run(budget);
         in_batch_ = false;
         const uint32_t c = used - batch_synced_;
         sys_.now += c;
+        rdp_loss_apply(2 * sys_.now);
         // O RSP fica para tras e alcanca a CPU em lotes: quando a janela enche
         // ou antes de a CPU tocar em algo que ele enxerga (ver phys_read/phys_write).
         sys_.rsp_debt += int32_t(c * 2);
@@ -430,9 +433,15 @@ void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
 // Comandos lidos agora (at, em meios ciclos da CPU): o desenho emulado ja
 // aconteceu, mas no hardware o RDP leva o tempo de RdpTiming, depois do que
 // ja tinha na fila. Cada SYNC_FULL interrompe quando o desenho chega nele.
-void PandoraCore::dp_submit(uint64_t at) {
+// new_list: um DPC_START estava pendente (START_VALID). So ele fica pendente
+// ate a lista anterior acabar; um DPC_END que so estende a lista atual (o
+// anel de comandos dos microcodigos com FIFO) nao liga START_VALID.
+void PandoraCore::dp_submit(uint64_t at, bool new_list) {
     const uint64_t cost = rdp_.take_timing(dp_syncs_, dp_segs_);
-    if (!cost) return;
+    if (!cost) {
+        if (new_list) sys_.dp_list_begin = std::max(at, sys_.dp_until);
+        return;
+    }
     uint64_t begin = std::max(at, sys_.dp_until);
     if (begin > sys_.dp_until) {  // estava parado: fecha o trecho ocupado anterior
         sys_.dp_acc += sys_.dp_until - sys_.dp_from;
@@ -440,7 +449,7 @@ void PandoraCore::dp_submit(uint64_t at) {
         begin += RdpTiming::kStartLatency * 3;  // e demora a comecar a lista
     }
     sys_.dp_until = begin + cost * 3;
-    sys_.dp_list_begin = begin;
+    if (new_list) sys_.dp_list_begin = begin;
     // Trechos de trafego: tira os que ja passaram e poe os novos (fila cheia:
     // o novo se junta ao ultimo).
     uint32_t keep = 0;
@@ -471,7 +480,7 @@ void PandoraCore::dp_submit(uint64_t at) {
         sys_.dp_seg_banks[n] = g.banks;
         ++n;
     }
-    cpu_rdp_window();
+    cpu_rdp_window(true);
     for (const uint64_t c : dp_syncs_) {
         const uint64_t t = (begin + c * 3 + 1) / 2;  // ciclo da CPU
         uint64_t* slot = std::find(sys_.dp_irq, sys_.dp_irq + 4, ~0ull);
@@ -500,26 +509,51 @@ constexpr uint8_t kRdramPenalty[5][2][2] = {
 // 361536 -> 630103. Escrita ainda sem medida: os RDPTest CPU e RSP do
 // PeterLemon (texto escrito sem cache no banco do fill) leem o DPC_STATUS
 // parado no console, o que pede menos de 17; fica 8 ate a medida do hwsuite.
-constexpr uint32_t kRdpLoss[2][2] = {{29, 19}, {8, 8}};
+constexpr uint32_t kRdpLoss[2][2] = {{28, 18}, {8, 8}};
 } // namespace
 
-uint32_t PandoraCore::rdram_contention(uint32_t paddr, uint32_t type, uint64_t at) {
+// Janela de disputa da CPU no ciclo `at` (Cpu::contention_at): entrega antes
+// a perda do RDP que a CPU acumulou e monta os custos do trecho que cobre
+// `at`; entre trechos, uma janela sem custo ate o proximo.
+void PandoraCore::rdram_window(uint64_t at) {
     const uint64_t h = 2 * uint64_t(int64_t(at) + cpu_off_);
-    // Comeca pelo trecho da ultima consulta: o tempo so anda para frente.
+    rdp_loss_apply(h);
+    CpuState& c = cpu_.s;
+    auto cpu_at = [&](uint64_t half) { return uint64_t(int64_t((half + 1) / 2) - cpu_off_); };
+    uint64_t next = sys_.dp_until;
     const uint32_t n = sys_.dp_seg_n;
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t k = (seg_hint_ + j) % n;
-        if (h < sys_.dp_seg_from[k] || h >= sys_.dp_seg_to[k]) continue;
+        if (h >= sys_.dp_seg_to[k]) continue;
+        if (h < sys_.dp_seg_from[k]) {
+            next = std::min(next, sys_.dp_seg_from[k]);
+            continue;
+        }
         seg_hint_ = k;
         const uint32_t kind = sys_.dp_seg_kind[k] - 1u;
-        const uint32_t same = (sys_.dp_seg_banks[k] >> ((paddr >> 20) & 7)) & 1;
-        const uint32_t pen = kRdramPenalty[type][same][kind];
-        const bool write = type == Cpu::kUncachedWrite || type == Cpu::kDlineWriteback;
-        const uint64_t loss = uint64_t(pen) * kRdpLoss[write][kind] / 16;
-        if (loss) dp_delay(h, 2 * loss);
-        return pen;
+        for (uint32_t t = 0; t < 5; ++t) {
+            const bool write = t == Cpu::kUncachedWrite || t == Cpu::kDlineWriteback;
+            for (uint32_t b = 0; b < 8; ++b) {
+                const uint32_t pen = kRdramPenalty[t][(sys_.dp_seg_banks[k] >> b) & 1][kind];
+                c.cont_pen[t * 8 + b] = uint8_t(pen);
+                c.cont_loss[t * 8 + b] = uint16_t(pen * kRdpLoss[write][kind]);
+            }
+        }
+        c.cont_from = cpu_at(sys_.dp_seg_from[k]);
+        c.cont_to = cpu_at(sys_.dp_seg_to[k]);
+        return;
     }
-    return 0;
+    std::memset(c.cont_pen, 0, sizeof c.cont_pen);
+    std::memset(c.cont_loss, 0, sizeof c.cont_loss);
+    c.cont_from = at;
+    c.cont_to = std::max(at + 1, cpu_at(next));
+}
+
+void PandoraCore::rdp_loss_apply(uint64_t h) {
+    const uint32_t d = cpu_.s.rdp_loss / 16;
+    if (!d) return;
+    cpu_.s.rdp_loss %= 16;
+    dp_delay(h, 2ull * d);
 }
 
 // O RDP atrasa d meios ciclos a partir de h: o que ainda vem depois anda.
@@ -529,19 +563,26 @@ void PandoraCore::dp_delay(uint64_t h, uint64_t d) {
     if (sys_.dp_list_begin > h) sys_.dp_list_begin += d;
     for (uint64_t& t : sys_.dp_irq)
         if (t != ~0ull && 2 * t > h) t += d / 2;
-    for (uint32_t k = 0; k < sys_.dp_seg_n; ++k) {
-        if (sys_.dp_seg_to[k] > h) sys_.dp_seg_to[k] += d;
+    // Trechos em ordem: so os do fim ainda nao acabaram em h.
+    for (uint32_t k = sys_.dp_seg_n; k-- > 0;) {
+        if (sys_.dp_seg_to[k] <= h) break;
+        sys_.dp_seg_to[k] += d;
         if (sys_.dp_seg_from[k] > h) sys_.dp_seg_from[k] += d;
     }
-    cpu_rdp_window();
+    // A janela da CPU anda com o trecho dela (d par: d / 2 ciclos da CPU).
+    CpuState& c = cpu_.s;
+    const uint64_t hc = uint64_t(int64_t(h / 2) - cpu_off_);
+    if (c.cont_to > hc) c.cont_to += d / 2;
+    if (c.cont_from > hc) c.cont_from += d / 2;
+    cpu_rdp_window(false);
 }
 
-// Ate quando o RDP desenha, no relogio da CPU (0: parado).
-void PandoraCore::cpu_rdp_window() {
-    const uint64_t now2 = 2 * sys_.now;
-    uint64_t end = 0;
-    for (uint32_t k = 0; k < sys_.dp_seg_n; ++k) end = std::max(end, sys_.dp_seg_to[k]);
-    cpu_.s.rdp_busy_until = end > now2 ? uint64_t(int64_t((end + 1) / 2) - cpu_off_) : 0;
+// Ate quando o RDP desenha, no relogio da CPU (0: parado). invalidate: os
+// trechos mudaram e a CPU pede a janela de novo.
+void PandoraCore::cpu_rdp_window(bool invalidate) {
+    const uint64_t end = sys_.dp_seg_n ? sys_.dp_seg_to[sys_.dp_seg_n - 1] : 0;  // trechos em ordem
+    cpu_.s.rdp_busy_until = end > 2 * sys_.now ? uint64_t(int64_t((end + 1) / 2) - cpu_off_) : 0;
+    if (invalidate) cpu_.s.cont_from = cpu_.s.cont_to = 0;
 }
 
 uint64_t PandoraCore::dp_busy_total(uint64_t at) const {
@@ -1863,8 +1904,9 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         switch (a & 0x1F) {
         case 0x00: rdp_.write_start(dp_, v); break;
         case 0x04: {
+            const bool new_list = dp_.status & 0x400;
             rdp_.write_end(dp_, v);
-            dp_submit(io_time());
+            dp_submit(io_time(), new_list);
             break;
         }
         case 0x0C: {
@@ -1882,7 +1924,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
             // Descongelado com lista pendente: o RDP retoma de onde parou.
             if (was_frozen && !(st & 0x002u) && dp_.current < dp_.end) {
                 rdp_.write_end(dp_, dp_.end);
-                dp_submit(io_time());
+                dp_submit(io_time(), false);
             }
             break;
         }

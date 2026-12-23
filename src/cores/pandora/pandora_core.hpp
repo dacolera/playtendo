@@ -70,7 +70,7 @@ struct SysState {
     // anteriores. As bases dos contadores PIPEBUSY e BUFBUSY sao a soma no
     // ultimo clear (~0: nunca zerado, le 0 como o DPC_CLOCK). dp_irq: fins de SYNC_FULL ainda por vir (ciclos da CPU).
     uint64_t dp_from = 0, dp_until = 0, dp_acc = 0, dp_pipe_base = ~0ull, dp_buf_base = ~0ull;
-    uint64_t dp_list_begin = 0;  // quando o RDP comeca a ultima lista recebida (ate la START_VALID continua)
+    uint64_t dp_list_begin = 0;  // quando o RDP carrega o ultimo DPC_START (ate la START_VALID continua)
     uint64_t dp_irq[4] = {~0ull, ~0ull, ~0ull, ~0ull};
     // Trafego do RDP na RDRAM pela frente (Rdp::TrafficSeg), em meios ciclos
     // da CPU, para a disputa com a CPU: [from, to), tipo e bancos.
@@ -158,9 +158,10 @@ private:
     uint64_t phys_read(uint32_t paddr, int size) override;
     void phys_write(uint32_t paddr, uint64_t value, int size) override;
     bool rcp_irq() const override { return (mi_.intr & mi_.mask) != 0; }
-    uint32_t rdram_contention(uint32_t paddr, uint32_t type, uint64_t at) override;
+    void rdram_window(uint64_t at) override;
+    void rdp_loss_apply(uint64_t h);            // entrega a perda do RDP acumulada pela CPU (h em meios ciclos)
     void dp_delay(uint64_t from, uint64_t d);   // o RDP perde d meios ciclos a partir de from
-    void cpu_rdp_window();                      // CpuState::rdp_busy_until do lote atual
+    void cpu_rdp_window(bool invalidate);       // CpuState::rdp_busy_until (e a janela de disputa)
     int64_t cpu_off_ = 0;                       // sys_.now - ciclos da CPU no lote
     uint32_t seg_hint_ = 0;                     // trecho da ultima consulta de disputa
 
@@ -207,7 +208,7 @@ private:
     void sp_dma_advance(uint64_t t);
     uint64_t rsp_time() const { return uint64_t(int64_t(2 * sys_.now) - sys_.rsp_debt); }
     uint64_t io_time() const { return io_time_ != ~0ull ? io_time_ : 2 * sys_.now; }
-    void dp_submit(uint64_t at);                // comandos lidos agora (meios ciclos): tempo do hardware
+    void dp_submit(uint64_t at, bool new_list);  // comandos lidos agora (meios ciclos): tempo do hardware
     uint64_t dp_busy_total(uint64_t at) const;  // meios ciclos ocupados ate at
     std::vector<uint64_t> dp_syncs_;
     std::vector<Rdp::TrafficSeg> dp_segs_;

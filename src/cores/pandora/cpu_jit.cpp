@@ -76,6 +76,43 @@ bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
 
 } // namespace
 
+// Disputa com o RDP pela janela da CPU (Cpu::contention_at), sem chamada:
+// now = ciclo do acesso; o banco vem de paddr (bank = -1) ou e constante.
+// Com o RDP parado, out = 0 e segue para done; fora da janela, salta para
+// call (quem chama faz a chamada a CpuJitHelpers::cont). Usa tmp.
+static void cont_window(Emitter& e, Reg now, Reg paddr, int bank, uint32_t type, Reg out, Reg tmp, Label& call, Label& done) {
+    Label zero;
+    e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
+    e.jcc(AE, zero);
+    e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, cont_from)));
+    e.jcc(B, call);
+    e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, cont_to)));
+    e.jcc(AE, call);
+    const int32_t pen = int32_t(offsetof(CpuState, cont_pen) + type * 8);
+    const int32_t loss = int32_t(offsetof(CpuState, cont_loss) + type * 16);
+    if (bank >= 0) {
+        e.movzx16_r_m(tmp, RBX, loss + bank * 2);
+        e.alu_m_r(ADD, RBX, int32_t(offsetof(CpuState, rdp_loss)), tmp);
+        e.movzx8_r_m(out, RBX, pen + bank);
+    } else {
+        e.mov_r_r(tmp, paddr);
+        e.shift_imm(SHR, tmp, 19);
+        e.alu_r_imm(AND, tmp, 14);
+        e.alu64_r_r(ADD, tmp, RBX);
+        e.movzx16_r_m(tmp, tmp, loss);
+        e.alu_m_r(ADD, RBX, int32_t(offsetof(CpuState, rdp_loss)), tmp);
+        e.mov_r_r(tmp, paddr);
+        e.shift_imm(SHR, tmp, 20);
+        e.alu_r_imm(AND, tmp, 7);
+        e.alu64_r_r(ADD, tmp, RBX);
+        e.movzx8_r_m(out, tmp, pen);
+    }
+    e.jmp(done);
+    e.bind(zero);
+    e.alu_r_r(XOR, out, out);
+    e.jmp(done);
+}
+
 // Ponte para o interpretador: uma instrucao com o estado que step() montaria.
 struct CpuJitHelpers {
     static uint32_t exec(Cpu* c, uint32_t op, uint64_t pc) {
@@ -105,11 +142,11 @@ struct CpuJitHelpers {
     }
     // Acesso a RDRAM com o RDP desenhando: os ciclos da disputa.
     static uint32_t cont(Cpu* c, uint32_t paddr, uint32_t type, uint64_t now) {
-        return c->bus_.rdram_contention(paddr, type, now);
+        return c->contention_at(paddr, type, now);
     }
     // Falta de instrucoes com o RDP desenhando: os ciclos da disputa.
     static uint32_t icont(Cpu* c, uint32_t paddr, uint64_t now) {
-        return c->bus_.rdram_contention(paddr, Cpu::kIlineFill, now);
+        return c->contention_at(paddr, Cpu::kIlineFill, now);
     }
     // Delay slot: s.pc ja traz o destino escolhido pelo desvio.
     static uint32_t exec_delay(Cpu* c, uint32_t op, uint64_t pc) {
@@ -301,10 +338,10 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
     // ciclos vao para r14/rbp e para now_tmp. Preserva rax, rcx, rdx, r8,
     // r9, r10 e rsi; usa rdi e r11.
     auto dcont = [&](Reg paddr, uint32_t type) {
-        Label no;
+        Label call, got;
         e.mov64_r_m(R11, R15, kNowTmp);
-        e.alu64_r_m(CMP, R11, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
-        e.jcc(AE, no);
+        cont_window(e, R11, paddr, -1, type, R11, RDI, call, got);
+        e.bind(call);
         e.push(RAX); e.push(RCX); e.push(RDX); e.push(R8); e.push(R9); e.push(R10); e.push(RSI);  // 7: pilha alinhada
         e.mov_r_r(RSI, paddr);
         e.mov_r64_r64(RDI, R12);
@@ -314,12 +351,12 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.call_r(RAX);
         e.mov_r_r(R11, RAX);
         e.pop(RSI); e.pop(R10); e.pop(R9); e.pop(R8); e.pop(RDX); e.pop(RCX); e.pop(RAX);
+        e.bind(got);
         e.alu_r_r(ADD, R14, R11);
         e.alu_r_r(SUB, RBP, R11);
         e.mov64_r_m(RDI, R15, kNowTmp);
         e.alu64_r_r(ADD, RDI, R11);
         e.mov64_m_r(R15, kNowTmp, RDI);
-        e.bind(no);
     };
     auto dmiss = [&](Label& miss, Label& back, Label& slow) {
         Label no_wb;
@@ -445,9 +482,9 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             e.alu64_r_r(ADD, RDX, R8);
             e.bind(no_wait);
             // Disputa com o RDP (Cpu::contention): r8 = ciclos a mais.
-            Label no_cont, joined;
-            e.alu64_r_m(CMP, RDX, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
-            e.jcc(AE, no_cont);
+            Label call, joined;
+            cont_window(e, RDX, RCX, -1, write ? Cpu::kUncachedWrite : Cpu::kUncachedRead, R8, R11, call, joined);
+            e.bind(call);
             e.push(RAX); e.push(RCX); e.push(RDX); e.push(R9); e.push(R10); e.push(R11); e.push(R11);  // 7: pilha alinhada
             e.mov_r64_r64(RDI, R12);
             e.mov_r_r(RSI, RCX);
@@ -457,9 +494,6 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             e.call_r(RAX);
             e.mov_r_r(R8, RAX);
             e.pop(R11); e.pop(R11); e.pop(R10); e.pop(R9); e.pop(RDX); e.pop(RCX); e.pop(RAX);
-            e.jmp(joined);
-            e.bind(no_cont);
-            e.alu_r_r(XOR, R8, R8);
             e.bind(joined);
             if (write) {
                 e.alu64_r_r(ADD, RDX, R8);
@@ -922,18 +956,18 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 e.mov64_m_r(RBX, doff + k, RAX);
             }
             // RDP desenhando: disputa (Cpu::icache_fetch).
-            Label no_cont;
+            Label call, got;
             e.mov64_r_m(RDX, RBX, int32_t(offsetof(CpuState, cycles)));
             e.alu64_r_r(ADD, RDX, R14);
             if (i) e.alu64_r_imm(ADD, RDX, int32_t(i));
-            e.alu64_r_m(CMP, RDX, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
-            e.jcc(AE, no_cont);
+            cont_window(e, RDX, RDX, int((pa >> 20) & 7), Cpu::kIlineFill, RAX, RCX, call, got);
+            e.bind(call);
             e.mov_r64_r64(RDI, R12);
             e.mov_r_imm(RSI, pa & ~31u);
             e.call_to(thunk_icont_);
+            e.bind(got);
             e.alu_r_r(ADD, R14, RAX);
             e.alu_r_r(SUB, RBP, RAX);
-            e.bind(no_cont);
             e.alu_r_imm(ADD, R14, Cpu::kIcacheMiss);
             e.alu_r_imm(SUB, RBP, Cpu::kIcacheMiss);
             if (br) {
