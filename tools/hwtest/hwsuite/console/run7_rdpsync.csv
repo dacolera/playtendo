@@ -1,0 +1,5 @@
+kind,a,b,c,d,e,f,g,h
+synccont,mode0,first_irq,125,status1,000000C0,second_irq,293,status2,000000C0,cur_words,9,a,16,b,0
+synccont,mode1,first_irq,108,status1,000000C0,second_irq,0,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode2,first_irq,144,status1,000000C0,second_irq,263,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode3,first_irq,108,status1,000000C0,second_irq,252,status2,000000C0,cur_words,9,a,16,b,16
