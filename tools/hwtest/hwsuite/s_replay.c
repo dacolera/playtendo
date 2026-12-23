@@ -1175,6 +1175,26 @@ static uint8_t tzb[640 * 2 * 34] __attribute__((aligned(64)));
 static uint8_t ttex[2 * 2048] __attribute__((aligned(64)));  // RGBA16 32x32, I4 64x64
 typedef struct { const char *name; uint32_t hi, lo; int z; } tmode_t;  // z: 0 sem, 1 passa, 2 falha
 static int tex_once, tex_half;  // um desenho so; Z inicial alternado (pixels impares falham)
+// Padrao do Z inicial reprovado (lote 5): 0 nenhum, 1 pixels impares, 2 metade
+// esquerda, 3 a 6 blocos alternados de 8, 16, 32 e 64 pixels, 7 linhas
+// impares, 8 tres quartos da direita, 9 tres de cada quatro pixels.
+static int tex_zpat;
+static uint32_t tex_zw, tex_zs;
+static int zfails(uint32_t i) {
+    const uint32_t x = i % tex_zs, y = i / tex_zs;
+    switch (tex_half ? 1 : tex_zpat) {
+    case 1: return x & 1;
+    case 2: return x < tex_zw / 2;
+    case 3: return (x >> 3) & 1;
+    case 4: return (x >> 4) & 1;
+    case 5: return (x >> 5) & 1;
+    case 6: return (x >> 6) & 1;
+    case 7: return y & 1;
+    case 8: return x >= tex_zw / 4;
+    case 9: return (x & 3) != 0;
+    default: return 0;
+    }
+}
 static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, uint32_t H, int setup_only) {
     static const char *tn[] = {"-", "rgba16", "i4", "i4const"};
     volatile uint64_t *L = UNCACHED(glist);
@@ -1188,7 +1208,8 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
     const uint32_t bytes = S * 2 * H;
     const uint16_t zinit = M->z == 2 ? 0x0000 : 0xFFFC;
     uint16_t *cf = (uint16_t *)tfb, *zf = (uint16_t *)tzb;
-    for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = (tex_half && (i & 1)) ? 0 : zinit;
+    tex_zw = W, tex_zs = S;
+    for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = zfails(i) ? 0 : zinit;
     data_cache_hit_writeback_invalidate(tfb, bytes);
     data_cache_hit_writeback_invalidate(tzb, bytes);
     uint32_t k = 0;
@@ -1276,7 +1297,7 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
     for (uint32_t i = 0; i < bytes / 2; ++i) {
         const uint16_t a = uc[i], b = uz[i];
         wr += a != 0x5555;
-        zwr += b != ((tex_half && (i & 1)) ? 0 : zinit);
+        zwr += b != (zfails(i) ? 0 : zinit);
         sc = (sc << 1 | sc >> 31) ^ a;
         sz = (sz << 1 | sz >> 31) ^ b;
     }
@@ -1746,5 +1767,335 @@ void suite_env2(void) {
                            (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok, err ? err : "");
                 out_flush();
             }
+    out_end();
+}
+
+// Lote 5 (24/12): vigeo, loadblk, zrun, narrow, split, xbusn.
+
+// vigeo: o lote 4 mostrou que o filtro do VI atrasa o RDP (640 entrelacado
+// com filtro 1,29 vez, 320 com filtro 1,10). Varre o modo do filtro, a
+// largura, a escala, o entrelacado, divot, gamma, a janela visivel e a
+// origem, sempre trocando os registradores no intervalo vertical. Cada
+// medicao comeca na mesma linha e grava a linha do VI no comeco e no fim.
+typedef struct { const char *name; uint32_t ctrl, width, xs, ys, hv, vv; int org; } vicfg_t;
+static int vig_wait_vblank(void) {
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
+    const uint32_t c0 = C0_COUNT();
+    for (;;) {
+        const uint32_t l = VI[4] & 0x3FF;
+        if (l >= 4 && l <= 0x18) return 1;
+        if (C0_COUNT() - c0 > 3000000) return 0;
+    }
+}
+static int vig_wait_line(uint32_t line) {
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
+    const uint32_t c0 = C0_COUNT();
+    for (;;) {
+        const uint32_t l = VI[4] & 0x3FE;
+        if (l >= line && l <= line + 6) return 1;
+        if (C0_COUNT() - c0 > 3000000) return 0;
+    }
+}
+void suite_vi_geo(void) {
+    static const char *frames[] = {"telBatman", "telWorldDriver"};
+    static const vicfg_t C[] = {
+        {"aa3_320", 0x300, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa2_320", 0x200, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa1_320", 0x100, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa0_320", 0x000, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa3_640", 0x300, 640, 0x400, 0x400, 0, 0, 0},
+        {"aa2_640", 0x200, 640, 0x400, 0x400, 0, 0, 0},
+        {"aa1_640", 0x100, 640, 0x400, 0x400, 0, 0, 0},
+        {"aa0_640", 0x000, 640, 0x400, 0x400, 0, 0, 0},
+        {"aa3_640i", 0x340, 640, 0x400, 0x02000800, 0, 0, 0},
+        {"aa2_640i", 0x240, 640, 0x400, 0x02000800, 0, 0, 0},
+        {"aa1_640i", 0x140, 640, 0x400, 0x02000800, 0, 0, 0},
+        {"aa0_640i", 0x040, 640, 0x400, 0x02000800, 0, 0, 0},
+        {"aa0_320i", 0x040, 320, 0x200, 0x02000800, 0, 0, 0},
+        {"aa0_320_divot", 0x010, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa0_320_gamma", 0x008, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa0_320_gdither", 0x00C, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa0_320_dfilter", 0x10000, 320, 0x200, 0x400, 0, 0, 0},
+        {"aa0_440", 0x000, 440, 0x2C0, 0x580, 0, 0, 0},
+        {"aa0_320_xhalf", 0x000, 320, 0x100, 0x400, 0, 0, 0},
+        {"aa0_320_yhalf", 0x000, 320, 0x200, 0x200, 0, 0, 0},
+        {"aa0_320_hwin", 0x000, 320, 0x200, 0x400, 0x006C01AC, 0, 0},
+        {"aa0_320_vwin", 0x000, 320, 0x200, 0x400, 0, 0x00250112, 0},
+        {"aa0_320_orgci", 0x000, 320, 0x200, 0x400, 0, 0, 1},
+        {"aa0_640i_orgci", 0x040, 640, 0x400, 0x02000800, 0, 0, 1},
+        {"aa0_640i_divot", 0x050, 640, 0x400, 0x02000800, 0, 0, 0},
+        {"aa3_320_end", 0x300, 320, 0x200, 0x400, 0, 0, 0}};
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
+    out_begin("vigeo");
+    out_printf("name,cfg,rep,cpu,clock,buf,pipe,tmem,ok,line0,line1,ctrl,err\n");
+    for (unsigned f = 0; f < 2; ++f)
+        for (unsigned k = 0; k < sizeof C / sizeof C[0]; ++k)
+            for (int r = 0; r < 2; ++r) {
+                status("vigeo %s %s", frames[f], C[k].name);
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                meas_t m = {0};
+                uint32_t l0 = 0, l1 = 0, ctl = 0;
+                if (!err) {
+                    disable_interrupts();
+                    const uint32_t vc = VI[0], vo = VI[1], vw = VI[2], vh = VI[9], vv = VI[10], vx = VI[12], vy = VI[13];
+                    int alive = vig_wait_vblank();
+                    ctl = (vc & ~0x1035Cu) | C[k].ctrl;
+                    VI[2] = C[k].width;
+                    VI[12] = C[k].xs;
+                    VI[13] = C[k].ys;
+                    if (C[k].hv) VI[9] = C[k].hv;
+                    if (C[k].vv) VI[10] = C[k].vv;
+                    if (C[k].org) VI[1] = ci_addr;
+                    VI[0] = ctl;
+                    // Um campo inteiro no modo novo; depois comeca sempre na
+                    // mesma linha, logo abaixo do comeco da area visivel.
+                    const uint32_t w0 = C0_COUNT();
+                    while (C0_COUNT() - w0 < 1600000) {}
+                    alive &= vig_wait_line(0x30);
+                    l0 = VI[4] & 0x3FF;
+                    m = run();
+                    l1 = VI[4] & 0x3FF;
+                    alive &= vig_wait_vblank();
+                    VI[2] = vw;
+                    VI[12] = vx;
+                    VI[13] = vy;
+                    VI[9] = vh;
+                    VI[10] = vv;
+                    VI[1] = vo;
+                    VI[0] = vc;
+                    enable_interrupts();
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                    else if (!alive) err = "VI nao andou";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%lu,%lu,%lu,%d,%lu,%lu,%08lX,%s\n", frames[f], C[k].name, r, (unsigned long)m.cpu, (unsigned long)m.clock,
+                           (unsigned long)m.cmd, (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok, (unsigned long)l0, (unsigned long)l1, (unsigned long)ctl, err ? err : "");
+                out_flush();
+            }
+    out_end();
+}
+
+// loadblk: tamanho do bloco da RDRAM nas cargas. O lote 4 mediu 18,3 ciclos
+// a mais por linha de LOAD_TILE quando a origem comeca 0x10 ou 0x30 dentro
+// de um bloco de 64 bytes; isso tambem caberia em blocos de 32. Varre o
+// deslocamento da origem de 8 em 8 bytes ate 64 e mais 72, 96 e 120, com
+// linhas de 32, 64, 96 e 128 bytes, e o LOAD_BLOCK de 1280 bytes.
+static int loadblk_row(int op, uint32_t tw, uint32_t off) {
+    volatile uint64_t *L = UNCACHED(glist);
+    const uint32_t n = 40, src = 0x2A0000 + off;
+    status("loadblk %s tw %lu off %lu", op ? "tile" : "block", (unsigned long)tw, (unsigned long)off);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 319u) << 32) | 0x200000u;
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((320u << 2) << 12) | (64u << 2);
+    L[k++] = (uint64_t)0xEF000C3Fu << 32;
+    for (uint32_t r = 0; r < n; ++r) {
+        L[k++] = ((uint64_t)(0xFD100000u | (tw - 1)) << 32) | (src + (r % 8) * 4096);
+        L[k++] = ((uint64_t)(0xF5100000u | (tw / 4) << 9) << 32) | 0x07000000u;
+        L[k++] = 0xE600000000000000ull;
+        if (op) L[k++] = ((uint64_t)0xF4000000u << 32) | 0x07000000u | (((tw - 1) << 2) << 12) | (19u << 2);
+        else L[k++] = ((uint64_t)0xF3000000u << 32) | 0x07000000u | (639u << 12) | 0x100u;
+        L[k++] = 0xE700000000000000ull;
+    }
+    L[k++] = 0xE900000000000000ull;
+    meas_t m = {0};
+    if (rdp_idle()) {
+        disable_interrupts();
+        HW_MI_MODE = 0x800;
+        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = PhysicalAddr(glist);
+        DPC[1] = PhysicalAddr(glist) + k * 8;
+        m.ok = 1;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 2 * 46875000u) { m.ok = 0; break; }
+        m.cpu = C0_COUNT() - c0;
+        m.clock = DPC[4] & 0xFFFFFF;
+        m.cmd = DPC[5] & 0xFFFFFF;
+        m.pipe = DPC[6] & 0xFFFFFF;
+        m.tmem = DPC[7] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        enable_interrupts();
+    }
+    out_printf("%s,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%d\n", op ? "tile" : "block", (unsigned long)tw, (unsigned long)off, (unsigned long)n, (unsigned long)m.pipe,
+               (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok);
+    out_flush();
+    return m.ok;
+}
+void suite_load_blk(void) {
+    static const uint32_t offs[] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 96, 120};
+    static const uint32_t tws[] = {16, 32, 48, 64};
+    volatile uint16_t *t = (volatile uint16_t *)(0xA0000000u | 0x2A0000);
+    for (uint32_t i = 0; i < 32000; ++i) t[i] = (uint16_t)((i * 2654435761u) >> 15 | 1);
+    out_begin("loadblk");
+    out_printf("op,tw,off,n,pipe,clock,buf,tmem,cpu,ok\n");
+    for (unsigned o = 0; o < sizeof offs / sizeof offs[0]; ++o) {
+        for (int rep = 0; rep < 2; ++rep)
+            if (!loadblk_row(0, 32, offs[o])) goto done;
+        for (unsigned w = 0; w < 4; ++w)
+            for (int rep = 0; rep < 2; ++rep)
+                if (!loadblk_row(1, tws[w], offs[o])) goto done;
+    }
+done:
+    out_end();
+}
+
+// zrun: o lote 4 mediu a linha com todos os pixels reprovados no Z a 445
+// ciclos (320 pixels) contra 1171 com todos passando, e o mesmo preco cheio
+// com pixels alternados reprovados. Varre o tamanho do trecho reprovado.
+void suite_zrun(void) {
+    static const struct { const char *n; uint32_t hi, lo; } M[] = {
+        {"1c_z", 0xEF000C3Fu, 0x00000034u}, {"1c_zcmp", 0xEF000C3Fu, 0x00000014u}, {"1c_z_imrd", 0xEF000C3Fu, 0x00504374u}, {"2c_z", 0xEF100C3Fu, 0x00000034u}};
+    static const uint32_t Ws[] = {320, 128};
+    static char name[10][4][24];
+    out_begin("zrun");
+    out_printf("kind,mode,tex,w,s,h,n,pipe,clock,buf,tmem,cpu,ok,wr,zwr,sum_c,sum_z\n");
+    tex_once = 1;
+    for (int pat = 0; pat <= 9; ++pat)
+        for (unsigned mi = 0; mi < 4; ++mi) {
+            snprintf(name[pat][mi], sizeof name[pat][mi], "%s_p%d", M[mi].n, pat);
+            const tmode_t T = {name[pat][mi], M[mi].hi, M[mi].lo, 1};
+            tex_zpat = pat;
+            if (!tex_row(0, &T, 0, 8, 320, 1, 1)) goto done;
+            for (unsigned w = 0; w < 2; ++w)
+                for (int rep = 0; rep < 2; ++rep)
+                    if (!tex_row(mi == 0 && rep, &T, 0, Ws[w], 320, 32, 0)) goto done;
+        }
+done:
+    tex_once = tex_zpat = 0;
+    out_end();
+}
+
+// narrow: linhas de 1 a 16 pixels nos modos que o lote 4 nao mediu (2
+// ciclos com leitura da imagem, copy, e os modos com Z, que sao os dos
+// triangulos pequenos dos jogos 3D), retangulo e triangulo.
+void suite_narrow(void) {
+    static const tmode_t PL[] = {{"2c_imrd", 0xEF100C3Fu, 0x00504344u, 0}, {"1c_z", 0xEF000C3Fu, 0x00000034u, 1}, {"1c_zcmp", 0xEF000C3Fu, 0x00000014u, 1},
+                                 {"1c_z_imrd", 0xEF000C3Fu, 0x00504374u, 1}, {"2c_z", 0xEF100C3Fu, 0x00000034u, 1}, {"2c_z_imrd", 0xEF100C3Fu, 0x00504374u, 1},
+                                 {"1c_zfail", 0xEF000C3Fu, 0x00000034u, 2}, {"1c", 0xEF000C3Fu, 0, 0}};
+    static const tmode_t TX[] = {{"copy", 0xEF200C3Fu, 0x00000000u, 0}, {"1c_tex", 0xEF000C3Fu, 0x00000000u, 0}, {"2c_tex", 0xEF100C3Fu, 0x00000000u, 0},
+                                 {"1c_tex_z", 0xEF000C3Fu, 0x00000034u, 1}};
+    out_begin("narrow");
+    out_printf("kind,mode,tex,w,s,h,n,pipe,clock,buf,tmem,cpu,ok,wr,zwr,sum_c,sum_z\n");
+    for (int t = 0; t < 2; ++t)
+        for (unsigned mi = 0; mi < (t ? 4u : 8u); ++mi) {
+            const tmode_t *T = t ? &TX[mi] : &PL[mi];
+            const int copy = t && mi == 0;
+            if (!tex_row(0, T, t, 8, 320, 1, 1)) goto done;
+            for (uint32_t W = copy ? 4 : 1; W <= 16; W *= 2)
+                for (uint32_t H = copy ? 2 : 1; H <= 32; H += copy ? 30 : 31) {
+                    if (!tex_row(0, T, t, W, 320, H, 0)) goto done;
+                    if (!copy && H > 1 && !tex_row(1, T, t, W, 320, H, 0)) goto done;
+                }
+        }
+done:
+    out_end();
+}
+
+// split: as cenas cuja replica isolada ainda erra (GoldenEye 15% abaixo do
+// console, Mischief Makers 13% acima, Fox 5% acima) com uma classe de
+// comandos trocada por NOPs de cada vez. A diferenca para a cena inteira e
+// o custo daquela classe.
+static void nop_class(int cls) {
+    volatile uint64_t *w = UNCACHED(cmd_at);
+    for (uint32_t i = 0; i < total;) {
+        const uint32_t op = (uint32_t)(w[i] >> 56) & 0x3F, n = words_of(w[i]);
+        int kill = 0;
+        if (op >= 0x08 && op <= 0x0F) kill = cls == 1 || (cls == 2 && (op & 2)) || (cls == 3 && (op & 1)) || (cls == 4 && !(op & 3));
+        if (op == 0x24 || op == 0x25) kill = cls == 5;
+        if (op == 0x36) kill = cls == 6;
+        if (op == 0x30 || op == 0x33 || op == 0x34) kill = cls == 7;
+        if (op == 0x26 || op == 0x27 || op == 0x28) kill = cls == 8;
+        if (op == 0x2F || op == 0x3C || (op >= 0x37 && op <= 0x3B) || op == 0x2D || op == 0x2E || op == 0x32 || op == 0x35 || op == 0x3D) kill = cls == 9;
+        if (kill)
+            for (uint32_t q = 0; q < n; ++q) w[i + q] = 0;
+        i += n;
+    }
+}
+void suite_split(void) {
+    static const char *frames[] = {"telGoldenEye", "telMischief", "telFox", "telISS2000"};
+    static const char *cn[] = {"all", "no_tri", "no_tri_tex", "no_tri_z", "no_tri_plain", "no_texrect", "no_fill", "no_load", "no_sync", "no_state"};
+    out_begin("split");
+    out_printf("name,cls,rep,cpu,clock,buf,pipe,tmem,ok,err\n");
+    for (unsigned f = 0; f < 4; ++f)
+        for (int c = 0; c < 10; ++c)
+            for (int r = 0; r < 2; ++r) {
+                status("split %s %s", frames[f], cn[c]);
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                meas_t m = {0};
+                if (!err) {
+                    nop_class(c);
+                    m = run();
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%lu,%lu,%lu,%d,%s\n", frames[f], cn[c], r, (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd,
+                           (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok, err ? err : "");
+                out_flush();
+            }
+    out_end();
+}
+
+// xbusn: nas replicas pelo XBUS o console fica ate 33% acima do Pandora nas
+// cenas com mais comandos. Mede (a) quanto a CPU leva para copiar palavras
+// para a DMEM e para a RDRAM sem o RDP, e (b) listas sinteticas de N
+// comandos curtos pela RDRAM e pelo XBUS, com metades de 256, 1024 e 2048
+// bytes.
+void suite_xbusn(void) {
+    static const struct { const char *n; uint64_t w; } K[] = {
+        {"nop", 0}, {"sync_pipe", 0xE700000000000000ull}, {"set_env", 0xFB00000012345678ull}, {"fill8x1", (uint64_t)(0xF6000000u | (7u << 2) << 12) << 32}};
+    static const uint32_t Ns[] = {64, 512, 2048};
+    static const uint32_t Hs[] = {0x100, 0x400, 0x800};
+    out_begin("xbusn");
+    out_printf("kind,n,path,half,rep,cpu,clock,buf,pipe,ok\n");
+    // (a) copia pela CPU, sem RDP: 256 palavras de 64 bits.
+    for (int r = 0; r < 4; ++r)
+        for (int d = 0; d < 2; ++d) {
+            volatile uint32_t *dst = d ? (volatile uint32_t *)UNCACHED(gfb) : (volatile uint32_t *)0xA4000000;
+            volatile uint64_t *src = UNCACHED(glist);
+            disable_interrupts();
+            const uint32_t c0 = C0_COUNT();
+            for (uint32_t q = 0; q < 256; ++q) {
+                const uint64_t v = src[q];
+                dst[q * 2] = (uint32_t)(v >> 32);
+                dst[q * 2 + 1] = (uint32_t)v;
+            }
+            const uint32_t c = C0_COUNT() - c0;
+            enable_interrupts();
+            out_printf("copy,256,%s,0,%d,%lu,0,0,0,1\n", d ? "rdram" : "dmem", r, (unsigned long)c);
+        }
+    out_flush();
+    volatile uint64_t *L = UNCACHED(glist);
+    const uint32_t keep = XHALF;
+    for (unsigned ki = 0; ki < 4; ++ki)
+        for (unsigned ni = 0; ni < 3; ++ni) {
+            uint32_t k = 0;
+            L[k++] = 0xE700000000000000ull;
+            L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 63u) << 32) | PhysicalAddr(gfb);
+            L[k++] = ((uint64_t)0xED000000u << 32) | ((64u << 2) << 12) | (64u << 2);
+            L[k++] = (uint64_t)0xEF300000u << 32;
+            L[k++] = ((uint64_t)0xF7000000u << 32) | 0x12341234u;
+            for (uint32_t i = 0; i < Ns[ni]; ++i) L[k++] = K[ki].w;
+            L[k++] = 0xE900000000000000ull;
+            cmd_at = PhysicalAddr(glist);
+            total = k;
+            nsync = 1;
+            cut[0] = k;
+            for (int path = 0; path < 4; ++path)
+                for (int r = 0; r < 2; ++r) {
+                    status("xbusn %s n %lu caminho %d", K[ki].n, (unsigned long)Ns[ni], path);
+                    meas_t m = {0};
+                    if (rdp_idle()) {
+                        if (path) XHALF = Hs[path - 1];
+                        m = path ? run_xbus() : run();
+                        XHALF = keep;
+                    }
+                    out_printf("%s,%lu,%s,%lu,%d,%lu,%lu,%lu,%lu,%d\n", K[ki].n, (unsigned long)Ns[ni], path ? "xbus" : "rdram", (unsigned long)(path ? Hs[path - 1] : 0), r,
+                               (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.pipe, m.ok);
+                    out_flush();
+                    if (!m.ok) goto done;
+                }
+        }
+done:
+    XHALF = keep;
+    rdp_reset();
     out_end();
 }

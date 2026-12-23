@@ -159,6 +159,25 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch5.h")
+    // Sinteticos primeiro; o XBUS e o video, que ja travaram o console em
+    // lotes anteriores, por ultimo.
+    status("lote 5: loadblk, zrun, narrow");
+    rdp_reset();
+    suite_load_blk();
+    rdp_reset();
+    suite_zrun();
+    rdp_reset();
+    suite_narrow();
+    rdp_reset();
+    suite_split();
+    rdp_reset();
+    suite_xbusn();
+    rdp_reset();
+    suite_vi_geo();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch4.h") || __has_include("only_batch4b.h")
     // Ordem segura: sinteticos primeiro, replicas e video depois. O 4b e o
     // mesmo conjunto sem arquivos, para carregar depois do IPL3 de um jogo.
