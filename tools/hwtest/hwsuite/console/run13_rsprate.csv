@@ -1,0 +1,33 @@
+name,rsp,rdp,rep,count,cpu,pipe,ok,err
+FoxSportsCollegeHoops99,alu,idle,0,222228,1000029,0,1,
+FoxSportsCollegeHoops99,alu,idle,1,222222,1000005,0,1,
+FoxSportsCollegeHoops99,alu,rdram,0,243114,1076525,1435100,1,
+FoxSportsCollegeHoops99,alu,rdram,1,242943,1075919,1434301,1,
+FoxSportsCollegeHoops99,alu,xbus,0,274909,1226305,1626794,1,
+FoxSportsCollegeHoops99,alu,xbus,1,275536,1226972,1627616,1,
+FoxSportsCollegeHoops99,lqv,idle,0,133333,1000005,0,1,
+FoxSportsCollegeHoops99,lqv,idle,1,133333,1000004,0,1,
+FoxSportsCollegeHoops99,lqv,rdram,0,145928,1077124,1435842,1,
+FoxSportsCollegeHoops99,lqv,rdram,1,145850,1076536,1435103,1,
+FoxSportsCollegeHoops99,lqv,xbus,0,164735,1227388,1628172,1,
+FoxSportsCollegeHoops99,lqv,xbus,1,164648,1226797,1627320,1,
+FoxSportsCollegeHoops99,dmard,idle,0,6519,1000005,0,1,
+FoxSportsCollegeHoops99,dmard,idle,1,6519,1000004,0,1,
+FoxSportsCollegeHoops99,dmard,rdram,0,38999,6067465,8089517,1,
+FoxSportsCollegeHoops99,dmard,rdram,1,39023,6070139,8093099,1,
+FoxSportsCollegeHoops99,dmard,xbus,0,304782,46879795,12163263,0,sem SYNC_FULL em 1 s
+FoxSportsCollegeHoops99,dmawr,idle,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmawr,rdram,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmawr,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,xbus,0,0,0,0,0,RDP nao parou

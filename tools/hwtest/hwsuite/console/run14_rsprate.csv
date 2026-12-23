@@ -1,0 +1,25 @@
+name,rsp,rdp,rep,count,cpu,pipe,ok,err
+FoxSportsCollegeHoops99,alu,idle,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,alu,rdram,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,alu,xbus,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,lqv,idle,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,lqv,rdram,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,lqv,xbus,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmard,idle,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmard,rdram,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmard,xbus,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmawr,idle,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmawr,rdram,0,0,0,0,0,RDP nao parou
+FoxSportsCollegeHoops99,dmawr,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,alu,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,lqv,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmard,xbus,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,idle,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,rdram,0,0,0,0,0,RDP nao parou
+DonkeyKong64USAzip,dmawr,xbus,0,0,0,0,0,RDP nao parou

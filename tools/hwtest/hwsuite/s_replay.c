@@ -594,3 +594,72 @@ void suite_rsp_rate(void) {
     }
     out_end();
 }
+
+// DMA do SP na DMEM com o RDP lendo comandos dela (XBUS). No hwrate, DMAs
+// de 1 KB seguidas da RDRAM para a DMEM deixaram o RDP do Fox Sports sem
+// terminar em 1 s, e ele seguiu travado. Aqui: tamanho, sentido e pausa
+// (voltas do RSP entre as DMAs), da carga mais leve para a mais pesada,
+// com a mesma carga e os comandos na RDRAM como controle antes de cada uma.
+DEFINE_RSP_UCODE(rsp_xdma);
+static uint8_t xdma_buf[2048] __attribute__((aligned(16)));
+static meas_t xdma_one(const char *frame, int dir, uint32_t len, uint32_t gap, int xbus, uint32_t *cnt, const char **err) {
+    meas_t m = {0};
+    *cnt = 0;
+    *err = rdp_idle() ? load(frame) : "RDP nao parou";
+    if (*err) return m;
+    HW_SP_STATUS = 0x2;
+    while (!(HW_SP_STATUS & 0x1)) {}
+    rsp_load(&rsp_xdma);
+    REG32(0xA4000FF0) = 0;
+    REG32(0xA4000FF4) = gap;
+    REG32(0xA4000FEC) = len - 1;
+    REG32(0xA4000FF8) = PhysicalAddr(xdma_buf);
+    HW_SP_PC = (uint32_t)dir * 8;
+    XHALF = 0x400u;
+    HW_SP_STATUS = 0x1 | 0x4;
+    m = xbus ? run_xbus() : run();
+    HW_SP_STATUS = 0x2;
+    XHALF = 0x800u;
+    while (!(HW_SP_STATUS & 0x1)) {}
+    while (HW_SP_STATUS & 0xC) {}
+    *cnt = REG32(0xA4000FF0);
+    if (!m.ok) *err = "sem SYNC_FULL em 1 s";
+    return m;
+}
+void suite_xbus_dma(void) {
+    static const uint32_t gaps[] = {4000, 1000, 250, 60, 0};  // voltas (2 ciclos do RSP cada)
+    static const uint32_t lens[] = {64, 256, 1024};
+    const char *frame = "FoxSportsCollegeHoops99";
+    rsp_init();
+    data_cache_hit_writeback_invalidate(xdma_buf, sizeof xdma_buf);
+    out_begin("xbusdma");
+    out_printf("dir,len,gap,src,rep,count,cpu,pipe,ok,err\n");
+    for (int r = 0; r < 2; ++r) {
+        const char *err = rdp_idle() ? load(frame) : "RDP nao parou";
+        meas_t m = err ? (meas_t){0} : run_xbus();
+        out_printf("none,0,0,xbus,%d,0,%lu,%lu,%d,%s\n", r, (unsigned long)m.cpu, (unsigned long)m.pipe, m.ok, err ? err : "");
+    }
+    out_flush();
+    for (unsigned g = 0; g < sizeof gaps / sizeof gaps[0]; ++g) {
+        for (int dir = 1; dir >= 0; --dir) {  // escrita (DMEM -> RDRAM) primeiro
+            for (unsigned l = 0; l < sizeof lens / sizeof lens[0]; ++l) {
+                for (int src = 0; src < 2; ++src) {
+                    status("xbusdma %s %lu pausa %lu %s", dir ? "wr" : "rd", (unsigned long)lens[l], (unsigned long)gaps[g], src ? "xbus" : "rdram");
+                    for (int r = 0; r < 2; ++r) {
+                        uint32_t cnt;
+                        const char *err;
+                        meas_t m = xdma_one(frame, dir, lens[l], gaps[g], src, &cnt, &err);
+                        out_printf("%s,%lu,%lu,%s,%d,%lu,%lu,%lu,%d,%s\n", dir ? "wr" : "rd", (unsigned long)lens[l], (unsigned long)gaps[g],
+                                   src ? "xbus" : "rdram", r, (unsigned long)cnt, (unsigned long)m.cpu, (unsigned long)m.pipe, m.ok, err ? err : "");
+                        out_flush();
+                        if (err) {  // RDP travado: o resto nao mede nada
+                            out_end();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out_end();
+}
