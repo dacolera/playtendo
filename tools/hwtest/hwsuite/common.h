@@ -61,5 +61,6 @@ void suite_cpu(void);
 void suite_rsp(void);
 void suite_sync(void);
 void suite_rdp_extra(void);
+void suite_rdp_last(void);
 extern int run_no;
 void suite_io(void);

@@ -581,8 +581,16 @@ void suite_rdp_extra(void) {
     out_begin("rdpx");
     out_printf("kind,a,b,c,d,e,f,g,h\n");
     overwrite_list();
-    sync_continue();
     tlut_odd();
     distribution();
+    out_end();
+}
+
+// Por ultimo: no console o synccont deixa o RDP parado com comandos no buffer
+// (status 0xC0) e o que roda depois sai errado (TLUT, replays).
+void suite_rdp_last(void) {
+    out_begin("rdpsync");
+    out_printf("kind,a,b,c,d,e,f,g,h\n");
+    sync_continue();
     out_end();
 }

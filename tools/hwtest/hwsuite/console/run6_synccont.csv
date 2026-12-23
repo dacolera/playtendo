@@ -1,0 +1,9 @@
+# console run 6 (23/12/2026), synccont inside rdpx; status 0xC0 left the RDP stuck for later tests
+synccont,mode0,first_irq,126,status1,000000C0,second_irq,269,status2,000000C0,cur_words,9,a,16,b,0
+synccont,mode1,first_irq,105,status1,000000C0,second_irq,0,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode2,first_irq,115,status1,000000C0,second_irq,214,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode3,first_irq,105,status1,000000C0,second_irq,202,status2,000000C0,cur_words,9,a,16,b,16
+synccont,mode0,first_irq,126,status1,000000C0,second_irq,269,status2,000000C0,cur_words,9,a,16,b,0
+synccont,mode1,first_irq,136,status1,000000C0,second_irq,0,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode2,first_irq,105,status1,000000C0,second_irq,177,status2,000000C0,cur_words,9,a,0,b,16
+synccont,mode3,first_irq,116,status1,000000C0,second_irq,242,status2,000000C0,cur_words,9,a,16,b,16
