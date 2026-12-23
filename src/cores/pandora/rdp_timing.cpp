@@ -25,6 +25,19 @@ constexpr double kOnePrim = 48.0;
 // Cargas da TMEM: 0,43 ciclo por byte; cada linha do LOAD_TILE custa 6 mais
 // o maior entre os bytes e a latencia de ~20,6 ciclos da RDRAM.
 constexpr double kLoadByte = 0.43, kLoadRow = 6.0, kLoadLatency = 20.6;
+// Carga desalinhada: a RDRAM entrega a textura em blocos de 64 bytes, e o
+// trecho que comeca fora do limite de um bloco toca um bloco a mais. Cada
+// bloco a mais custa 18,3 ciclos (hwsuite loadgeo, execucoes 25 e 26:
+// LOAD_TILE de 20 linhas de 64 bytes, 1120 ciclos com a origem em 0x076050 e
+// 755 com ela em 0x06D180 ou em multiplos de 64 KB; o megabyte da origem nao
+// muda nada). O tamanho do bloco nao foi varrido: 0x10 e 0x30 dentro do
+// bloco dao o mesmo acrescimo, o que tambem serviria a blocos de 32 bytes.
+constexpr double kLoadBlock = 18.3;
+static double load_extra_blocks(uint64_t addr, uint64_t bytes) {
+    if (bytes == 0) return 0.0;
+    const uint64_t touched = ((addr + bytes - 1) >> 6) - (addr >> 6) + 1, least = (bytes + 63) >> 6;
+    return kLoadBlock * double(touched - least);
+}
 
 } // namespace
 
@@ -228,13 +241,17 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     switch (op) {
     case 0x33: {  // LOAD_BLOCK
         const uint64_t texels = (bits(w0, 12, 12) - bits(w0, 44, 12) + 1) & 0xFFF;
-        return whole(kWord + 12.0 + kLoadByte * double((texels << ti_size_) / 2));
+        const uint64_t bytes = (texels << ti_size_) / 2;
+        return whole(kWord + 12.0 + kLoadByte * double(bytes) + load_extra_blocks(ti_addr_, bytes));
     }
     case 0x34: {  // LOAD_TILE
         const uint64_t s0 = bits(w0, 44, 12) >> 2, t0 = bits(w0, 32, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, t1 = bits(w0, 0, 12) >> 2;
         const uint64_t cols = s1 >= s0 ? s1 - s0 + 1 : 1, lines = t1 >= t0 ? t1 - t0 + 1 : 1;
         const double row_bytes = double((cols << ti_size_) / 2);
-        return whole(kWord + double(lines) * (kLoadRow + std::max(row_bytes * kLoadByte, kLoadLatency)));
+        const uint64_t stride = (uint64_t(ti_width_) << ti_size_) / 2, rb = (cols << ti_size_) / 2;
+        double extra = 0.0;
+        for (uint64_t l = 0; l < lines; ++l) extra += load_extra_blocks(ti_addr_ + (t0 + l) * stride + ((s0 << ti_size_) / 2), rb);
+        return whole(kWord + double(lines) * (kLoadRow + std::max(row_bytes * kLoadByte, kLoadLatency)) + extra);
     }
     case 0x30: {  // LOAD_TLUT: 256 entradas = 310 ciclos
         const uint64_t s0 = bits(w0, 44, 12) >> 2, s1 = bits(w0, 12, 12) >> 2;
