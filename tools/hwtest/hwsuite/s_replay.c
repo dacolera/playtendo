@@ -1597,3 +1597,154 @@ void suite_syncn(void) {
     }
     out_end();
 }
+
+// Lote 4 (24/12): loadgeo e env2; ordem segura no main.
+
+// Estado limpo do DP entre suites (XBUS, freeze e flush desligados).
+void rdp_reset(void) {
+    DPC[3] = 0x1 | 0x4 | 0x10;
+}
+
+// loadgeo: carga de textura pela posicao na memoria. A telemetria mostrou o
+// contador de TMEM por carga 1,9 vez acima do esperado na tela parada do
+// World Driver (LOAD_TILE 32x20 de imagem de 160 de largura, textura no
+// quarto megabyte) e 1,5 vez no Batman, com o Fox dentro do esperado. Varre:
+// LOAD_BLOCK e LOAD_TILE de 1280 bytes, imagem de origem de 32, 160 e 640
+// de largura, origem em cada megabyte, imagem de cor no terceiro ou no
+// quarto megabyte, so cargas ou carga + retangulo 32x40 (amostra simples ou
+// o modo do World Driver: filtrado, com alpha compare). 40 cargas por linha.
+static int load_row(int op, uint32_t iw, uint32_t src, uint32_t fb, int pat, int setup_only) {
+    volatile uint64_t *L = UNCACHED(glist);
+    const uint32_t n = setup_only ? 0 : 40;
+    status("loadgeo %s iw %lu src %06lX fb %06lX pat %d", op ? "tile" : "block", (unsigned long)iw, (unsigned long)src, (unsigned long)fb, pat);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 319u) << 32) | fb;
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((320u << 2) << 12) | (64u << 2);
+    L[k++] = pat == 2 ? (((uint64_t)0xEF080C40u << 32) | 0x0F0A4005u) : ((uint64_t)0xEF000C3Fu << 32);
+    L[k++] = 0xFC119623FF2FFFFFull;
+    L[k++] = ((uint64_t)0xFA000000u << 32) | 0x80808080u;
+    L[k++] = ((uint64_t)0xF9000000u << 32) | 0x00000010u;  // SET_BLEND_COLOR (limiar do alpha compare)
+    for (uint32_t r = 0; r < n; ++r) {
+        L[k++] = ((uint64_t)(0xFD100000u | (iw - 1)) << 32) | (src + (r % 8) * 4096);
+        L[k++] = ((uint64_t)0xF5101000u << 32) | 0x07000000u;
+        L[k++] = 0xE600000000000000ull;
+        if (op) L[k++] = ((uint64_t)0xF4000000u << 32) | 0x07000000u | ((31u << 2) << 12) | (19u << 2);
+        else L[k++] = ((uint64_t)0xF3000000u << 32) | 0x07000000u | (639u << 12) | 0x100u;
+        L[k++] = 0xE700000000000000ull;
+        L[k++] = ((uint64_t)0xF5101000u << 32) | 0x00014050u;
+        L[k++] = ((uint64_t)0xF2000000u << 32) | ((31u << 2) << 12) | (19u << 2);
+        if (pat) {
+            const uint32_t x = (r % 8) * 32;
+            L[k++] = (uint64_t)(0xE4000000u | ((x + 32) << 2) << 12 | (40u << 2)) << 32 | ((uint64_t)(x << 2) << 12);
+            L[k++] = ((uint64_t)0x0200u << 16) | 0x0200u;
+        }
+    }
+    L[k++] = 0xE900000000000000ull;
+    meas_t m = {0};
+    if (rdp_idle()) {
+        disable_interrupts();
+        HW_MI_MODE = 0x800;
+        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = PhysicalAddr(glist);
+        DPC[1] = PhysicalAddr(glist) + k * 8;
+        m.ok = 1;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 2 * 46875000u) { m.ok = 0; break; }
+        m.cpu = C0_COUNT() - c0;
+        m.clock = DPC[4] & 0xFFFFFF;
+        m.cmd = DPC[5] & 0xFFFFFF;
+        m.pipe = DPC[6] & 0xFFFFFF;
+        m.tmem = DPC[7] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        enable_interrupts();
+    }
+    out_printf("%s,%lu,%06lX,%06lX,%d,%lu,%lu,%lu,%lu,%lu,%lu,%d\n", op ? "tile" : "block", (unsigned long)iw, (unsigned long)src, (unsigned long)fb, pat,
+               (unsigned long)n, (unsigned long)m.pipe, (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok);
+    out_flush();
+    return m.ok;
+}
+void suite_load_geo(void) {
+    const uint32_t srcs[] = {PhysicalAddr(recbuf), 0x1C0000, 0x2A0000, 0x3A0000};
+    static const uint32_t fbs[] = {0x200000, 0x300000};
+    static const uint32_t iws[] = {32, 160, 640};
+    // Dados nas origens (60 KB cada) e imagens de cor limpas.
+    for (int s = 0; s < 4; ++s) {
+        volatile uint16_t *t = (volatile uint16_t *)(0xA0000000u | srcs[s]);
+        for (uint32_t i = 0; i < 30000; ++i) t[i] = (uint16_t)((i * 2654435761u) >> 15 | 1);
+    }
+    for (int f = 0; f < 2; ++f) {
+        volatile uint32_t *c = (volatile uint32_t *)(0xA0000000u | fbs[f]);
+        for (uint32_t i = 0; i < 320 * 64 / 2; ++i) c[i] = 0;
+    }
+    out_begin("loadgeo");
+    out_printf("op,iw,src,fb,pat,n,pipe,clock,buf,tmem,cpu,ok\n");
+    for (int pat = 0; pat <= 2; ++pat) {
+        for (int f = 0; f < 2; ++f) {
+            for (int rep = 0; rep < 2; ++rep)
+                if (!load_row(1, 32, srcs[2], fbs[f], pat, 1)) goto done;
+            for (int s = 0; s < 4; ++s) {
+                if (!load_row(0, 32, srcs[s], fbs[f], pat, 0)) goto done;
+                for (int w = 0; w < 3; ++w)
+                    for (int rep = 0; rep < (pat == 0 ? 2 : 1); ++rep)
+                        if (!load_row(1, iws[w], srcs[s], fbs[f], pat, 0)) goto done;
+            }
+        }
+    }
+done:
+    out_end();
+}
+
+// env2: a lista da RDRAM com o video em outros modos (apagado, 640x480
+// entrelacado com e sem filtro, 320 com filtro) e com uma DMA do PI. O
+// Batman (640x480) e o World Driver (480 linhas) sao os mais lentos no
+// console em relacao ao modelo.
+void suite_env2(void) {
+    static const char *frames[] = {"telFox", "telWorldDriver", "telBatman"};
+    static const char *kn[] = {"none", "vi_off", "vi640", "vi640aa", "vi320aa", "pi_dma"};
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000, *PI = (volatile uint32_t *)0xA4600000;
+    out_begin("env2");
+    out_printf("name,env,rep,cpu,clock,buf,pipe,tmem,ok,err\n");
+    for (unsigned f = 0; f < 3; ++f)
+        for (int k = 0; k < 6; ++k)
+            for (int r = 0; r < 3; ++r) {
+                status("env2 %s %s", frames[f], kn[k]);
+                const char *err = rdp_idle() ? load(frames[f]) : "RDP nao parou";
+                meas_t m = {0};
+                if (!err) {
+                    const uint32_t vc = VI[0], vw = VI[2], vx = VI[12], vy = VI[13];
+                    disable_interrupts();
+                    if (k == 1) VI[0] = vc & ~3u;
+                    if (k == 2 || k == 3) {
+                        VI[2] = 640;
+                        VI[12] = 0x400;
+                        VI[13] = 0x800;
+                        VI[0] = (vc & ~0x300u) | 0x40u | (k == 2 ? 0x300u : 0u);
+                    }
+                    if (k == 4) VI[0] = vc & ~0x300u;
+                    if (k == 5) {
+                        while (PI[4] & 3) {}
+                        PI[0] = PhysicalAddr(recbuf);
+                        PI[1] = 0x10001000;
+                        PI[3] = 128 * 1024 - 1;
+                    }
+                    // Um campo inteiro no modo novo antes de medir.
+                    const uint32_t w0 = C0_COUNT();
+                    while (k >= 1 && k <= 4 && C0_COUNT() - w0 < 1600000) {}
+                    m = run();
+                    while (PI[4] & 3) {}
+                    PI[4] = 2;
+                    VI[2] = vw;
+                    VI[12] = vx;
+                    VI[13] = vy;
+                    VI[0] = vc;
+                    enable_interrupts();
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%lu,%lu,%lu,%d,%s\n", frames[f], kn[k], r, (unsigned long)m.cpu, (unsigned long)m.clock, (unsigned long)m.cmd,
+                           (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok, err ? err : "");
+                out_flush();
+            }
+    out_end();
+}
