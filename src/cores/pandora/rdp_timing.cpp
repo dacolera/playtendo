@@ -25,18 +25,23 @@ constexpr double kOnePrim = 48.0;
 // Cargas da TMEM: 0,43 ciclo por byte; cada linha do LOAD_TILE custa 6 mais
 // o maior entre os bytes e a latencia de ~20,6 ciclos da RDRAM.
 constexpr double kLoadByte = 0.43, kLoadRow = 6.0, kLoadLatency = 20.6;
-// Carga desalinhada: a RDRAM entrega a textura em blocos de 64 bytes, e o
-// trecho que comeca fora do limite de um bloco toca um bloco a mais. Cada
-// bloco a mais custa 18,3 ciclos (hwsuite loadgeo, execucoes 25 e 26:
-// LOAD_TILE de 20 linhas de 64 bytes, 1120 ciclos com a origem em 0x076050 e
-// 755 com ela em 0x06D180 ou em multiplos de 64 KB; o megabyte da origem nao
-// muda nada). O tamanho do bloco nao foi varrido: 0x10 e 0x30 dentro do
-// bloco dao o mesmo acrescimo, o que tambem serviria a blocos de 32 bytes.
-constexpr double kLoadBlock = 18.3;
-static double load_extra_blocks(uint64_t addr, uint64_t bytes) {
-    if (bytes == 0) return 0.0;
+// Cargas e o bloco de 64 bytes da RDRAM (hwsuite loadgeo e loadblk, execucoes
+// 25 a 27; o megabyte da origem nao muda nada).
+// LOAD_BLOCK: 17 ciclos a mais quando a origem nao comeca num bloco.
+// LOAD_TILE, linha de 32 bytes ou mais: se comeca em multiplo de 32 bytes e
+// nao toca mais blocos do que o minimo, custa 6,3 + 27,2 por bloco, menos
+// 4,3 quando o ultimo bloco e usado ate a metade (32 B 29,2, 64 B 33,5, 96 B
+// 56,4, 128 B 60,7). Senao custa 25,1 + 0,42 por byte (32 B 38,5, 64 B 52,0,
+// 96 B 65,4, 128 B 78,9), qualquer que seja o deslocamento. Linhas de menos
+// de 32 bytes nao foram varridas e seguem a regra antiga.
+constexpr double kLoadBlock = 17.0;
+static double load_tile_row(uint64_t addr, uint64_t bytes) {
     const uint64_t touched = ((addr + bytes - 1) >> 6) - (addr >> 6) + 1, least = (bytes + 63) >> 6;
-    return kLoadBlock * double(touched - least);
+    if ((addr & 31) == 0 && touched == least) {
+        const uint64_t rem = bytes & 63;
+        return 6.3 + 27.2 * double(least) - ((rem != 0 && rem <= 32) ? 4.3 : 0.0);
+    }
+    return 25.1 + 0.42 * double(bytes);
 }
 
 } // namespace
@@ -80,19 +85,38 @@ static double fill_row(double bytes) {
 // console. De 8 a 640 pixels: hwsuite texgeo (retangulos de 32 linhas; liso,
 // texturizado e pelo caminho do triangulo dao o mesmo numero, e a largura da
 // imagem muda menos de 2%). Em 1, 2, 4 e 16 pixels: hwsuite zclean (execucao
-// 25, retangulos de 32 linhas menos o de 1 linha); nessas larguras 2 ciclos
-// com leitura da imagem e copy nao foram medidos: o primeiro repete 1 ciclo
-// com leitura (sem leitura os dois modos dao o mesmo numero em 1 pixel) e o
-// copy segue a reta que ja valia. Entre os pontos a reta, fora deles a reta
-// do trecho vizinho.
+// 25, retangulos de 32 linhas menos o de 1 linha) e narrow (execucao 27: 2
+// ciclos com leitura da imagem e copy; o copy so foi medido de 4 pixels para
+// cima, e 1 e 2 repetem o de 4). Entre os pontos a reta, fora deles a reta do
+// trecho vizinho.
 constexpr int kRowN = 9;
 struct RowTable { double c[kRowN]; };
 constexpr double kRowPx[kRowN] = {1, 2, 4, 8, 16, 32, 128, 320, 640};
 constexpr RowTable kRow1c = {{13.4, 13.4, 16.5, 23.0, 29.1, 45.7, 144.9, 345.0, 679.4}};
 constexpr RowTable kRow1cImrd = {{40.1, 45.0, 47.1, 44.7, 60.2, 94.9, 280.8, 693.3, 1384.9}};
 constexpr RowTable kRow2c = {{13.4, 16.5, 18.5, 22.7, 47.1, 78.2, 273.2, 662.3, 1321.6}};
-constexpr RowTable kRow2cImrd = {{40.1, 45.0, 47.1, 49.1, 70.7, 113.8, 294.7, 687.7, 1347.4}};
-constexpr RowTable kRowCopy = {{19.6, 19.9, 20.4, 21.4, 23.5, 27.6, 86.8, 212.8, 425.3}};
+constexpr RowTable kRow2cImrd = {{40.3, 45.3, 47.4, 49.1, 58.5, 113.8, 294.7, 687.7, 1347.4}};
+constexpr RowTable kRowCopy = {{21.0, 21.0, 21.0, 20.8, 20.9, 27.6, 86.8, 212.8, 425.3}};
+// Linha estreita com Z numa imagem de 16 bits (hwsuite narrow, execucao 27,
+// retangulo e triangulo iguais): ciclos por linha em 1, 2, 4, 8 e 16 pixels.
+// De 16 a 32 pixels a reta ate a formula geral. Passar ou falhar no teste da
+// o mesmo numero nessas larguras. Sem medicao: comparacao sem escrita com
+// leitura da imagem ou em 2 ciclos, e escrita sem comparacao; usam a tabela
+// do modo mais proximo.
+struct ZNarrow { double c[5]; };
+constexpr ZNarrow kZ1c = {{28.9, 34.2, 34.9, 29.3, 47.8}};
+constexpr ZNarrow kZ1cCmp = {{47.3, 53.6, 55.6, 50.0, 67.5}};
+constexpr ZNarrow kZ1cImrd = {{53.9, 57.8, 54.2, 56.4, 77.7}};
+constexpr ZNarrow kZ2c = {{34.2, 34.6, 28.4, 29.0, 50.4}};
+constexpr ZNarrow kZ2cImrd = {{52.0, 52.0, 54.0, 56.1, 80.4}};
+static double z_narrow(const ZNarrow& t, double px, double at32) {
+    if (px <= 1.0) return t.c[0];
+    if (px >= 16.0) return t.c[4] + (at32 - t.c[4]) * (px - 16.0) / 16.0;
+    int i = 0;
+    double lo = 1.0;
+    while (px > lo * 2) lo *= 2, ++i;
+    return t.c[i] + (t.c[i + 1] - t.c[i]) * (px - lo) / lo;
+}
 static double row_table(const RowTable& t, double px) {
     int i = 0;
     while (i < kRowN - 2 && px > kRowPx[i + 1]) ++i;
@@ -109,7 +133,8 @@ static double row_table(const RowTable& t, double px) {
 //   com o tamanho da cor), leitura do Z 1,31, escrita do Z 0,61 e, com cor
 //   e Z no mesmo banco de 1 MB, mais 0,75 quando o Z e escrito e 0,33 quando
 //   so e comparado (zclean: linha de 320 so com comparacao custa 833). A base e 14, mais 12 com leitura da
-//   imagem e 8 com Z; com Z uma linha nunca custa menos de 62; copy: 8 +
+//   imagem e 8 com Z; com Z uma linha nunca custa menos de 62 (abaixo de 32
+//   pixels em 16 bits vale a tabela de linhas estreitas); copy: 8 +
 //   0,29 por byte.
 // O Z conta como se todo pixel passasse no teste (texgeo: com todos passando
 // a linha de 320 custa 1175, o modelo da 1171). A linha em que todos falham
@@ -140,7 +165,12 @@ double RdpTiming::line(double px, bool rect) const {
         if ((ci_addr_ >> 20) == (zi_addr_ >> 20)) mem += zw ? 0.75 : 0.33;
     }
     const double pipe = cycle == 1 ? 2.0 : 1.0;
-    const double c = base + px * std::max(pipe, mem);
+    const double slope = std::max(pipe, mem);
+    if ((zr || zw) && ci_size_ == 2 && px < 32.0) {
+        const ZNarrow& t = cycle == 1 ? (imrd ? kZ2cImrd : kZ2c) : imrd ? kZ1cImrd : (zr && !zw) ? kZ1cCmp : kZ1c;
+        return z_narrow(t, px, std::max(base + 32.0 * slope, 62.0));
+    }
+    const double c = base + px * slope;
     return (zr || zw) ? std::max(c, 62.0) : c;
 }
 
@@ -202,17 +232,25 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     }
     case 0x24: case 0x25: case 0x36: {
         double x0 = bits(w0, 12, 12) / 4.0, y0 = bits(w0, 0, 12) / 4.0, x1 = bits(w0, 44, 12) / 4.0, y1 = bits(w0, 32, 12) / 4.0;
+        // Linhas: toda linha de varredura com algum quarto de pixel coberto
+        // e desenhada e custa a linha inteira (hwsuite split, execucao 27:
+        // 299 retangulos de 439 pixels com menos de 1 pixel de altura custam
+        // 515 ciclos cada no console). Fill e copy incluem a linha de YL.
+        int64_t yq0 = int64_t(bits(w0, 0, 12)), yq1 = int64_t(bits(w0, 32, 12));
         if (cycle >= 2) {  // fill e copy incluem a borda
             x1 += 1;
             y1 += 1;
+            yq1 = (yq1 & ~int64_t(3)) + 4;
         }
+        yq0 = std::max(yq0, int64_t(sy0 * 4));
+        yq1 = std::min(yq1, int64_t(sy1 * 4));
         x0 = std::max(x0, sx0);
         x1 = std::min(x1, sx1);
         y0 = std::max(y0, sy0);
         y1 = std::min(y1, sy1);
         const double words = op == 0x36 ? 1 : 2;
         if (x1 <= x0 || y1 <= y0) return whole(kPrim + kWord * words);
-        const double rows = std::floor(y1 - y0);
+        const double rows = yq1 > yq0 ? double(((yq1 - 1) >> 2) - (yq0 >> 2) + 1) : 0.0;
         draw_traffic();
         if (cycle == 3) {
             // Fill: cada linha que comeca numa pagina de 2 KB da RDRAM
@@ -242,16 +280,17 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     case 0x33: {  // LOAD_BLOCK
         const uint64_t texels = (bits(w0, 12, 12) - bits(w0, 44, 12) + 1) & 0xFFF;
         const uint64_t bytes = (texels << ti_size_) / 2;
-        return whole(kWord + 12.0 + kLoadByte * double(bytes) + load_extra_blocks(ti_addr_, bytes));
+        return whole(kWord + 12.0 + kLoadByte * double(bytes) + ((ti_addr_ & 63) ? kLoadBlock : 0.0));
     }
     case 0x34: {  // LOAD_TILE
         const uint64_t s0 = bits(w0, 44, 12) >> 2, t0 = bits(w0, 32, 12) >> 2, s1 = bits(w0, 12, 12) >> 2, t1 = bits(w0, 0, 12) >> 2;
         const uint64_t cols = s1 >= s0 ? s1 - s0 + 1 : 1, lines = t1 >= t0 ? t1 - t0 + 1 : 1;
         const double row_bytes = double((cols << ti_size_) / 2);
         const uint64_t stride = (uint64_t(ti_width_) << ti_size_) / 2, rb = (cols << ti_size_) / 2;
-        double extra = 0.0;
-        for (uint64_t l = 0; l < lines; ++l) extra += load_extra_blocks(ti_addr_ + (t0 + l) * stride + ((s0 << ti_size_) / 2), rb);
-        return whole(kWord + double(lines) * (kLoadRow + std::max(row_bytes * kLoadByte, kLoadLatency)) + extra);
+        if (rb < 32) return whole(kWord + double(lines) * (kLoadRow + std::max(row_bytes * kLoadByte, kLoadLatency)));
+        double sum = 0.0;
+        for (uint64_t l = 0; l < lines; ++l) sum += load_tile_row(ti_addr_ + (t0 + l) * stride + ((s0 << ti_size_) / 2), rb);
+        return whole(kWord + sum);
     }
     case 0x30: {  // LOAD_TLUT: 256 entradas = 310 ciclos
         const uint64_t s0 = bits(w0, 44, 12) >> 2, s1 = bits(w0, 12, 12) >> 2;

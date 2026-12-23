@@ -1,0 +1,10 @@
+kind,n,path,half,rep,cpu,clock,buf,pipe,ok
+copy,256,dmem,0,0,7199,0,0,0,1
+copy,256,rdram,0,0,11209,0,0,0,1
+copy,256,dmem,0,1,7142,0,0,0,1
+copy,256,rdram,0,1,11160,0,0,0,1
+copy,256,dmem,0,2,7118,0,0,0,1
+copy,256,rdram,0,2,11218,0,0,0,1
+copy,256,dmem,0,3,7106,0,0,0,1
+copy,256,rdram,0,3,11202,0,0,0,1
+nop,64,rdram,0,0,0,0,0,0,0
