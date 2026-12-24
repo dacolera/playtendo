@@ -1179,6 +1179,7 @@ static int tex_once, tex_half;  // um desenho so; Z inicial alternado (pixels im
 // esquerda, 3 a 6 blocos alternados de 8, 16, 32 e 64 pixels, 7 linhas
 // impares, 8 tres quartos da direita, 9 tres de cada quatro pixels.
 static int tex_zpat;
+static uint32_t tex_coff, tex_zoff;  // deslocamento em bytes da imagem de cor e do Z (lote 6)
 static uint32_t tex_zw, tex_zs;
 static int zfails(uint32_t i) {
     const uint32_t x = i % tex_zs, y = i / tex_zs;
@@ -1192,12 +1193,15 @@ static int zfails(uint32_t i) {
     case 7: return y & 1;
     case 8: return x >= tex_zw / 4;
     case 9: return (x & 3) != 0;
+    case 10: return ((x + 8) >> 4) & 1;
+    case 11: return ((x + 16) >> 5) & 1;
     default: return 0;
     }
 }
 static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, uint32_t H, int setup_only) {
     static const char *tn[] = {"-", "rgba16", "i4", "i4const"};
     volatile uint64_t *L = UNCACHED(glist);
+    uint8_t *const tfbp = tfb + tex_coff, *const tzbp = tzb + tex_zoff;
     const uint32_t cyc = (M->hi >> 20) & 3;
     uint32_t n = setup_only ? 0 : (H == 1 ? 32768u : 131072u) / (W * H);
     if (!setup_only && n > 1500) n = 1500;
@@ -1207,15 +1211,15 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
     // Buffers: cor 0x5555; Z no maximo (passa) ou zero (falha).
     const uint32_t bytes = S * 2 * H;
     const uint16_t zinit = M->z == 2 ? 0x0000 : 0xFFFC;
-    uint16_t *cf = (uint16_t *)tfb, *zf = (uint16_t *)tzb;
+    uint16_t *cf = (uint16_t *)tfbp, *zf = (uint16_t *)tzbp;
     tex_zw = W, tex_zs = S;
     for (uint32_t i = 0; i < bytes / 2; ++i) cf[i] = 0x5555, zf[i] = zfails(i) ? 0 : zinit;
-    data_cache_hit_writeback_invalidate(tfb, bytes);
-    data_cache_hit_writeback_invalidate(tzb, bytes);
+    data_cache_hit_writeback_invalidate(tfbp, bytes);
+    data_cache_hit_writeback_invalidate(tzbp, bytes);
     uint32_t k = 0;
     L[k++] = 0xE700000000000000ull;
-    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | (S - 1)) << 32) | PhysicalAddr(tfb);
-    L[k++] = ((uint64_t)0xFE000000u << 32) | PhysicalAddr(tzb);
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | (S - 1)) << 32) | PhysicalAddr(tfbp);
+    L[k++] = ((uint64_t)0xFE000000u << 32) | PhysicalAddr(tzbp);
     L[k++] = ((uint64_t)0xED000000u << 32) | ((W << 2) << 12) | (H << 2);
     L[k++] = ((uint64_t)M->hi << 32) | M->lo;
     L[k++] = tex ? 0xFC119623FF2FFFFFull : 0xFCFFFFFFFFFDF6FBull;
@@ -1292,7 +1296,7 @@ static int tex_row(int tri, const tmode_t *M, int tex, uint32_t W, uint32_t S, u
         enable_interrupts();
     }
     // Pixels: quantos mudaram e a soma de cada buffer (linhas 0..H-1).
-    const volatile uint16_t *uc = UNCACHED(tfb), *uz = UNCACHED(tzb);
+    const volatile uint16_t *uc = UNCACHED(tfbp), *uz = UNCACHED(tzbp);
     uint32_t wr = 0, zwr = 0, sc = 0, sz = 0;
     for (uint32_t i = 0; i < bytes / 2; ++i) {
         const uint16_t a = uc[i], b = uz[i];
@@ -2097,5 +2101,160 @@ void suite_xbusn(void) {
 done:
     XHALF = keep;
     rdp_reset();
+    out_end();
+}
+
+// Lote 6 (25/12): loaddxt, zrun2, cpuwr. O vigeo e o xbusn do lote 5 nao
+// rodaram no console (uma variante da suite split travou o RDP antes).
+
+// loaddxt: LOAD_BLOCK pelo tamanho da linha na TMEM (dxt) e LOAD_TLUT. Na
+// suite split o LOAD_BLOCK de duas cenas custou cerca de 3 vezes o modelo,
+// e os testes anteriores so usaram dxt 0x100 (linhas de 64 bytes).
+static int loaddxt_row(int op, uint32_t texels, uint32_t dxt, uint32_t line, uint32_t off) {
+    volatile uint64_t *L = UNCACHED(glist);
+    const uint32_t n = 40, src = 0x2A0000 + off;
+    status("loaddxt %s n %lu dxt %03lX off %lu", op ? "tlut" : "block", (unsigned long)texels, (unsigned long)dxt, (unsigned long)off);
+    uint32_t k = 0;
+    L[k++] = 0xE700000000000000ull;
+    L[k++] = ((uint64_t)(0xFF000000u | 2u << 19 | 319u) << 32) | 0x200000u;
+    L[k++] = ((uint64_t)0xED000000u << 32) | ((320u << 2) << 12) | (64u << 2);
+    L[k++] = (uint64_t)0xEF000C3Fu << 32;
+    for (uint32_t r = 0; r < n; ++r) {
+        L[k++] = ((uint64_t)0xFD100000u << 32) | (src + (r % 8) * 4096);
+        if (op) {
+            L[k++] = ((uint64_t)0xF5000100u << 32) | 0x07000000u;
+            L[k++] = 0xE600000000000000ull;
+            L[k++] = ((uint64_t)0xF0000000u << 32) | 0x07000000u | (((texels - 1) << 2) << 12);
+        } else {
+            L[k++] = ((uint64_t)(0xF5100000u | line << 9) << 32) | 0x07000000u;
+            L[k++] = 0xE600000000000000ull;
+            L[k++] = ((uint64_t)0xF3000000u << 32) | 0x07000000u | ((texels - 1) << 12) | dxt;
+        }
+        L[k++] = 0xE700000000000000ull;
+    }
+    L[k++] = 0xE900000000000000ull;
+    meas_t m = {0};
+    if (rdp_idle()) {
+        disable_interrupts();
+        HW_MI_MODE = 0x800;
+        DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = PhysicalAddr(glist);
+        DPC[1] = PhysicalAddr(glist) + k * 8;
+        m.ok = 1;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 2 * 46875000u) { m.ok = 0; break; }
+        m.cpu = C0_COUNT() - c0;
+        m.clock = DPC[4] & 0xFFFFFF;
+        m.cmd = DPC[5] & 0xFFFFFF;
+        m.pipe = DPC[6] & 0xFFFFFF;
+        m.tmem = DPC[7] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        enable_interrupts();
+    }
+    out_printf("%s,%lu,%03lX,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%d\n", op ? "tlut" : "block", (unsigned long)texels, (unsigned long)dxt, (unsigned long)line, (unsigned long)off,
+               (unsigned long)n, (unsigned long)m.pipe, (unsigned long)m.clock, (unsigned long)m.cmd, (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok);
+    out_flush();
+    return m.ok;
+}
+void suite_load_dxt(void) {
+    static const uint32_t dxts[] = {0x000, 0x020, 0x040, 0x080, 0x100, 0x200, 0x400, 0x800};
+    static const uint32_t tex[] = {256, 704, 1024};
+    static const uint32_t offs[] = {0, 8};
+    static const uint32_t tl[] = {16, 64, 256};
+    static const uint32_t toffs[] = {0, 8, 16, 32};
+    volatile uint16_t *t = (volatile uint16_t *)(0xA0000000u | 0x2A0000);
+    for (uint32_t i = 0; i < 32000; ++i) t[i] = (uint16_t)((i * 2654435761u) >> 15 | 1);
+    out_begin("loaddxt");
+    out_printf("op,texels,dxt,line,off,n,pipe,clock,buf,tmem,cpu,ok\n");
+    for (unsigned c = 0; c < 3; ++c)
+        for (unsigned o = 0; o < 4; ++o)
+            for (int rep = 0; rep < 2; ++rep)
+                if (!loaddxt_row(1, tl[c], 0, 0, toffs[o])) goto done;
+    for (unsigned x = 0; x < 3; ++x)
+        for (unsigned d = 0; d < 8; ++d)
+            for (unsigned o = 0; o < 2; ++o)
+                for (int rep = 0; rep < 2; ++rep) {
+                    const uint32_t line = dxts[d] ? 2048 / dxts[d] : 8;
+                    if (!loaddxt_row(0, tex[x], dxts[d], line, offs[o])) goto done;
+                }
+    // A linha do tile separada do dxt: linha fixa de 8 palavras.
+    for (unsigned d = 5; d < 8; ++d)
+        for (int rep = 0; rep < 2; ++rep)
+            if (!loaddxt_row(0, 1024, dxts[d], 8, 0)) goto done;
+done:
+    out_end();
+}
+
+// zrun2: o desconto do Z reprovado vale em trechos de 16 pixels (lote 5).
+// O trecho segue o endereco na memoria ou a posicao na tela? Blocos de 16
+// reprovados, alinhados e deslocados de 8 pixels, com a imagem de cor e a
+// do Z comecando no limite de 64 bytes ou 16 bytes depois.
+void suite_zrun2(void) {
+    static const struct { const char *n; uint32_t hi, lo; } M[] = {
+        {"1c_z", 0xEF000C3Fu, 0x00000034u}, {"1c_zcmp", 0xEF000C3Fu, 0x00000014u}, {"1c_z_imrd", 0xEF000C3Fu, 0x00504374u}, {"2c_z", 0xEF100C3Fu, 0x00000034u}};
+    static const int pats[] = {4, 10, 5, 11, 0};
+    static const uint32_t offs[][2] = {{0, 0}, {16, 16}, {0, 16}, {16, 0}, {32, 32}};
+    static char name[5][5][4][28];
+    out_begin("zrun2");
+    out_printf("kind,mode,tex,w,s,h,n,pipe,clock,buf,tmem,cpu,ok,wr,zwr,sum_c,sum_z\n");
+    tex_once = 1;
+    for (unsigned pi = 0; pi < 5; ++pi)
+        for (unsigned oi = 0; oi < 5; ++oi)
+            for (unsigned mi = 0; mi < 4; ++mi) {
+                snprintf(name[pi][oi][mi], sizeof name[pi][oi][mi], "%s_p%d_c%lu_z%lu", M[mi].n, pats[pi], (unsigned long)offs[oi][0], (unsigned long)offs[oi][1]);
+                const tmode_t T = {name[pi][oi][mi], M[mi].hi, M[mi].lo, 1};
+                tex_zpat = pats[pi];
+                tex_coff = offs[oi][0];
+                tex_zoff = offs[oi][1];
+                if (mi == 0 && !tex_row(0, &T, 0, 8, 320, 1, 1)) goto done;
+                for (int rep = 0; rep < 2; ++rep)
+                    if (!tex_row(0, &T, 0, 320, 320, 32, 0)) goto done;
+            }
+done:
+    tex_once = tex_zpat = 0;
+    tex_coff = tex_zoff = 0;
+    out_end();
+}
+
+// cpuwr: quanto a CPU leva em 256 leituras ou escritas em cada regiao. No
+// lote 5 a copia de 256 palavras levou 7100 ticks para a DMEM e 11200 para
+// a RDRAM no console, contra 5000 e 8800 no Pandora.
+static uint32_t cpuwr_stack;
+static uint32_t __attribute__((noinline)) cpuwr_loop(volatile uint32_t *p, uint32_t mask, int wr) {
+    uint32_t acc = 0;
+    const uint32_t c0 = C0_COUNT();
+    if (wr)
+        for (uint32_t i = 0; i < 256; ++i) p[i & mask] = i;
+    else
+        for (uint32_t i = 0; i < 256; ++i) acc += p[i & mask];
+    const uint32_t c = C0_COUNT() - c0;
+    cpuwr_stack = acc;
+    return c;
+}
+void suite_cpuwr(void) {
+    static uint32_t cached[256] __attribute__((aligned(32)));
+    static uint32_t uncached[256] __attribute__((aligned(32)));
+    static const struct { const char *n; uint32_t addr, mask; int wr; } K[] = {
+        {"rdram_c_rd", 1, 255, 0}, {"rdram_c_wr", 1, 255, 1}, {"rdram_c_rd_same", 1, 0, 0},
+        {"rdram_u_rd", 2, 255, 0}, {"rdram_u_wr", 2, 255, 1}, {"rdram_u_rd_same", 2, 0, 0}, {"rdram_u_wr_same", 2, 0, 1},
+        {"dmem_rd", 0xA4000000, 255, 0}, {"dmem_wr", 0xA4000000, 255, 1}, {"dmem_wr_same", 0xA4000000, 0, 1},
+        {"imem_rd", 0xA4001000, 255, 0}, {"imem_wr", 0xA4001000, 255, 1},
+        {"sp_status_rd", 0xA4040010, 0, 0}, {"dpc_status_rd", 0xA410000C, 0, 0}, {"dpc_clock_rd", 0xA4100010, 0, 0}, {"mi_intr_rd", 0xA4300008, 0, 0},
+        {"vi_current_rd", 0xA4400010, 0, 0}, {"ai_status_rd", 0xA450000C, 0, 0}, {"pi_status_rd", 0xA4600010, 0, 0}, {"si_status_rd", 0xA4800018, 0, 0},
+        {"ri_select_rd", 0xA470000C, 0, 0}, {"rom_rd", 0xB0000040, 255, 0}, {"rom_rd_same", 0xB0000040, 0, 0}};
+    out_begin("cpuwr");
+    out_printf("region,rep,ticks\n");
+    for (unsigned k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        status("cpuwr %s", K[k].n);
+        volatile uint32_t *p = K[k].addr == 1 ? (volatile uint32_t *)cached : K[k].addr == 2 ? (volatile uint32_t *)UNCACHED(uncached) : (volatile uint32_t *)K[k].addr;
+        for (int r = 0; r < 5; ++r) {
+            disable_interrupts();
+            const uint32_t c = cpuwr_loop(p, K[k].mask, K[k].wr);
+            enable_interrupts();
+            out_printf("%s,%d,%lu\n", K[k].n, r, (unsigned long)c);
+        }
+        out_flush();
+    }
     out_end();
 }
