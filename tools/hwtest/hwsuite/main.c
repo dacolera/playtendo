@@ -159,6 +159,19 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch7.h")
+    // So CPU e RSP primeiro (nao tocam no RDP); depois a CPU com troca de modo
+    // de video, e por ultimo as cenas, sem nenhuma alteracao nos comandos.
+    status("lote 7: cpu2, dmiss2, rsp2, cpuvi, vireal");
+    suite_cpu2();
+    suite_dmiss2();
+    suite_rsp2();
+    suite_cpuvi();
+    rdp_reset();
+    suite_vireal();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch6.h")
     // A suite do video primeiro: e a que mais importa e o teste equivalente
     // ja rodou inteiro no console. Nenhuma variante de cena com comandos
