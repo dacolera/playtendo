@@ -292,10 +292,10 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
         for (uint64_t l = 0; l < lines; ++l) sum += load_tile_row(ti_addr_ + (t0 + l) * stride + ((s0 << ti_size_) / 2), rb);
         return whole(kWord + sum);
     }
-    case 0x30: {  // LOAD_TLUT: 256 entradas = 310 ciclos
+    case 0x30: {  // LOAD_TLUT (hwsuite loaddxt, execucao 28): 16 entradas 50, 64 105, 256 314; o deslocamento da origem nao muda
         const uint64_t s0 = bits(w0, 44, 12) >> 2, s1 = bits(w0, 12, 12) >> 2;
         const uint64_t n = s1 >= s0 ? s1 - s0 + 1 : 1;
-        return whole(kWord + 51.0 + double(n));
+        return whole(kWord + 32.4 + 1.1 * double(n));
     }
     default:
         break;
