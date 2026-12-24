@@ -2258,3 +2258,129 @@ void suite_cpuwr(void) {
     }
     out_end();
 }
+
+// ---------------------------------------------------------------- lote 7
+
+// Um trabalho medido num modo de video: troca os registradores no intervalo
+// vertical, espera um campo no modo novo, comeca na linha pedida (0: logo
+// depois da troca, ainda no intervalo vertical) e volta ao modo de antes.
+static const char *vig_with(const vicfg_t *c, uint32_t start_line, void (*work)(void *), void *arg, uint32_t *l0, uint32_t *l1, uint32_t *ctl, uint32_t *org) {
+    volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
+    disable_interrupts();
+    const uint32_t vc = VI[0], vo = VI[1], vw = VI[2], vh = VI[9], vv = VI[10], vx = VI[12], vy = VI[13];
+    int alive = vig_wait_vblank();
+    *ctl = (vc & ~0x1035Cu) | c->ctrl;
+    VI[2] = c->width;
+    VI[12] = c->xs;
+    VI[13] = c->ys;
+    if (c->hv) VI[9] = c->hv;
+    if (c->vv) VI[10] = c->vv;
+    if (c->org) VI[1] = ci_addr;
+    VI[0] = *ctl;
+    *org = c->org ? ci_addr : vo;
+    const uint32_t w0 = C0_COUNT();
+    while (C0_COUNT() - w0 < 1600000) {}
+    alive &= start_line ? vig_wait_line(start_line) : vig_wait_vblank();
+    *l0 = VI[4] & 0x3FF;
+    work(arg);
+    *l1 = VI[4] & 0x3FF;
+    alive &= vig_wait_vblank();
+    VI[2] = vw;
+    VI[12] = vx;
+    VI[13] = vy;
+    VI[9] = vh;
+    VI[10] = vv;
+    VI[1] = vo;
+    VI[0] = vc;
+    enable_interrupts();
+    return alive ? NULL : "VI nao andou";
+}
+
+// vireal: cada cena no modo de video que o jogo usa (registradores lidos do
+// jogo), com a origem do VI no banco de sempre e no banco da imagem de cor,
+// e no modo sem filtro como base. As cenas e as trocas de modo ja rodaram
+// no console (replay do lote 4, vigeo do lote 6); nenhuma cena e alterada.
+static void vr_work(void *arg) { *(meas_t *)arg = run(); }
+void suite_vireal(void) {
+    static const struct { const char *frame; vicfg_t c; } G[] = {
+        {"telBatman", {"real", 0x10050, 640, 0x400, 0x02000800, 0, 0x002301FD, 0}},
+        {"telWorldDriver", {"real", 0x10044, 320, 0x200, 0x02000800, 0, 0, 0}},
+        {"telPaperMario", {"real", 0x10010, 320, 0x200, 0x400, 0, 0, 0}},
+        {"telFox", {"real", 0x10010, 640, 0x400, 0x400, 0, 0, 0}},
+        {"telGoldenEye", {"real", 0x10014, 440, 0x2C0, 0x580, 0, 0, 0}},
+        {"telISS2000", {"real", 0x10010, 320, 0x200, 0x400, 0, 0, 0}},
+        {"telFZero", {"real", 0x00100, 320, 0x200, 0x400, 0, 0, 0}},
+        {"telMischief", {"real", 0x00110, 320, 0x200, 0x400, 0x007602F6, 0x002D0207, 0}}};
+    static const vicfg_t base = {"aa3_320", 0x300, 320, 0x200, 0x400, 0, 0, 0};
+    out_begin("vireal");
+    out_printf("name,cfg,rep,cpu,clock,buf,pipe,tmem,ok,line0,line1,ctrl,vi_origin,ci_addr,err\n");
+    for (unsigned g = 0; g < sizeof G / sizeof G[0]; ++g)
+        for (int k = 0; k < 3; ++k)
+            for (int r = 0; r < 2; ++r) {
+                vicfg_t c = k == 2 ? base : G[g].c;
+                if (k == 1) { c.org = 1; c.name = "real_orgci"; }
+                status("vireal %s %s", G[g].frame, c.name);
+                const char *err = rdp_idle() ? load(G[g].frame) : "RDP nao parou";
+                meas_t m = {0};
+                uint32_t l0 = 0, l1 = 0, ctl = 0, org = 0;
+                if (!err) {
+                    err = vig_with(&c, 0x30, vr_work, &m, &l0, &l1, &ctl, &org);
+                    if (!m.ok) err = "sem SYNC_FULL em 1 s";
+                }
+                out_printf("%s,%s,%d,%lu,%lu,%lu,%lu,%lu,%d,%lu,%lu,%08lX,%06lX,%06lX,%s\n", G[g].frame, c.name, r, (unsigned long)m.cpu, (unsigned long)m.clock,
+                           (unsigned long)m.cmd, (unsigned long)m.pipe, (unsigned long)m.tmem, m.ok, (unsigned long)l0, (unsigned long)l1, (unsigned long)ctl,
+                           (unsigned long)org, (unsigned long)ci_addr, err ? err : "");
+                out_flush();
+            }
+    out_end();
+}
+
+// cpuvi: o filtro do video atrasa tambem a CPU? Lacos de CPU (so contas,
+// RDRAM sem cache, faltas do cache de dados) em tres modos de video, longos
+// (mais de um campo) e curtos (comecando na area visivel e no intervalo
+// vertical). O RDP fica parado.
+typedef struct { int kind; uint32_t n, ticks; } cvjob_t;
+static void cv_work(void *arg) {
+    cvjob_t *j = (cvjob_t *)arg;
+    uint32_t c0, c1, n = j->n;
+    void *p = j->kind == 3 ? (void *)0x80380000 : UNCACHED(0x80380000);
+    switch (j->kind) {
+    case 0:  // so contas: 3 instrucoes por volta
+        asm volatile(".set push\n.set noreorder\nmfc0 %0, $9\n1:\naddiu %2, %2, -1\nbnez %2, 1b\nnop\nmfc0 %1, $9\n.set pop\n" : "=&r"(c0), "=&r"(c1), "+r"(n));
+        break;
+    case 1:  // leitura sem cache
+        asm volatile(".set push\n.set noreorder\nmfc0 %0, $9\n1:\nlw $t0, 0(%3)\naddiu %2, %2, -1\nbnez %2, 1b\nnop\nmfc0 %1, $9\n.set pop\n"
+                     : "=&r"(c0), "=&r"(c1), "+r"(n) : "r"(p) : "t0", "memory");
+        break;
+    case 2:  // escrita sem cache
+        asm volatile(".set push\n.set noreorder\nmfc0 %0, $9\n1:\nsw $zero, 0(%3)\naddiu %2, %2, -1\nbnez %2, 1b\nnop\nmfc0 %1, $9\n.set pop\n"
+                     : "=&r"(c0), "=&r"(c1), "+r"(n) : "r"(p) : "memory");
+        break;
+    default:  // faltas do cache de dados: uma linha nova por volta, 64 KB em roda
+        asm volatile(".set push\n.set noreorder\nmfc0 %0, $9\n1:\nlw $t0, 0(%3)\naddiu %2, %2, -1\naddiu %3, %3, 16\nandi $t1, %2, 0xFFF\nbnez $t1, 2f\nnop\naddiu %3, %3, -0x8000\naddiu %3, %3, -0x8000\n2:\nbnez %2, 1b\nnop\nmfc0 %1, $9\n.set pop\n"
+                     : "=&r"(c0), "=&r"(c1), "+r"(n), "+r"(p) : : "t0", "t1", "memory");
+        break;
+    }
+    j->ticks = c1 - c0;
+}
+void suite_cpuvi(void) {
+    static const vicfg_t C[] = {{"aa3_320", 0x300, 320, 0x200, 0x400, 0, 0, 0},
+                                {"aa0_320", 0x000, 320, 0x200, 0x400, 0, 0, 0},
+                                {"aa0_640i", 0x040, 640, 0x400, 0x02000800, 0, 0, 0}};
+    static const char *kinds[] = {"alu", "urd", "uwr", "dmiss"};
+    static const uint32_t nlong[] = {600000, 50000, 100000, 49152}, nshort[] = {3000, 256, 512, 256};
+    out_begin("cpuvi");
+    out_printf("cfg,work,phase,rep,n,ticks,line0,line1,ctrl,err\n");
+    for (unsigned k = 0; k < sizeof C / sizeof C[0]; ++k)
+        for (int w = 0; w < 4; ++w)
+            for (int ph = 0; ph < 3; ++ph)
+                for (int r = 0; r < 2; ++r) {
+                    status("cpuvi %s %s %d", C[k].name, kinds[w], ph);
+                    cvjob_t j = {w, ph == 0 ? nlong[w] : nshort[w], 0};
+                    uint32_t l0 = 0, l1 = 0, ctl = 0, org = 0;
+                    const char *err = vig_with(&C[k], ph == 0 ? 0x30 : ph == 1 ? 0x80 : 0, cv_work, &j, &l0, &l1, &ctl, &org);
+                    out_printf("%s,%s,%s,%d,%lu,%lu,%lu,%lu,%08lX,%s\n", C[k].name, kinds[w], ph == 0 ? "long" : ph == 1 ? "visible" : "vblank", r,
+                               (unsigned long)j.n, (unsigned long)j.ticks, (unsigned long)l0, (unsigned long)l1, (unsigned long)ctl, err ? err : "");
+                }
+    out_end();
+}
