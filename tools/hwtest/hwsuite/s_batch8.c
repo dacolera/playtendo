@@ -217,6 +217,59 @@ void suite_cpu3(void) {
     out_end();
 }
 
+// ---------------------------------------------------------------- wgap
+
+// Falta no cache de dados com a linha que sai limpa ou suja, com 0 a 48 nops
+// entre um acesso e o seguinte: se a devolucao da linha suja nao segura a
+// CPU (como as escritas sem cache no cpuvit), o custo dela some quando o
+// intervalo cresce. %2 = endereco, %3 = voltas.
+#define WG(name, op, gap)                                                                                         \
+    static uint32_t __attribute__((noinline)) name(void *p, uint32_t n) {                                         \
+        uint32_t c0, c1;                                                                                          \
+        asm volatile(".set push\n.set noreorder\nmfc0 %0, $9\n1:\n" op " 0(%2)\n.rept " #gap "\nnop\n.endr\n"       \
+                     "addiu %3, %3, -1\nbnez %3, 1b\naddiu %2, %2, 16\nmfc0 %1, $9\n.set pop\n"                    \
+                     : "=&r"(c0), "=&r"(c1), "+r"(p), "+r"(n) : : "t0", "memory");                                \
+        return c1 - c0;                                                                                           \
+    }
+#define WG9(kind, op) \
+    WG(wg_##kind##_0, op, 0) WG(wg_##kind##_2, op, 2) WG(wg_##kind##_4, op, 4) WG(wg_##kind##_8, op, 8) WG(wg_##kind##_12, op, 12) \
+    WG(wg_##kind##_16, op, 16) WG(wg_##kind##_24, op, 24) WG(wg_##kind##_32, op, 32) WG(wg_##kind##_48, op, 48)
+WG9(rd, "lw $t0,")
+WG9(wr, "sw $zero,")
+typedef uint32_t (*wgfn_t)(void *, uint32_t);
+static uint8_t wg_other[8192] __attribute__((aligned(4096)));
+void suite_wgap(void) {
+    static const int gaps[9] = {0, 2, 4, 8, 12, 16, 24, 32, 48};
+    static const wgfn_t fn[2][9] = {{wg_rd_0, wg_rd_2, wg_rd_4, wg_rd_8, wg_rd_12, wg_rd_16, wg_rd_24, wg_rd_32, wg_rd_48},
+                                    {wg_wr_0, wg_wr_2, wg_wr_4, wg_wr_8, wg_wr_12, wg_wr_16, wg_wr_24, wg_wr_32, wg_wr_48}};
+    void *base = (void *)0x80380000;
+    const uint32_t n = 128;
+    out_begin("wgap");
+    out_printf("prep,op,gap,n,rep,cold,warm\n");
+    status("wgap");
+    for (int dirty = 0; dirty < 2; ++dirty)
+        for (int wr = 0; wr < 2; ++wr)
+            for (int g = 0; g < 9; ++g)
+                for (int r = 0; r < 3; ++r) {
+                    disable_interrupts();
+                    data_cache_hit_writeback_invalidate(base, 8192);
+                    // Enche o cache (512 linhas) com outra regiao, limpa ou suja.
+                    data_cache_hit_writeback_invalidate(wg_other, sizeof wg_other);
+                    volatile uint32_t *e = (volatile uint32_t *)wg_other;
+                    for (uint32_t i = 0; i < sizeof wg_other / 4; i += 4) {
+                        if (dirty) e[i] = i;
+                        else (void)e[i];
+                    }
+                    vig_wait_vblank();
+                    const uint32_t cold = fn[wr][g](base, n);
+                    const uint32_t warm = fn[wr][g](base, n);
+                    enable_interrupts();
+                    out_printf("%s,%s,%d,%lu,%d,%lu,%lu\n", dirty ? "dirty" : "clean", wr ? "wr" : "rd", gaps[g], (unsigned long)n, r, (unsigned long)cold,
+                               (unsigned long)warm);
+                }
+    out_end();
+}
+
 // ---------------------------------------------------------------- cpuvirdp
 
 // Um laco curto da CPU com o RDP parado ou enchendo retangulos de tela

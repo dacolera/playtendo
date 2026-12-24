@@ -167,9 +167,10 @@ int main(void) {
 #if __has_include("only_batch8b.h")
     // O que faltou do lote 8: no console o cpu3 parou nos primeiros testes.
     // Agora o cpuvirdp vem antes e os testes de risco do cpu3 no fim.
-    status("lote 8b: cpuvirdp, cpu3");
+    status("lote 8b: cpuvirdp, wgap, cpu3");
     rdp_reset();
     suite_cpuvirdp();
+    suite_wgap();
     suite_cpu3();
     status("FIM (execucao %d). pode desligar.", run_no);
     for (;;) {}
