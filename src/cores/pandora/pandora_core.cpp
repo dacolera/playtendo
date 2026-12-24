@@ -288,7 +288,7 @@ void PandoraCore::vi_line() {
 // origem do VI no mesmo megabyte da imagem de cor soma 0,024. O video
 // desligado nao tira nada (execucao 25: o desenho sai 2% mais rapido; o
 // modelo nao adianta o RDP nesse caso).
-double PandoraCore::vi_steal_fraction() const {
+double PandoraCore::vi_fetch_fraction() const {
     if (!(vi_.ctrl & 3)) return 0.0;
     static constexpr double kPx[3] = {160, 320, 640};
     static constexpr double kS[4][2][3] = {
@@ -311,13 +311,52 @@ double PandoraCore::vi_steal_fraction() const {
         const int i = px <= kPx[1] ? 0 : 1;
         return t[i] + (t[i + 1] - t[i]) * (px - kPx[i]) / (kPx[i + 1] - kPx[i]);
     };
-    double f = at(kS[mode][0]) * (1.0 - pf) + at(kS[mode][1]) * pf;
+    return at(kS[mode][0]) * (1.0 - pf) + at(kS[mode][1]) * pf;
+}
+
+double PandoraCore::vi_steal_fraction() const {
+    double f = vi_fetch_fraction();
+    if (f <= 0.0) return 0.0;
     if (((vi_.origin >> 20) & 7) == ((rdp_.timing_ci_addr() >> 20) & 7)) f += 0.024;
     // Os custos do RdpTiming foram todos medidos com o video da ROM de
     // testes ligado (modo 3, 320 pixels): os 0,016 dele ja estao la dentro.
     // So o que passa disso atrasa o RDP.
     f = 1.0 - (1.0 - std::min(f, 0.6)) / (1.0 - 0.016);
     return std::max(f, 0.0);
+}
+
+// A busca do VI tambem atrasa a CPU (Cpu::vi_wait). Console, hwsuite cpuvi
+// (execucao 29): leitura e escrita sem cache e faltas de cache em tres modos
+// de video, com lacos longos e curtos na area visivel e no vblank. Um laco
+// de leituras sem cache perde 0,7% do tempo no modo 3 em 320 pixels, 10,8%
+// no modo 0 em 320 e 35,4% no modo 0 em 640 entrelacado: 0,939 x a fracao
+// que o RDP perde menos 0,004. Com isso leitura e escrita batem em 1,5% nos
+// tres modos e a falta de cache em 320; em 640 entrelacado a falta sai 7%
+// mais lenta que no console. A duracao da rajada nao sai das medidas (de 6 a
+// 25 ciclos o resultado e o mesmo): fica em 12 ciclos.
+// Janela da linha que cobre o ciclo `at`: a atual ou, se o lote passou do
+// fim dela, a seguinte (o resultado nao depende de onde o lote acaba).
+void PandoraCore::vi_window(uint64_t at) {
+    CpuState& c = cpu_.s;
+    const uint64_t h = uint64_t(int64_t(at) + cpu_off_);
+    uint64_t from = sys_.line_start, to = sys_.next_line;
+    uint32_t line = vi_.line;
+    if (h >= to) {
+        from = to;
+        to += vi_line_cycles();
+        if (++line >= vi_lines()) line = 0;
+    }
+    c.vi_from = uint64_t(int64_t(from) - cpu_off_);
+    c.vi_to = uint64_t(int64_t(std::max(to, h + 1)) - cpu_off_);
+    c.vi_period = 1;
+    c.vi_burst = 0;
+    const uint32_t v0 = (vi_.v_video >> 16) & 0x3FF, v1 = vi_.v_video & 0x3FF;
+    if ((line << 1) < v0 || (line << 1) >= v1) return;
+    const double share = 0.939 * vi_fetch_fraction() - 0.004;
+    if (share < 0.002) return;
+    const uint32_t burst = 12;
+    c.vi_burst = burst;
+    c.vi_period = std::max(burst + 1, uint32_t(double(burst) / std::min(share, 0.6) + 0.5));
 }
 
 // Na linha visivel [from, to) o RDP so anda (1 - f) do tempo: o que ele
@@ -365,6 +404,7 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         ai_tick(c);
         if (sys_.now >= sys_.next_line) {
             const uint64_t line_from = 2 * sys_.next_line;
+            sys_.line_start = sys_.next_line;
             sys_.next_line += vi_line_cycles();
             vi_line();
             vi_steal(line_from, 2 * sys_.next_line);
@@ -678,7 +718,7 @@ void PandoraCore::dp_shift(uint64_t h, uint64_t d) {
 void PandoraCore::cpu_rdp_window(bool invalidate) {
     const uint64_t end = sys_.dp_seg_n ? sys_.dp_seg_to[sys_.dp_seg_n - 1] : 0;  // trechos em ordem
     cpu_.s.rdp_busy_until = end > 2 * sys_.now ? uint64_t(int64_t((end + 1) / 2) - cpu_off_) : 0;
-    if (invalidate) cpu_.s.cont_from = cpu_.s.cont_to = 0;
+    if (invalidate) cpu_.s.cont_from = cpu_.s.cont_to = cpu_.s.vi_from = cpu_.s.vi_to = 0;
 }
 
 uint64_t PandoraCore::dp_busy_total(uint64_t at) const {
@@ -2070,6 +2110,7 @@ void PandoraCore::write_word(uint32_t a, uint32_t v, uint32_t mask) {
         return;
     }
     if (a < 0x04500000) {
+        cpu_.s.vi_from = cpu_.s.vi_to = 0;  // a busca do VI muda com o modo (vi_window)
         switch ((a >> 2) & 0xF) {
         case 0: vi_.ctrl = v; break;
         case 1: vi_.origin = v & 0xFFFFFF; break;

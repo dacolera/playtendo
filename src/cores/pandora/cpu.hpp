@@ -26,6 +26,9 @@ public:
     // janela que cobre `at` (custos por tipo e banco em cont_pen e
     // cont_loss) e entrega a perda do RDP acumulada em rdp_loss.
     virtual void rdram_window(uint64_t) {}
+    // Linha de video que cobre o ciclo dado: preenche CpuState::vi_from, vi_to,
+    // vi_period e vi_burst (a busca de pixels do VI, que tambem usa a RDRAM).
+    virtual void vi_window(uint64_t) {}
 };
 
 struct TlbEntry {
@@ -58,6 +61,10 @@ struct CpuState {
     // Janela de disputa (CpuBus::rdram_window), em ciclos da CPU: ciclos a
     // mais da CPU e perda do RDP (1/16 de ciclo) por [tipo * 8 + banco].
     uint64_t cont_from = 0, cont_to = 0;
+    // Busca do VI na linha [vi_from, vi_to), em ciclos da CPU: uma rajada de
+    // vi_burst ciclos a cada vi_period (0: linha sem busca). Ver Cpu::vi_wait.
+    uint64_t vi_from = 0, vi_to = 0;
+    uint32_t vi_period = 0, vi_burst = 0;
     uint32_t rdp_loss = 0;         // perda do RDP ainda nao entregue, em 1/16 de ciclo da CPU
     uint32_t cont_pad_ = 0;
     uint8_t cont_pen[40] = {};
@@ -347,7 +354,7 @@ public:
 private:
     // Disputa com o RDP no ciclo atual (0 com o RDP parado).
     uint32_t contention(uint32_t paddr, uint32_t type) { return contention_at(paddr, type, s.cycles + time_base_ + extra_); }
-    uint32_t contention_at(uint32_t paddr, uint32_t type, uint64_t now) {
+    uint32_t contention_rdp(uint32_t paddr, uint32_t type, uint64_t now) {
         // Depois do fim do RDP so com perda pendente (rdp_loss): entregue, o
         // fim anda e o acesso pode cair nele. Assim o resultado nao depende
         // de quando a perda foi entregue (o JIT encerra lotes em outros pontos).
@@ -359,6 +366,31 @@ private:
         const uint32_t i = type * 8 + ((paddr >> 20) & 7);
         s.rdp_loss += s.cont_loss[i];
         return s.cont_pen[i];
+    }
+    // Disputa com o RDP mais a espera pela busca do VI.
+    uint32_t contention_at(uint32_t paddr, uint32_t type, uint64_t now) {
+        uint32_t r = contention_rdp(paddr, type, now);
+        if (now >= s.vi_to || now < s.vi_from) bus_.vi_window(now);
+        if (s.vi_burst) r += vi_wait(type, now);
+        return r;
+    }
+    // Console (hwsuite cpuvi, execucao 29): nas linhas visiveis os acessos da
+    // CPU a RDRAM demoram mais; nada muda no vblank nem em lacos sem acesso.
+    // O acesso espera a rajada em curso acabar e para de novo a cada rajada
+    // que comeca durante ele (periodo e rajada em PandoraCore::vi_window).
+    uint32_t vi_wait(uint32_t type, uint64_t now) const {
+        static constexpr uint32_t kLen[5] = {34, 17, 35, 17, 45};  // duracao do acesso, na ordem de Rdram
+        const uint32_t ph = uint32_t((now - s.vi_from) % s.vi_period);
+        // Cada rajada que comeca durante o acesso o estica; esticado, ele pode
+        // alcancar a seguinte (o periodo e maior que a rajada: converge).
+        uint32_t w = ph < s.vi_burst ? s.vi_burst - ph : 0;
+        for (uint32_t n = 0;;) {
+            const uint32_t k = (ph + w + kLen[type]) / s.vi_period;
+            if (k == n) break;
+            w += (k - n) * s.vi_burst;
+            n = k;
+        }
+        return (type == kUncachedWrite || type == kDlineWriteback) ? (w * 5 + 2) / 4 : w;  // a escrita perde 1,25 vez mais
     }
     uint32_t dline_paddr(uint32_t idx) const { return (s.dtag[idx] & ~0xFFFu) | ((idx << 4) & 0xFF0); }
     std::FILE* trace_ = nullptr;
