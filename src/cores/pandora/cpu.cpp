@@ -414,21 +414,26 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
-        // Console (dmiss2): a falta na escrita custa 5 a mais que na leitura,
-        // menos quando a linha que sai esta suja; essa volta custa 33 no
-        // mesmo megabyte da linha que entra e 17 em outro.
-        uint32_t wr_extra = write ? kDcacheWriteMiss : 0;
+        // Console (dmiss2): a falta na escrita custa 5 a mais que na leitura.
+        // A linha suja que sai nao segura a CPU (wgap, execucao 31): com 16
+        // instrucoes ou mais ate o acesso seguinte a RDRAM a falta custa o
+        // mesmo que com a linha limpa. A volta dela ocupa o barramento depois
+        // da falta (36 ciclos no mesmo megabyte da linha que entra, 20 em
+        // outro) e o acesso seguinte espera, como com a escrita sem cache.
+        wb_wait();
+        uint32_t post = 0;
         if ((s.dtag[idx] & 1) && s.ddirty[idx]) {
-            extra_ += contention(dline_paddr(idx), kDlineWriteback);
-            extra_ += ((dline_paddr(idx) ^ paddr) >> 20) ? kDcacheWriteback : kDcacheWritebackSame;
+            post = contention(dline_paddr(idx), kDlineWriteback);
+            post += ((dline_paddr(idx) ^ paddr) >> 20) ? kDcacheWriteback : kDcacheWritebackSame;
             dline_writeback(idx);
-            wr_extra = 0;
         }
         extra_ += contention(paddr, kDlineFill);
         dline_fill(idx, paddr);
         s.dtag[idx] = tag;
         s.ddirty[idx] = 0;
-        extra_ += kDcacheMiss + wr_extra;
+        extra_ += kDcacheMiss;
+        if (post) s.wb_free = s.cycles + time_base_ + extra_ + post;
+        if (write) extra_ += kDcacheWriteMiss;
     }
     if (write) s.ddirty[idx] = 1;
     return s.ddata + idx * 16 + (paddr & 15);
@@ -437,8 +442,7 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
 // Acesso sem cache a RDRAM: espera o buffer de escrita esvaziar; a escrita
 // entra nele, a leitura paga o barramento inteiro.
 void Cpu::uncached_rdram(bool write, uint32_t paddr) {
-    const uint64_t now = s.cycles + time_base_ + extra_;
-    if (s.wb_free > now) extra_ += uint32_t(s.wb_free - now);
+    wb_wait();
     if (write) {
         const uint32_t c = contention(paddr, kUncachedWrite);  // o buffer demora mais a esvaziar
         s.wb_free = s.cycles + time_base_ + extra_ + kRdramUncachedStore + c;
@@ -457,6 +461,7 @@ const uint8_t* Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
     }
     const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.itag[idx] != tag) {
+        wb_wait();
         extra_ += contention(paddr, kIlineFill);
         iline_fill(idx, paddr);
         s.itag[idx] = tag;

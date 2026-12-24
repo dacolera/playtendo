@@ -39,6 +39,7 @@ constexpr int32_t kInstrs = int32_t(offsetof(CpuJitCtx, instrs));
 constexpr int32_t kPending = int32_t(offsetof(CpuJitCtx, pending));
 constexpr int32_t kExit = int32_t(offsetof(CpuJitCtx, exit));
 constexpr int32_t kNowTmp = int32_t(offsetof(CpuJitCtx, now_tmp));
+constexpr int32_t kPostTmp = int32_t(offsetof(CpuJitCtx, post_tmp));
 constexpr int32_t kRamLimit = int32_t(offsetof(CpuJitCtx, ram_limit));
 constexpr int32_t kHostCsr = int32_t(offsetof(CpuJitCtx, host_csr));
 constexpr int32_t kNearFp = int32_t(offsetof(CpuJitCtx, near_fp));
@@ -350,7 +351,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
     // Disputa com o RDP no ciclo CpuJitCtx::now_tmp (Cpu::contention): os
     // ciclos vao para r14/rbp e para now_tmp. Preserva rax, rcx, rdx, r8,
     // r9, r10 e rsi; usa rdi e r11.
-    auto dcont = [&](Reg paddr, uint32_t type) {
+    auto dcont = [&](Reg paddr, uint32_t type, bool charge = true) {
         Label call, got;
         e.mov64_r_m(R11, R15, kNowTmp);
         cont_window(e, R11, paddr, -1, type, R11, RDI, call, got);
@@ -365,6 +366,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.mov_r_r(R11, RAX);
         e.pop(RSI); e.pop(R10); e.pop(R9); e.pop(R8); e.pop(RDX); e.pop(RCX); e.pop(RAX);
         e.bind(got);
+        if (!charge) return;  // so o valor, em r11d
         e.alu_r_r(ADD, R14, R11);
         e.alu_r_r(SUB, RBP, R11);
         e.mov64_r_m(RDI, R15, kNowTmp);
@@ -378,7 +380,19 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.mov64_r_m(RSI, RBX, int32_t(offsetof(CpuState, cycles)));
         e.alu64_r_r(ADD, RSI, R14);
         e.alu64_r_r(ADD, RSI, R11);
+        {  // espera a escrita pendente largar o barramento (Cpu::wb_wait)
+            Label no_wait;
+            e.mov64_r_m(RDI, RBX, int32_t(offsetof(CpuState, wb_free)));
+            e.alu64_r_r(SUB, RDI, RSI);
+            e.jcc(BE, no_wait);
+            e.alu_r_r(ADD, R14, RDI);
+            e.alu_r_r(SUB, RBP, RDI);
+            e.alu64_r_r(ADD, RSI, RDI);
+            e.bind(no_wait);
+        }
         e.mov64_m_r(R15, kNowTmp, RSI);
+        e.alu_r_r(XOR, RDI, RDI);
+        e.mov64_m_r(R15, kPostTmp, RDI);
         e.mov_r64_r64(R9, RBX);
         e.alu64_r_r(ADD, R9, RDX);
         e.mov_r_r(RSI, RCX);
@@ -414,9 +428,11 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu64_r_r(ADD, R11, RDI);
         e.movdqu_x_m(0, R11, kDdata);
         e.movdqu_mi_x(R13, RSI, 0);
-        dcont(RSI, Cpu::kDlineWriteback);
-        // A linha que sai custa mais no mesmo megabyte da que entra
-        // (Cpu::dcache_access): a etiqueta antiga ainda esta em r9.
+        // A linha suja nao segura a CPU: ocupa o barramento depois da falta
+        // (Cpu::dcache_access), mais no mesmo megabyte da que entra (a
+        // etiqueta antiga ainda esta em r9). post_tmp = disputa + custo.
+        dcont(RSI, Cpu::kDlineWriteback, false);
+        e.mov64_m_r(R15, kPostTmp, R11);
         static_assert(Cpu::kDcacheWritebackSame - Cpu::kDcacheWriteback == 16);
         e.alu_r_r(XOR, R11, R11);
         e.mov_r_m(RDI, R9, kDtag);
@@ -425,15 +441,9 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.setcc(E, R11);
         e.shift_imm(SHL, R11, 4);
         e.alu_r_imm(ADD, R11, Cpu::kDcacheWriteback);
-        e.mov64_r_m(RDI, R15, kNowTmp);
+        e.mov64_r_m(RDI, R15, kPostTmp);
         e.alu64_r_r(ADD, RDI, R11);
-        e.mov64_m_r(R15, kNowTmp, RDI);
-        e.alu_r_r(ADD, R14, R11);
-        e.alu_r_r(SUB, RBP, R11);
-        if (write) {  // linha suja: sem o extra da escrita, somado no fim
-            e.alu_r_imm(SUB, R14, Cpu::kDcacheWriteMiss);
-            e.alu_r_imm(ADD, RBP, Cpu::kDcacheWriteMiss);
-        }
+        e.mov64_m_r(R15, kPostTmp, RDI);
         e.bind(no_wb);
         e.mov_r_r(RDI, RDX);
         e.shift_imm(SHL, RDI, 2);
@@ -446,6 +456,16 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.mov_m_r(R9, kDtag, R8);
         e.mov_m_imm(R9, kDdirty, 0);
         dcont(RCX, Cpu::kDlineFill);
+        {  // linha suja: o barramento fica ocupado depois do fim da falta
+            Label no_post;
+            e.mov64_r_m(RDI, R15, kPostTmp);
+            e.alu_r_r(OR, RDI, RDI);
+            e.jcc(E, no_post);
+            e.alu64_r_m(ADD, RDI, R15, kNowTmp);
+            e.alu64_r_imm(ADD, RDI, int32_t(Cpu::kDcacheMiss));
+            e.mov64_m_r(RBX, int32_t(offsetof(CpuState, wb_free)), RDI);
+            e.bind(no_post);
+        }
         e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss + (write ? Cpu::kDcacheWriteMiss : 0));
         e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss + (write ? Cpu::kDcacheWriteMiss : 0));
         e.jmp(back);
@@ -1040,6 +1060,16 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov64_r_m(RDX, RBX, int32_t(offsetof(CpuState, cycles)));
             e.alu64_r_r(ADD, RDX, R14);
             if (i) e.alu64_r_imm(ADD, RDX, int32_t(i));
+            {  // espera a escrita pendente largar o barramento (Cpu::wb_wait)
+                Label no_wait;
+                e.mov64_r_m(RCX, RBX, int32_t(offsetof(CpuState, wb_free)));
+                e.alu64_r_r(SUB, RCX, RDX);
+                e.jcc(BE, no_wait);
+                e.alu_r_r(ADD, R14, RCX);
+                e.alu_r_r(SUB, RBP, RCX);
+                e.alu64_r_r(ADD, RDX, RCX);
+                e.bind(no_wait);
+            }
             cont_window(e, RDX, RDX, int((pa >> 20) & 7), Cpu::kIlineFill, RAX, RCX, call, got);
             e.bind(call);
             e.mov_r64_r64(RDI, R12);

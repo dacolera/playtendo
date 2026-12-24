@@ -25,6 +25,7 @@ struct CpuJitCtx {
     uint8_t near_fp = 0;     // MXCSR do host no padrao (arredondamento ao mais proximo, sem FTZ/DAZ, excecoes mascaradas)
     uint8_t pad_[2] = {};
     uint64_t now_tmp = 0;    // ciclo da falta de dados em curso (disputa com o RDP, dmiss)
+    uint64_t post_tmp = 0;   // ciclos que a linha suja da falta em curso ocupa o barramento depois dela
 };
 
 class CpuJit {
