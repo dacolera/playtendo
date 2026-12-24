@@ -192,6 +192,16 @@ void suite_cpu3(void) {
     out_printf("test,n,instrs,ticks_min,ticks_max\n");
     for (unsigned t = 0; t < sizeof c3tests / sizeof c3tests[0]; ++t) {
         if (!(t & 63)) status("cpu3 %u de %u", t, (unsigned)(sizeof c3tests / sizeof c3tests[0]));
+        if (!(t & 15)) {  // diario no cartao: se parar, diz em que trecho
+            out_flush();
+            log_step("cpu3 %u %s", t, c3tests[t].name);
+        }
+        // Os de 64 bits na DMEM: o diario no cartao diz qual comecou, se parar.
+        if (t >= C3_SAFE) {
+            out_flush();
+            log_step("cpu3 %s %d", c3tests[t].name, c3tests[t].n);
+            status("cpu3 %s %d", c3tests[t].name, c3tests[t].n);
+        }
         uint32_t lo = ~0u, hi = 0;
         for (int r = 0; r < 3; ++r) {
             disable_interrupts();
