@@ -101,6 +101,7 @@ void suite_cpuvi2(void);
 void suite_cpuvit(void);
 void suite_cpuvirdp(void);
 void suite_cpu3(void);
+void suite_wgap(void);
 void suite_env2(void);
 void rdp_reset(void);
 void suite_mem(void);

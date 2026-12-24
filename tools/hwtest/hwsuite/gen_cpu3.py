@@ -23,6 +23,12 @@ for a, b in PAIRS:
     if a in RISKY or b in RISKY: continue
     for k in GAPS:
         T.append(('%s_n%d_%s' % (a, k, b), OPS[a] + '\n' + 'nop\n' * k + OPS[b]))
+# Intervalos longos depois de uma escrita: no console (cpuvit, execucao 30) a
+# escrita nao segura a CPU, mas o acesso seguinte espera o barramento
+# (10,3 ciclos depois de uma escrita na DMEM, 16,5 na RDRAM).
+for a, b in (('usw', 'usw'), ('usw', 'ulw'), ('dsw', 'dsw'), ('dsw', 'dlw')):
+    for k in (10, 12, 16, 20):
+        T.append(('%s_n%d_%s' % (a, k, b), OPS[a] + '\n' + 'nop\n' * k + OPS[b]))
 # So o intervalo (base para tirar o custo dos nops).
 for k in (1, 4, 8):
     T.append(('nop%d' % k, '\n'.join(['nop'] * k)))

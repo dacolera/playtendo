@@ -287,6 +287,38 @@ BODY3(c3_usw_n6_dsw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nsw 
 BODY3(c3_usw_n6_dsw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
 BODY3(c3_usw_n8_dsw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
 BODY3(c3_usw_n8_dsw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_usw_n10_usw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n10_usw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n12_usw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n12_usw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n16_usw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n16_usw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n20_usw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n20_usw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%2)")
+BODY3(c3_usw_n10_ulw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n10_ulw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n12_ulw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n12_ulw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n16_ulw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n16_ulw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n20_ulw_16, 16, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_usw_n20_ulw_80, 80, "sw $zero, 64(%2)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%2)")
+BODY3(c3_dsw_n10_dsw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n10_dsw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n12_dsw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n12_dsw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n16_dsw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n16_dsw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n20_dsw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n20_dsw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
+BODY3(c3_dsw_n10_dlw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n10_dlw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n12_dlw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n12_dlw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n16_dlw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n16_dlw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n20_dlw_16, 16, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
+BODY3(c3_dsw_n20_dlw_80, 80, "sw $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nlw $t0, 0(%3)")
 BODY3(c3_nop1_16, 16, "nop")
 BODY3(c3_nop1_80, 80, "nop")
 BODY3(c3_nop4_16, 16, "nop\nnop\nnop\nnop")
@@ -590,6 +622,38 @@ static const c3test_t c3tests[] = {
     {"usw_n6_dsw", c3_usw_n6_dsw_80, 80, 8},
     {"usw_n8_dsw", c3_usw_n8_dsw_16, 16, 10},
     {"usw_n8_dsw", c3_usw_n8_dsw_80, 80, 10},
+    {"usw_n10_usw", c3_usw_n10_usw_16, 16, 12},
+    {"usw_n10_usw", c3_usw_n10_usw_80, 80, 12},
+    {"usw_n12_usw", c3_usw_n12_usw_16, 16, 14},
+    {"usw_n12_usw", c3_usw_n12_usw_80, 80, 14},
+    {"usw_n16_usw", c3_usw_n16_usw_16, 16, 18},
+    {"usw_n16_usw", c3_usw_n16_usw_80, 80, 18},
+    {"usw_n20_usw", c3_usw_n20_usw_16, 16, 22},
+    {"usw_n20_usw", c3_usw_n20_usw_80, 80, 22},
+    {"usw_n10_ulw", c3_usw_n10_ulw_16, 16, 12},
+    {"usw_n10_ulw", c3_usw_n10_ulw_80, 80, 12},
+    {"usw_n12_ulw", c3_usw_n12_ulw_16, 16, 14},
+    {"usw_n12_ulw", c3_usw_n12_ulw_80, 80, 14},
+    {"usw_n16_ulw", c3_usw_n16_ulw_16, 16, 18},
+    {"usw_n16_ulw", c3_usw_n16_ulw_80, 80, 18},
+    {"usw_n20_ulw", c3_usw_n20_ulw_16, 16, 22},
+    {"usw_n20_ulw", c3_usw_n20_ulw_80, 80, 22},
+    {"dsw_n10_dsw", c3_dsw_n10_dsw_16, 16, 12},
+    {"dsw_n10_dsw", c3_dsw_n10_dsw_80, 80, 12},
+    {"dsw_n12_dsw", c3_dsw_n12_dsw_16, 16, 14},
+    {"dsw_n12_dsw", c3_dsw_n12_dsw_80, 80, 14},
+    {"dsw_n16_dsw", c3_dsw_n16_dsw_16, 16, 18},
+    {"dsw_n16_dsw", c3_dsw_n16_dsw_80, 80, 18},
+    {"dsw_n20_dsw", c3_dsw_n20_dsw_16, 16, 22},
+    {"dsw_n20_dsw", c3_dsw_n20_dsw_80, 80, 22},
+    {"dsw_n10_dlw", c3_dsw_n10_dlw_16, 16, 12},
+    {"dsw_n10_dlw", c3_dsw_n10_dlw_80, 80, 12},
+    {"dsw_n12_dlw", c3_dsw_n12_dlw_16, 16, 14},
+    {"dsw_n12_dlw", c3_dsw_n12_dlw_80, 80, 14},
+    {"dsw_n16_dlw", c3_dsw_n16_dlw_16, 16, 18},
+    {"dsw_n16_dlw", c3_dsw_n16_dlw_80, 80, 18},
+    {"dsw_n20_dlw", c3_dsw_n20_dlw_16, 16, 22},
+    {"dsw_n20_dlw", c3_dsw_n20_dlw_80, 80, 22},
     {"nop1", c3_nop1_16, 16, 1},
     {"nop1", c3_nop1_80, 80, 1},
     {"nop4", c3_nop4_16, 16, 4},
@@ -605,4 +669,4 @@ static const c3test_t c3tests[] = {
     {"dsd_n4_dsd", c3_dsd_n4_dsd_16, 16, 6},
     {"dsd_n4_dsd", c3_dsd_n4_dsd_80, 80, 6},
 };
-#define C3_SAFE 294
+#define C3_SAFE 326
