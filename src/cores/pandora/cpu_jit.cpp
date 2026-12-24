@@ -84,6 +84,11 @@ bool fits32(uint64_t v) { return v == uint64_t(int64_t(int32_t(uint32_t(v)))); }
 // call (quem chama faz a chamada a CpuJitHelpers::cont). Usa tmp.
 static void cont_window(Emitter& e, Reg now, Reg paddr, int bank, uint32_t type, Reg out, Reg tmp, Label& call, Label& done) {
     Label zero, busy;
+    // Linha de video com busca do VI, ou ainda sem janela: pela chamada.
+    e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, vi_to)));
+    e.jcc(AE, call);
+    e.alu_m_imm(CMP, RBX, int32_t(offsetof(CpuState, vi_burst)), 0);
+    e.jcc(NE, call);
     e.alu64_r_m(CMP, now, RBX, int32_t(offsetof(CpuState, rdp_busy_until)));
     e.jcc(B, busy);
     e.alu_m_imm(CMP, RBX, int32_t(offsetof(CpuState, rdp_loss)), 16);  // perda pendente: pode mover o fim
