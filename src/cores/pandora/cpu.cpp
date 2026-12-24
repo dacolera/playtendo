@@ -414,21 +414,23 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
     if (s.dtag[idx] != tag) {
+        // Console (dmiss2): a falta na escrita custa 5 a mais que na leitura,
+        // menos quando a linha que sai esta suja; essa volta custa 33 no
+        // mesmo megabyte da linha que entra e 17 em outro.
+        uint32_t wr_extra = write ? kDcacheWriteMiss : 0;
         if ((s.dtag[idx] & 1) && s.ddirty[idx]) {
             extra_ += contention(dline_paddr(idx), kDlineWriteback);
-            extra_ += kDcacheWriteback;
+            extra_ += ((dline_paddr(idx) ^ paddr) >> 20) ? kDcacheWriteback : kDcacheWritebackSame;
             dline_writeback(idx);
+            wr_extra = 0;
         }
         extra_ += contention(paddr, kDlineFill);
         dline_fill(idx, paddr);
         s.dtag[idx] = tag;
         s.ddirty[idx] = 0;
-        extra_ += kDcacheMiss;
+        extra_ += kDcacheMiss + wr_extra;
     }
-    if (write) {
-        extra_ += kDcacheHit;
-        s.ddirty[idx] = 1;
-    }
+    if (write) s.ddirty[idx] = 1;
     return s.ddata + idx * 16 + (paddr & 15);
 }
 
@@ -511,7 +513,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x01:                                                                    // D: Index_Write_Back_Invalidate
         if ((s.dtag[di] & 1) && s.ddirty[di]) {
             extra_ += contention(dline_paddr(di), kDlineWriteback);
-            extra_ += kDcacheWriteback;
+            extra_ += kCacheOpWriteback;
             dline_writeback(di);
         }
         s.dtag[di] &= ~1u;
@@ -525,7 +527,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x0D:                                                                    // D: Create_Dirty_Exclusive
         if (s.dtag[di] != tag && (s.dtag[di] & 1) && s.ddirty[di]) {
             extra_ += contention(dline_paddr(di), kDlineWriteback);
-            extra_ += kDcacheWriteback;
+            extra_ += kCacheOpWriteback;
             dline_writeback(di);
         }
         s.dtag[di] = tag;
@@ -536,7 +538,7 @@ void Cpu::cache_op(uint32_t op) {
         if (s.dtag[di] == tag) {
             if (s.ddirty[di]) {
                 extra_ += contention(dline_paddr(di), kDlineWriteback);
-                extra_ += kDcacheWriteback;
+                extra_ += kCacheOpWriteback;
                 dline_writeback(di);
             }
             s.dtag[di] &= ~1u;
@@ -546,7 +548,7 @@ void Cpu::cache_op(uint32_t op) {
     case 0x19:                                                                    // D: Hit_Write_Back
         if (s.dtag[di] == tag && s.ddirty[di]) {
             extra_ += contention(dline_paddr(di), kDlineWriteback);
-            extra_ += kDcacheWriteback;
+            extra_ += kCacheOpWriteback;
             dline_writeback(di);
             s.ddirty[di] = 0;
         }
@@ -661,8 +663,8 @@ void Cpu::cop0(uint32_t op) {
     switch (rs_of(op)) {
     case 0x00: set_rd(rt, sext32(uint32_t(cop0_read(rd)))); return;
     case 0x01: set_rd(rt, cop0_read(rd)); return;
-    case 0x04: cop0_write(rd, sext32(uint32_t(s.gpr[rt]))); return;
-    case 0x05: cop0_write(rd, s.gpr[rt]); return;
+    case 0x04: cop0_write(rd, sext32(uint32_t(s.gpr[rt]))); extra_ += 1; return;  // console: MTC0 leva 2 ciclos
+    case 0x05: cop0_write(rd, s.gpr[rt]); extra_ += 1; return;
     default:
         if (rs_of(op) & 0x10) break;  // CO: o resto do campo rs nao importa
         exception(kRi);
@@ -823,14 +825,16 @@ uint32_t Cpu::step() {
             s.pc = s.npc;
             s.npc += 4;
             if (s.lu) {
-                if (s.lu & lu_reads(op)) {  // espera o valor da instrucao anterior
+                uint64_t m = s.lu & lu_reads(op);
+                if (m && lu_fp_arith(op)) m &= ~s.lu_ld;
+                if (m) {  // espera o valor da instrucao anterior
                     extra_ += 1;
                     jctx_.pending = extra_;
                 }
                 s.lu = 0;
             }
             execute(op);
-            if (!exc_taken_) s.lu = lu_sets(op);
+            if (!exc_taken_) lu_mark(op);
             ++instr_;
         }
     }
@@ -1508,13 +1512,13 @@ void Cpu::fpu_op_s(uint32_t op) {
     case 0x03:  // DIV.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x / y); });
-        extra_ += 27;
+        extra_ += 28;
         finish(rf, cause);
         return;
     case 0x04:  // SQRT.S
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); rf = std::sqrt(float(x)); });
-        extra_ += 27;
+        extra_ += 28;
         finish(rf, cause);
         return;
     case 0x05:  // ABS.S
@@ -1544,7 +1548,7 @@ void Cpu::fpu_op_s(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (double(r) >= lim || double(r) < -lim || (is_long && double(r) == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
-        if (fn == 0x0D) extra_ += 4;  // console: TRUNC.W.S seguido de MFC1, 7 ciclos (1 e a espera do uso)
+        extra_ += 4;  // console: toda conversao para inteiro leva 5 ciclos
         if (is_long) dst_d(fd, uint64_t(int64_t(r)));
         else dst_s(fd, uint32_t(int32_t(r)));
         return;
@@ -1629,13 +1633,13 @@ void Cpu::fpu_op_d(uint32_t op) {
     case 0x03:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x / y); });
-        extra_ += 56;
+        extra_ += 57;
         finish(rd, cause);
         return;
     case 0x04:
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rd = std::sqrt(double(x)); });
-        extra_ += 56;
+        extra_ += 57;
         finish(rd, cause);
         return;
     case 0x05:
@@ -1664,11 +1668,13 @@ void Cpu::fpu_op_d(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (r >= lim || r < -lim || (is_long && r == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
+        extra_ += 4;
         if (is_long) dst_d(fd, uint64_t(int64_t(r)));
         else dst_s(fd, uint32_t(int32_t(r)));
         return;
     }
     case 0x20: {  // CVT.S.D
+        extra_ += 1;  // console: 2 ciclos
         if (in_class_d(a) == 2) { fpu_check(kFpE); return; }
         if (in_class_d(a) == 1) {
             if (!fpu_check(kFpV)) dst_s(fd, kNanS);
@@ -1702,12 +1708,13 @@ void Cpu::fpu_op_int(uint32_t op, bool is_long) {
         float rf = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
         if (fpu_check(cause & (kFpI | kFpO))) return;
-        if (!is_long) extra_ += 4;  // console: CVT.S.W seguido de uso, 7 ciclos (1 e a espera do uso)
+        extra_ += 4;  // console: toda conversao de inteiro leva 5 ciclos
         dst_s(fd, bits_f(rf));
     } else if (fn == 0x21) {  // CVT.D.W/L
         double rd = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rd = double(x); });
         if (fpu_check(cause & kFpI)) return;
+        extra_ += 4;
         dst_d(fd, bits_d(rd));
     } else {
         fpu_check(kFpE);

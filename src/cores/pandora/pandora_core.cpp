@@ -208,7 +208,7 @@ void PandoraCore::simulated_boot() {
     s.gpr[23] = 0;                       // s7: versao
     s.gpr[29] = sx(0xA4001FF0);          // sp
     s.gpr[31] = sx(0xA4001550);          // ra
-    s.status = 0x241000E0;  // como o IPL2 entrega (CU1, FR, SR, KX, SX, UX)
+    s.status = 0x34000000;  // como o IPL2 entrega (CU1, CU0, FR): o n64-systemtest confere no console
     s.pc = sx(0xA4000040);
     s.npc = s.pc + 4;    // O IPL3 do 6105 monta na IMEM, com XOR sobre o IPL2 que o PIF deixou ali,
     // um programa do RSP que copia 24 linhas de 8 bytes do proprio IPL3 (do
@@ -506,8 +506,12 @@ void PandoraCore::rsp_cop0_write(int reg, uint32_t v) {
 void PandoraCore::dp_submit(uint64_t at, bool new_list) {
     rdp_loss_apply();  // a perda ate aqui vem antes da lista nova
     const uint64_t cost = rdp_.take_timing(dp_syncs_, dp_segs_);
+    // PIPE_BUSY e START_GCLK ligam em toda escrita do DPC_END, mesmo sem
+    // comando novo, e so um SYNC_FULL desliga (console: depois de uma lista
+    // sem SYNC_FULL o DPC_STATUS fica em 0xA8).
     if (!cost) {
         if (new_list) sys_.dp_list_begin = std::max(at, sys_.dp_until);
+        if (at >= sys_.dp_run_until) sys_.dp_run_until = ~0ull;
         return;
     }
     uint64_t begin = std::max(at, sys_.dp_until);
@@ -518,6 +522,7 @@ void PandoraCore::dp_submit(uint64_t at, bool new_list) {
     }
     sys_.dp_until = begin + cost * 3;
     if (new_list) sys_.dp_list_begin = begin;
+    sys_.dp_run_until = (!dp_syncs_.empty() && dp_syncs_.back() >= cost) ? sys_.dp_until : ~0ull;
     // Trechos de trafego: tira os que ja passaram e poe os novos (fila cheia:
     // o novo se junta ao ultimo).
     uint32_t keep = 0;
@@ -1852,7 +1857,7 @@ uint32_t PandoraCore::read_word(uint32_t a) {
         // continua pendente.
         case 0x0C: {
             const uint64_t t = io_time();
-            return dp_.status | (t < sys_.dp_until ? 0x68u : 0u) | (t < sys_.dp_list_begin ? 0x400u : 0u);
+            return dp_.status | (t < sys_.dp_until ? 0x68u : 0u) | (t < sys_.dp_run_until ? 0x28u : 0u) | (t < sys_.dp_list_begin ? 0x400u : 0u);
         }
         // DPC_CLOCK: ciclos do RCP (2/3 do relogio da CPU) desde o ultimo
         // clear, em 24 bits. Antes do primeiro clear le 0: a captura de

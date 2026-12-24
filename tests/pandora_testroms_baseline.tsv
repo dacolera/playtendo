@@ -1,5 +1,7 @@
 # ROM (relativa a PLAYTENDO_TESTROMS)	CRC32 da imagem do VI depois de 120 quadros
 # Conferidas contra as capturas de console dos testes do PeterLemon (N64).
+# Os testes de excecao que imprimem Status seguem o Status de partida do console (0x34000000,
+# conferido com o n64-systemtest na execucao 29); as capturas originais vieram de um flashcart que parte com 0x241000E0.
 n64/N64/Compress/DCT/DCTBlockGFX/DCTBlockGFX.N64	33E57E50
 n64/N64/Compress/DCT/FastDCTBlockGFX/FastDCTBlockGFX.N64	58142106
 n64/N64/Compress/DCT/FastQuantizationBlockGFX/FastQuantizationBlockGFX.N64	526B14DC
@@ -87,21 +89,21 @@ n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM_large_4.N64	6D9CA2
 n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM_large_6.N64	7AE0E9B7
 n64/N64/CPUTest/DMAAlignment-PI-cart/DMAAlignment-PI-ROM-FROM.N64	462028D3
 n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareDisabled.n64	ECD70DA4
-n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareRegisters.n64	4CC35A17
-n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay2.n64	BBD416D7
-n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay.n64	BBD416D7
-n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscall.n64	84AA725C
-n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallWhileInException.n64	84AA725C
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissDelay.n64	484AEEF2
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMiss.n64	E5B7B74B
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissNestedDelay.n64	FA93CCE0
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissNested.n64	576E9559
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBWriteMissDelay.n64	171D5EF6
-n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBWriteMiss.n64	BAE0074F
-n64/N64/CPUTest/Exceptions/Trap/ExceptionTEQDelay.n64	C1964DD6
-n64/N64/CPUTest/Exceptions/Trap/ExceptionTEQ.n64	FEE8295D
-n64/N64/CPUTest/Exceptions/Unaligned/ExceptionUnalignedDelay.n64	7E5CD04B
-n64/N64/CPUTest/Exceptions/Unaligned/ExceptionUnaligned.n64	F54FF193
+n64/N64/CPUTest/Exceptions/Compare/ExceptionCompareRegisters.n64	08A0E447
+n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay2.n64	7CC19AB8
+n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallDelay.n64	7CC19AB8
+n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscall.n64	43BFFE33
+n64/N64/CPUTest/Exceptions/Syscall/ExceptionSyscallWhileInException.n64	43BFFE33
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissDelay.n64	8F5F629D
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMiss.n64	22A23B24
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissNestedDelay.n64	3D86408F
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBReadMissNested.n64	907B1936
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBWriteMissDelay.n64	D008D299
+n64/N64/CPUTest/Exceptions/TLB/ExceptionTLBWriteMiss.n64	7DF58B20
+n64/N64/CPUTest/Exceptions/Trap/ExceptionTEQDelay.n64	0683C1B9
+n64/N64/CPUTest/Exceptions/Trap/ExceptionTEQ.n64	39FDA532
+n64/N64/CPUTest/Exceptions/Unaligned/ExceptionUnalignedDelay.n64	B9495C24
+n64/N64/CPUTest/Exceptions/Unaligned/ExceptionUnaligned.n64	325A7DFC
 n64/N64/CPUTest/Exceptions/VIIntr/ExceptionVIIntrDisabled.n64	706CC435
 n64/N64/FrameBuffer/16BPP/FrameBufferCPU320x240/FrameBufferCPU16BPP320X240.N64	9A69941A
 n64/N64/FrameBuffer/16BPP/FrameBufferDMA320x240/FrameBufferDMA16BPP320X240.N64	9A69941A

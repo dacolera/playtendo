@@ -71,6 +71,7 @@ struct SysState {
     // ultimo clear (~0: nunca zerado, le 0 como o DPC_CLOCK). dp_irq: fins de SYNC_FULL ainda por vir (ciclos da CPU).
     uint64_t dp_from = 0, dp_until = 0, dp_acc = 0, dp_pipe_base = ~0ull, dp_buf_base = ~0ull;
     uint64_t dp_list_begin = 0;  // quando o RDP carrega o ultimo DPC_START (ate la START_VALID continua)
+    uint64_t dp_run_until = 0;
     uint64_t dp_irq[4] = {~0ull, ~0ull, ~0ull, ~0ull};
     // Trafego do RDP na RDRAM pela frente (Rdp::TrafficSeg), em meios ciclos
     // da CPU, para a disputa com a CPU: [from, to), tipo e bancos.

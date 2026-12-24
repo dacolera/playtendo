@@ -1,37 +1,37 @@
 # Baseline da suite Canario do Pandora (tools/pandora_canary.py --update).
 # jogo	status	hash da imagem do VI no ultimo quadro	cores
-n64-systemtest.z64	ok	0E662AB6	735
-Super Mario 64 (USA).zip	ok	0EA28942	43989
-F-Zero X (USA).zip	ok	60F3497E	10839
-Legend of Zelda, The - Ocarina of Time (USA).zip	ok	C5282EBA	44189
-Star Wars - Rogue Squadron (USA).zip	ok	DEF505A9	12908
-Star Wars Episode I - Battle for Naboo (USA).zip	ok	7DCC8BAA	19999
-Indiana Jones and the Infernal Machine (USA).zip	ok	B1DF59E8	5577
-World Driver Championship (USA).zip	ok	CEE2220B	41508
-Stunt Racer 64 (USA).zip	ok	7038B8A6	8024
-Last Legion UX (J) [T-Eng].zip	ok	9566C892	16732
-Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	ok	42089BD8	29950
+n64-systemtest.z64	ok	6851E38E	701
+Super Mario 64 (USA).zip	ok	DBF1C7FD	43856
+F-Zero X (USA).zip	ok	6BC71CB0	9558
+Legend of Zelda, The - Ocarina of Time (USA).zip	ok	AAF63057	42667
+Star Wars - Rogue Squadron (USA).zip	ok	1CD688B8	12998
+Star Wars Episode I - Battle for Naboo (USA).zip	ok	C45A31D7	19107
+Indiana Jones and the Infernal Machine (USA).zip	ok	ED3758EE	5643
+World Driver Championship (USA).zip	ok	C9E13524	41409
+Stunt Racer 64 (USA).zip	ok	3403005D	7881
+Last Legion UX (J) [T-Eng].zip	ok	16DCD6EE	16720
+Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	ok	76D7EAFD	30063
 Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation (Japan).zip	ok	EEFA9B08	141
-Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	F40C23BC	30413
-Conker's Bad Fur Day (USA).zip	ok	487DFD6C	27024
-007 - GoldenEye (USA).zip	ok	0BFB8328	1882
-Perfect Dark (USA).zip	ok	17BB3D64	17136
-Banjo-Tooie (USA).zip	ok	70486DB4	63163
-Jet Force Gemini (USA).zip	ok	63FDC1C8	64588
-Resident Evil 2 (USA).zip	ok	25DBB51F	14854
-Pokemon Snap (USA).zip	ok	CEE2D07F	25503
+Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	8652E7C3	30099
+Conker's Bad Fur Day (USA).zip	ok	25D0A433	26101
+007 - GoldenEye (USA).zip	ok	83D0CA02	1882
+Perfect Dark (USA).zip	ok	AB95CF2B	17060
+Banjo-Tooie (USA).zip	ok	6008C661	63145
+Jet Force Gemini (USA).zip	ok	FFC1B4EA	65157
+Resident Evil 2 (USA).zip	ok	EDB33341	15132
+Pokemon Snap (USA).zip	ok	2F230484	25878
 Paper Mario (USA).zip	ok	319EC2EB	34810
-Legend of Zelda, The - Majora's Mask (USA).zip	ok	D4F0A5D6	29128
-Mario Tennis (USA).zip	ok	B56AAF71	29984
-Body Harvest (USA).zip	ok	CF5FEBE1	13658
-Pilotwings 64 (USA).zip	ok	F4FACAE3	74161
+Legend of Zelda, The - Majora's Mask (USA).zip	ok	791CC32B	28966
+Mario Tennis (USA).zip	ok	775AD3BD	30129
+Body Harvest (USA).zip	ok	EFF6163C	13619
+Pilotwings 64 (USA).zip	ok	1FC3D6AF	74051
 Tarzan (USA).zip	ok	FD7F02FC	56875
-Gauntlet Legends (USA).zip	ok	EB4D18DE	44697
-Killer Instinct Gold (USA).zip	ok	44376B81	3520
+Gauntlet Legends (USA).zip	ok	E10C5CD6	44787
+Killer Instinct Gold (USA).zip	ok	F19B200C	3299
 Top Gear Rally (USA).zip	ok	AB26E263	25099
-SpaceStation Silicon Valley (USA).zip	ok	6B6B71C3	4641
-Donkey Kong 64 (USA).zip	ok	207F105C	46176
-Doubutsu no Mori (Japan).zip	ok	54A67B64	79396
-Pokemon Stadium 2 (USA).zip	ok	2046782C	161440
-Yoshi's Story (USA) (En,Ja).zip	ok	C81E0E79	27013
+SpaceStation Silicon Valley (USA).zip	ok	AF8DD9C6	4598
+Donkey Kong 64 (USA).zip	ok	2A259D2F	45796
+Doubutsu no Mori (Japan).zip	ok	61AA74FD	80386
+Pokemon Stadium 2 (USA).zip	ok	C99958F0	161338
+Yoshi's Story (USA) (En,Ja).zip	ok	A21CB616	27004
 Tetris 64 (Japan) (En).zip	ok	4C96AB58	44667
