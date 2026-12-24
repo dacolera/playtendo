@@ -190,7 +190,12 @@ void suite_cpu3(void) {
     HW_SP_STATUS = 0x2;
     out_begin("cpu3");
     out_printf("test,n,instrs,ticks_min,ticks_max\n");
-    for (unsigned t = 0; t < sizeof c3tests / sizeof c3tests[0]; ++t) {
+#if __has_include("only_batch8d.h")
+    const unsigned c3n = C3_SAFE;
+#else
+    const unsigned c3n = sizeof c3tests / sizeof c3tests[0];
+#endif
+    for (unsigned t = 0; t < c3n; ++t) {
         if (!(t & 63)) status("cpu3 %u de %u", t, (unsigned)(sizeof c3tests / sizeof c3tests[0]));
         if (!(t & 15)) {  // diario no cartao: se parar, diz em que trecho
             out_flush();

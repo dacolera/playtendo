@@ -15,7 +15,8 @@ uint32_t bank_base = 0x200000, addr_c = 0x200000, addr_zs = 0x260000, addr_zo = 
 static int sd_ok;
 int run_no = 1;
 static FILE *sd_f;
-#if __has_include("only_batch8.h") || __has_include("only_batch8b.h")
+static char sd_path[64];
+#if __has_include("only_batch8.h") || __has_include("only_batch8b.h") || __has_include("only_batch8d.h")
 #define RAM_CSV_KB 512
 #else
 #define RAM_CSV_KB 192
@@ -36,8 +37,8 @@ void out_begin(const char *name) {
     ram_put(path, strlen(path));
     sd_f = NULL;
     if (sd_ok) {
-        snprintf(path, sizeof path, "sd:/pthw%d_%s.csv", run_no, name);
-        sd_f = fopen(path, "w");
+        snprintf(sd_path, sizeof sd_path, "sd:/pthw%d_%s.csv", run_no, name);
+        sd_f = fopen(sd_path, "w");
     }
 }
 
@@ -52,8 +53,13 @@ void out_printf(const char *fmt, ...) {
     if (sd_f) fputs(line, sd_f);
 }
 
+// Fecha e reabre o arquivo: so o fflush nao atualiza o tamanho no diretorio
+// (no console, uma bateria que parou depois de varios out_flush deixou o CSV
+// com 0 bytes).
 void out_flush(void) {
-    if (sd_f) fflush(sd_f);
+    if (!sd_f) return;
+    fclose(sd_f);
+    sd_f = fopen(sd_path, "a");
 }
 
 void log_step(const char *fmt, ...) {
@@ -164,6 +170,14 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch8d.h")
+    // So o cpu3 sem os acessos de 64 bits a DMEM (no console o primeiro, dld,
+    // para a CPU: execucao 31).
+    status("lote 8d: cpu3 sem 64 bits na DMEM");
+    suite_cpu3();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch8b.h")
     // O que faltou do lote 8: no console o cpu3 parou nos primeiros testes.
     // Agora o cpuvirdp vem antes e os testes de risco do cpu3 no fim.
