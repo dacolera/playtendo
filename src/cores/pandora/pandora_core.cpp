@@ -269,6 +269,70 @@ void PandoraCore::vi_line() {
     if ((vi_.v_current & ~1u) == (vi_.v_intr & 0x3FE)) raise(kIntVi);
 }
 
+// A busca de pixels do VI disputa a RDRAM com o RDP: nas linhas visiveis o
+// RDP anda mais devagar, conforme o filtro e a largura. Medido no console
+// com o hwsuite vigeo (execucao 28: o mesmo quadro desenhado em 26 modos de
+// video, sempre a partir da mesma linha; divot, gamma e dither nao mudam
+// nada, e com metade das linhas visiveis o efeito cai na mesma proporcao).
+// Fracao do tempo que o RDP perde numa linha visivel, por pixels buscados
+// por linha (160, 320, 640; entre os pontos a reta) e modo do filtro (bits 8
+// e 9 de VI_CTRL), com a linha de origem inteira ou fracionaria (a escala
+// vertical cai entre duas linhas da imagem, como no entrelacado com meio
+// ponto de deslocamento: o filtro busca mais uma linha):
+//   modo 0 (AA e reamostragem, busca sempre):  0,069 0,119 0,273 | 0,103 0,177 0,381
+//   modo 1 (AA e reamostragem, busca se preciso): 0,059 0,101 0,213 | 0,102 0,175 0,377
+//   modo 2 (so reamostragem):                  0,012 0,025 0,041 | 0,028 0,056 0,120
+//   modo 3 (nenhum):                           0,008 0,016 0,046 | os mesmos
+// Medidos: modo 0 em tudo menos 160 fracionario; modos 1 a 3 em 320 e 640
+// inteiros e 640 fracionario. O resto segue a proporcao do modo 0. Com a
+// origem do VI no mesmo megabyte da imagem de cor soma 0,024. O video
+// desligado nao tira nada (execucao 25: o desenho sai 2% mais rapido; o
+// modelo nao adianta o RDP nesse caso).
+double PandoraCore::vi_steal_fraction() const {
+    if (!(vi_.ctrl & 3)) return 0.0;
+    static constexpr double kPx[3] = {160, 320, 640};
+    static constexpr double kS[4][2][3] = {
+        {{0.069, 0.119, 0.273}, {0.103, 0.177, 0.381}},
+        {{0.059, 0.101, 0.213}, {0.102, 0.175, 0.377}},
+        {{0.012, 0.025, 0.041}, {0.028, 0.056, 0.120}},
+        {{0.008, 0.016, 0.046}, {0.008, 0.016, 0.046}},
+    };
+    const uint32_t h0 = (vi_.h_video >> 16) & 0x3FF, h1 = vi_.h_video & 0x3FF;
+    const double px = h1 > h0 ? double(h1 - h0) * double(vi_.x_scale & 0xFFF) / 1024.0 : 0.0;
+    if (px <= 0.0) return 0.0;
+    // Parte das linhas de saida cuja linha de origem e fracionaria.
+    const uint32_t ys = vi_.y_scale & 0xFFF, yo = (vi_.y_scale >> 16) & 0xFFF;
+    uint32_t frac = 0;
+    for (uint32_t n = 0; n < 32; ++n) frac += ((yo + n * ys) & 0x3FF) != 0;
+    const double pf = frac / 32.0;
+    const uint32_t mode = (vi_.ctrl >> 8) & 3;
+    auto at = [&](const double* t) {
+        if (px <= kPx[0]) return t[0] * px / kPx[0];
+        const int i = px <= kPx[1] ? 0 : 1;
+        return t[i] + (t[i + 1] - t[i]) * (px - kPx[i]) / (kPx[i + 1] - kPx[i]);
+    };
+    double f = at(kS[mode][0]) * (1.0 - pf) + at(kS[mode][1]) * pf;
+    if (((vi_.origin >> 20) & 7) == ((rdp_.s.ci_addr >> 20) & 7)) f += 0.024;
+    // Os custos do RdpTiming foram todos medidos com o video da ROM de
+    // testes ligado (modo 3, 320 pixels): os 0,016 dele ja estao la dentro.
+    // So o que passa disso atrasa o RDP.
+    f = 1.0 - (1.0 - std::min(f, 0.6)) / (1.0 - 0.016);
+    return std::max(f, 0.0);
+}
+
+// Na linha visivel [from, to) o RDP so anda (1 - f) do tempo: o que ele
+// ainda tem a fazer atrasa f vezes o trecho em que esteve ocupado.
+void PandoraCore::vi_steal(uint64_t from, uint64_t to) {
+    if (sys_.dp_until <= from) return;
+    const uint32_t v0 = (vi_.v_video >> 16) & 0x3FF, v1 = vi_.v_video & 0x3FF;
+    const uint32_t half = vi_.line << 1;
+    if (half < v0 || half >= v1) return;
+    const uint64_t a = std::max(from, sys_.dp_from), b = std::min(to, sys_.dp_until);
+    if (b <= a) return;
+    const uint64_t d = uint64_t(double(b - a) * vi_steal_fraction()) & ~1ull;
+    if (d) dp_delay(a, d);
+}
+
 void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
     input_ = input;
     render_ = render_video;
@@ -299,8 +363,10 @@ void PandoraCore::run_frame(const InputFrame& input, bool render_video) {
         if (sys_.rsp_debt >= int32_t(kRspWindow * 2)) rsp_catch_up();
         ai_tick(c);
         if (sys_.now >= sys_.next_line) {
+            const uint64_t line_from = 2 * sys_.next_line;
             sys_.next_line += vi_line_cycles();
             vi_line();
+            vi_steal(line_from, 2 * sys_.next_line);
         }
         if (sys_.now >= sys_.pi_done) {
             sys_.pi_done = ~0ull;

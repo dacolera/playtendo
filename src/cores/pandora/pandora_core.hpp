@@ -193,6 +193,8 @@ private:
     void power_on();
     void simulated_boot();
     void vi_line();
+    double vi_steal_fraction() const;           // fracao do barramento que o VI tira do RDP numa linha visivel
+    void vi_steal(uint64_t from, uint64_t to);  // atrasa o RDP pela busca do VI na linha [from, to), em meios ciclos
     void render_field();
     struct ViJob;
     void vi_render(const ViJob& j, std::vector<uint32_t>& frame, uint32_t& frame_w, uint32_t& frame_h, bool parallel);
