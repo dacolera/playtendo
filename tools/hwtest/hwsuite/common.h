@@ -87,6 +87,20 @@ void suite_dmiss2(void);
 void suite_rsp2(void);
 void suite_cpuvi(void);
 void suite_vireal(void);
+// Modo de video de um trabalho medido (vig_with): bits de VI_CTRL trocados
+// (filtro, serrate, divot, gamma, dither), largura, escalas e, se nao zero,
+// H_VIDEO e V_VIDEO; org: origem do VI no banco da imagem de cor.
+typedef struct { const char *name; uint32_t ctrl, width, xs, ys, hv, vv; int org; } vicfg_t;
+int vig_wait_vblank(void);
+int vig_wait_line(uint32_t line);
+const char *vig_with(const vicfg_t *c, uint32_t start_line, void (*work)(void *), void *arg, uint32_t *l0, uint32_t *l1, uint32_t *ctl, uint32_t *org);
+// Lacos do cpuvi: 0 contas, 1 leitura sem cache, 2 escrita sem cache, 3 faltas de dados.
+typedef struct { int kind; uint32_t n, ticks; } cvjob_t;
+void cv_work(void *arg);
+void suite_cpuvi2(void);
+void suite_cpuvit(void);
+void suite_cpuvirdp(void);
+void suite_cpu3(void);
 void suite_env2(void);
 void rdp_reset(void);
 void suite_mem(void);

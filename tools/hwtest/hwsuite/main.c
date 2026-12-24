@@ -15,7 +15,12 @@ uint32_t bank_base = 0x200000, addr_c = 0x200000, addr_zs = 0x260000, addr_zo = 
 static int sd_ok;
 int run_no = 1;
 static FILE *sd_f;
-static char ram_csv[192 * 1024] __attribute__((aligned(16)));
+#if __has_include("only_batch8.h")
+#define RAM_CSV_KB 512
+#else
+#define RAM_CSV_KB 192
+#endif
+static char ram_csv[RAM_CSV_KB * 1024] __attribute__((aligned(16)));
 static size_t ram_len;
 
 static void ram_put(const char *s, size_t n) {
@@ -159,6 +164,19 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch8.h")
+    // A CPU contra o VI primeiro (codigo que ja rodou no console, so com mais
+    // modos), depois o tempo acesso a acesso, as sequencias de escrita e por
+    // ultimo a CPU com o RDP ocupado.
+    status("lote 8: cpuvi2, cpuvit, cpu3, cpuvirdp");
+    suite_cpuvi2();
+    suite_cpuvit();
+    suite_cpu3();
+    rdp_reset();
+    suite_cpuvirdp();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch7.h")
     // So CPU e RSP primeiro (nao tocam no RDP); depois a CPU com troca de modo
     // de video, e por ultimo as cenas, sem nenhuma alteracao nos comandos.
