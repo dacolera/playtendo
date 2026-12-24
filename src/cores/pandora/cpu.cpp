@@ -408,7 +408,7 @@ void Cpu::iline_fill(uint32_t idx, uint32_t paddr) {
 uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
     if (!cached_) {
         if (paddr < 0x03F00000) uncached_rdram(write, paddr);
-        else if (!write) extra_ += bus_cost(paddr);
+        else extra_ += write ? bus_write_cost(paddr) : bus_cost(paddr);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;

@@ -181,26 +181,34 @@ private:
     bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
     bool tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise);
 
-    // Tempo da memoria. Leitura sem cache de registro do RCP ou da PIF +20 e
-    // do cartucho +270 (bus_cost). O resto foi medido no console
+    // Tempo da memoria. Leitura sem cache de registro do RCP ou da PIF e do
+    // cartucho (+270): bus_cost. O resto foi medido no console
     // (tools/hwtest/hwsuite, 22/12/2026), em ciclos
     // alem do da instrucao: falta de dados 35, linha suja de volta para a
-    // RDRAM 14, falta de instrucoes 45; leitura sem cache da RDRAM 32; a
+    // RDRAM 14, falta de instrucoes 45; leitura sem cache da RDRAM 33; a
     // instrucao CACHE de dados custa 4 a mais. O acerto custa 1: no console a
     // leitura custa 1 e a escrita 2, mas a leitura seguida de uso espera 1
     // (load-use), que o modelo ainda nao tem; o 1 em toda leitura cobre esse
     // caso, o mais comum.
     static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 35, kDcacheWriteback = 14, kIcacheMiss = 45;
-    static constexpr uint32_t kRdramUncachedLoad = 32, kCacheOpD = 4;
+    static constexpr uint32_t kRdramUncachedLoad = 33, kCacheOpD = 4;  // leitura sem cache: 33,4 no cpuwr
     // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
     // 17 ciclos para entregar; a escrita ou leitura sem cache seguinte espera
     // ele esvaziar (console: sw seguido a cada 4 instrucoes, 17,4 ciclos).
     static constexpr uint32_t kRdramUncachedStore = 17;
+    // Registros do RCP pela CPU, sem cache (hwsuite cpuwr, execucao 28, 256
+    // acessos em laco de 6 instrucoes): leitura de registro 21 ciclos alem
+    // do da instrucao, da DMEM e da IMEM 27, do MI 10,5 (fica 11); escrita na
+    // DMEM e na IMEM 4,4 (fica 4). A escrita nos outros registros nao foi
+    // medida e segue sem custo.
     static uint32_t bus_cost(uint32_t paddr) {
         if (paddr < 0x03F00000) return 0;
-        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 20;
+        if (paddr >= 0x04000000 && paddr < 0x04002000) return 27;
+        if (paddr >= 0x04300000 && paddr < 0x04400000) return 11;
+        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 21;
         return 270;
     }
+    static uint32_t bus_write_cost(uint32_t paddr) { return paddr >= 0x04000000 && paddr < 0x04002000 ? 4 : 0; }
     uint8_t* dcache_access(uint64_t vaddr, uint32_t paddr, bool write);
     const uint8_t* icache_fetch(uint64_t vaddr, uint32_t paddr);
     void dline_writeback(uint32_t idx);
