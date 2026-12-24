@@ -1407,16 +1407,21 @@ void PandoraCore::si_dma(bool to_pif) {
 
 // DMA do SP: uma transferencia em curso e uma pendente (n64brew, "RSP
 // Interface"). Escrever RD_LEN/WR_LEN com a fila cheia troca a pendente.
-// Cada linha leva um ciclo do RSP a cada 8 bytes e e copiada quando acaba;
+// Cada linha leva 1,25 ciclo do RSP a cada 8 bytes e e copiada quando acaba;
 // o salto (skip) entra entre as linhas e so vale na RDRAM. O relogio e o do
 // RSP: quem observa (o RSP rodando, a CPU lendo os registros, que antes poe
 // o RSP em dia) processa as linhas que ja terminaram.
 namespace {
-uint64_t sp_dma_row_cost(uint32_t len) { return (uint64_t((len & 0xFF8) + 8) * 20 + 36) / 37; }
+// Console (hwsuite rsp2, execucao 29, DMAs de 8 a 4096 bytes cronometradas
+// pelo DPC_CLOCK): 0,157 ciclo do RCP por byte, o mesmo 0,234 ciclo da CPU
+// por byte que o RDP perde (abaixo), mais uma partida fixa, maior na leitura
+// da RDRAM que na escrita.
+uint64_t sp_dma_row_cost(uint32_t len) { return (uint64_t((len & 0xFF8) + 8) * 15 + 16) / 32; }
+constexpr uint64_t kSpDmaStart[2] = {39, 21};  // meios ciclos: para o SP, para a RDRAM
 // Atraso do RDP por linha de DMA do SP (meios ciclos): o RDP perde 0,234
 // ciclo da CPU por byte, em qualquer banco, sem custo fixo (hwsuite load2 no
 // console: 256 B, 1 KB e 4 KB custam 30, 118 e 480 ticks do COUNT, iguais
-// com pausas de 0 a 8000 ticks entre as DMAs). E 87% da duracao da linha.
+// com pausas de 0 a 8000 ticks entre as DMAs). E a duracao da linha.
 uint64_t sp_dma_rdp_stall(uint32_t len) { return uint64_t((len & 0xFF8) + 8) * 15 / 32; }
 } // namespace
 
@@ -1436,7 +1441,7 @@ void PandoraCore::sp_dma_start(uint64_t t) {
     sp_.cur_mem = sp_.p_mem;
     sp_.cur_dram = sp_.p_dram;
     sp_.len = sp_.p_len & ~7u;
-    sys_.sp_dma_at = t + sp_dma_row_cost(sp_.len);
+    sys_.sp_dma_at = t + kSpDmaStart[sp_.dir == 1 ? 0 : 1] + sp_dma_row_cost(sp_.len);
     dp_delay(t, sp_dma_rdp_stall(sp_.len));
 }
 
