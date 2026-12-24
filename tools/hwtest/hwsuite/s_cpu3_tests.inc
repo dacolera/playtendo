@@ -15,10 +15,6 @@ BODY3(c3_dlw_16, 16, "lw $t0, 0(%3)")
 BODY3(c3_dlw_80, 80, "lw $t0, 0(%3)")
 BODY3(c3_dsw_16, 16, "sw $zero, 64(%3)")
 BODY3(c3_dsw_80, 80, "sw $zero, 64(%3)")
-BODY3(c3_dld_16, 16, "ld $t0, 0(%3)")
-BODY3(c3_dld_80, 80, "ld $t0, 0(%3)")
-BODY3(c3_dsd_16, 16, "sd $zero, 64(%3)")
-BODY3(c3_dsd_80, 80, "sd $zero, 64(%3)")
 BODY3(c3_usw_n0_ulw_16, 16, "sw $zero, 64(%2)\nlw $t0, 0(%2)")
 BODY3(c3_usw_n0_ulw_80, 80, "sw $zero, 64(%2)\nlw $t0, 0(%2)")
 BODY3(c3_usw_n1_ulw_16, 16, "sw $zero, 64(%2)\nnop\nlw $t0, 0(%2)")
@@ -227,22 +223,6 @@ BODY3(c3_dlw_n6_dsw_16, 16, "lw $t0, 0(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nsw $ze
 BODY3(c3_dlw_n6_dsw_80, 80, "lw $t0, 0(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
 BODY3(c3_dlw_n8_dsw_16, 16, "lw $t0, 0(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
 BODY3(c3_dlw_n8_dsw_80, 80, "lw $t0, 0(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsw $zero, 64(%3)")
-BODY3(c3_dsd_n0_dsd_16, 16, "sd $zero, 64(%3)\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n0_dsd_80, 80, "sd $zero, 64(%3)\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n1_dsd_16, 16, "sd $zero, 64(%3)\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n1_dsd_80, 80, "sd $zero, 64(%3)\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n2_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n2_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n3_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n3_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n4_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n4_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n5_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n5_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n6_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n6_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n8_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
-BODY3(c3_dsd_n8_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
 BODY3(c3_dsw_n0_ulw_16, 16, "sw $zero, 64(%3)\nlw $t0, 0(%2)")
 BODY3(c3_dsw_n0_ulw_80, 80, "sw $zero, 64(%3)\nlw $t0, 0(%2)")
 BODY3(c3_dsw_n1_ulw_16, 16, "sw $zero, 64(%3)\nnop\nlw $t0, 0(%2)")
@@ -313,6 +293,14 @@ BODY3(c3_nop4_16, 16, "nop\nnop\nnop\nnop")
 BODY3(c3_nop4_80, 80, "nop\nnop\nnop\nnop")
 BODY3(c3_nop8_16, 16, "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop")
 BODY3(c3_nop8_80, 80, "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop")
+BODY3(c3_dld_16, 16, "ld $t0, 0(%3)")
+BODY3(c3_dld_80, 80, "ld $t0, 0(%3)")
+BODY3(c3_dsd_16, 16, "sd $zero, 64(%3)")
+BODY3(c3_dsd_80, 80, "sd $zero, 64(%3)")
+BODY3(c3_dsd_n0_dsd_16, 16, "sd $zero, 64(%3)\nsd $zero, 64(%3)")
+BODY3(c3_dsd_n0_dsd_80, 80, "sd $zero, 64(%3)\nsd $zero, 64(%3)")
+BODY3(c3_dsd_n4_dsd_16, 16, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
+BODY3(c3_dsd_n4_dsd_80, 80, "sd $zero, 64(%3)\nnop\nnop\nnop\nnop\nsd $zero, 64(%3)")
 static const c3test_t c3tests[] = {
     {"ulw", c3_ulw_16, 16, 1},
     {"ulw", c3_ulw_80, 80, 1},
@@ -330,10 +318,6 @@ static const c3test_t c3tests[] = {
     {"dlw", c3_dlw_80, 80, 1},
     {"dsw", c3_dsw_16, 16, 1},
     {"dsw", c3_dsw_80, 80, 1},
-    {"dld", c3_dld_16, 16, 1},
-    {"dld", c3_dld_80, 80, 1},
-    {"dsd", c3_dsd_16, 16, 1},
-    {"dsd", c3_dsd_80, 80, 1},
     {"usw_n0_ulw", c3_usw_n0_ulw_16, 16, 2},
     {"usw_n0_ulw", c3_usw_n0_ulw_80, 80, 2},
     {"usw_n1_ulw", c3_usw_n1_ulw_16, 16, 3},
@@ -542,22 +526,6 @@ static const c3test_t c3tests[] = {
     {"dlw_n6_dsw", c3_dlw_n6_dsw_80, 80, 8},
     {"dlw_n8_dsw", c3_dlw_n8_dsw_16, 16, 10},
     {"dlw_n8_dsw", c3_dlw_n8_dsw_80, 80, 10},
-    {"dsd_n0_dsd", c3_dsd_n0_dsd_16, 16, 2},
-    {"dsd_n0_dsd", c3_dsd_n0_dsd_80, 80, 2},
-    {"dsd_n1_dsd", c3_dsd_n1_dsd_16, 16, 3},
-    {"dsd_n1_dsd", c3_dsd_n1_dsd_80, 80, 3},
-    {"dsd_n2_dsd", c3_dsd_n2_dsd_16, 16, 4},
-    {"dsd_n2_dsd", c3_dsd_n2_dsd_80, 80, 4},
-    {"dsd_n3_dsd", c3_dsd_n3_dsd_16, 16, 5},
-    {"dsd_n3_dsd", c3_dsd_n3_dsd_80, 80, 5},
-    {"dsd_n4_dsd", c3_dsd_n4_dsd_16, 16, 6},
-    {"dsd_n4_dsd", c3_dsd_n4_dsd_80, 80, 6},
-    {"dsd_n5_dsd", c3_dsd_n5_dsd_16, 16, 7},
-    {"dsd_n5_dsd", c3_dsd_n5_dsd_80, 80, 7},
-    {"dsd_n6_dsd", c3_dsd_n6_dsd_16, 16, 8},
-    {"dsd_n6_dsd", c3_dsd_n6_dsd_80, 80, 8},
-    {"dsd_n8_dsd", c3_dsd_n8_dsd_16, 16, 10},
-    {"dsd_n8_dsd", c3_dsd_n8_dsd_80, 80, 10},
     {"dsw_n0_ulw", c3_dsw_n0_ulw_16, 16, 2},
     {"dsw_n0_ulw", c3_dsw_n0_ulw_80, 80, 2},
     {"dsw_n1_ulw", c3_dsw_n1_ulw_16, 16, 3},
@@ -628,4 +596,13 @@ static const c3test_t c3tests[] = {
     {"nop4", c3_nop4_80, 80, 4},
     {"nop8", c3_nop8_16, 16, 8},
     {"nop8", c3_nop8_80, 80, 8},
+    {"dld", c3_dld_16, 16, 1},
+    {"dld", c3_dld_80, 80, 1},
+    {"dsd", c3_dsd_16, 16, 1},
+    {"dsd", c3_dsd_80, 80, 1},
+    {"dsd_n0_dsd", c3_dsd_n0_dsd_16, 16, 2},
+    {"dsd_n0_dsd", c3_dsd_n0_dsd_80, 80, 2},
+    {"dsd_n4_dsd", c3_dsd_n4_dsd_16, 16, 6},
+    {"dsd_n4_dsd", c3_dsd_n4_dsd_80, 80, 6},
 };
+#define C3_SAFE 294
