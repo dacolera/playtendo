@@ -159,6 +159,24 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch6.h")
+    // A suite do video primeiro: e a que mais importa e o teste equivalente
+    // ja rodou inteiro no console. Nenhuma variante de cena com comandos
+    // removidos: uma delas travou o RDP no lote 5 e derrubou o resto.
+    status("lote 6: vigeo, loaddxt, zrun2, cpuwr, xbusn");
+    rdp_reset();
+    suite_vi_geo();
+    rdp_reset();
+    suite_load_dxt();
+    rdp_reset();
+    suite_zrun2();
+    rdp_reset();
+    suite_cpuwr();
+    rdp_reset();
+    suite_xbusn();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch5.h")
     // Sinteticos primeiro; o XBUS e o video, que ja travaram o console em
     // lotes anteriores, por ultimo.
