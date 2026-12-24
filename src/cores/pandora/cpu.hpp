@@ -56,7 +56,7 @@ struct CpuState {
     uint64_t bad_vaddr = 0, epc = 0, xcontext = 0, error_epc = 0;
     uint64_t latch = 0;            // ultimo valor escrito em qualquer registro do COP0
     uint64_t cycles = 0;           // ciclos da CPU desde que ligou
-    uint64_t wb_free = 0;          // ciclo em que o buffer de escrita sem cache esvazia
+    uint64_t wb_free = 0;          // ciclo em que a escrita pendente (sem cache, ou linha suja do cache) larga o barramento
     uint64_t rdp_busy_until = 0;   // ate quando o RDP desenha (ciclo da CPU; o core atualiza)
     // Janela de disputa (CpuBus::rdram_window), em ciclos da CPU: ciclos a
     // mais da CPU e perda do RDP (1/16 de ciclo) por [tipo * 8 + banco].
@@ -280,7 +280,7 @@ private:
         default: return 0;
         }
     }
-    static constexpr uint32_t kDcacheWriteMiss = 5, kDcacheMiss = 35, kDcacheWriteback = 17, kDcacheWritebackSame = 33, kCacheOpWriteback = 14, kIcacheMiss = 45;
+    static constexpr uint32_t kDcacheWriteMiss = 5, kDcacheMiss = 35, kDcacheWriteback = 20, kDcacheWritebackSame = 36, kCacheOpWriteback = 14, kIcacheMiss = 45;
     static constexpr uint32_t kRdramUncachedLoad = 33, kCacheOpD = 4;  // leitura sem cache: 33,4 no cpuwr
     // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
     // 17 ciclos para entregar; a escrita ou leitura sem cache seguinte espera
@@ -353,6 +353,12 @@ public:
     enum Rdram : uint32_t { kUncachedRead, kUncachedWrite, kDlineFill, kDlineWriteback, kIlineFill };
 private:
     // Disputa com o RDP no ciclo atual (0 com o RDP parado).
+    // Espera o que ainda ocupa o barramento da RDRAM (escrita sem cache ou
+    // linha suja que saiu do cache de dados) acabar.
+    void wb_wait() {
+        const uint64_t now = s.cycles + time_base_ + extra_;
+        if (s.wb_free > now) extra_ += uint32_t(s.wb_free - now);
+    }
     uint32_t contention(uint32_t paddr, uint32_t type) { return contention_at(paddr, type, s.cycles + time_base_ + extra_); }
     uint32_t contention_rdp(uint32_t paddr, uint32_t type, uint64_t now) {
         // Depois do fim do RDP so com perda pendente (rdp_loss): entregue, o
