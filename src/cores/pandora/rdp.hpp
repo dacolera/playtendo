@@ -58,6 +58,9 @@ struct DpRegs;
 
 class Rdp {
 public:
+    // Imagem de cor pelos comandos ja lidos: vale na thread principal mesmo
+    // com o desenho em outra thread (s.ci_addr muda la).
+    uint32_t timing_ci_addr() const { return timing_.ci_addr(); }
     // rdram_bytes: memoria realmente reservada (alinhada por PageAlloc), para a GPU.
     void bind(uint8_t* rdram, uint32_t rdram_size, const uint8_t* dmem, size_t rdram_bytes = 0) {
         sync();

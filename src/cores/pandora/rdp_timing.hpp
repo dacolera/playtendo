@@ -26,6 +26,8 @@ public:
     // de 1 MB tocados (bit n = banco n).
     uint8_t traffic() const { return traffic_; }
     uint8_t banks() const { return banks_; }
+    // Imagem de cor dos comandos ja lidos (thread principal).
+    uint32_t ci_addr() const { return ci_addr_; }
 
 private:
     uint64_t other_modes_ = 0;

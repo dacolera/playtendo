@@ -218,6 +218,7 @@ bool Cpu::kernel_mode() const { return (s.status & 6) || ((s.status >> 3) & 3) =
 // ---------------------------------------------------------------- excecoes
 
 void Cpu::exception(uint32_t code, uint32_t ce, bool tlb_refill, bool xtlb) {
+    s.lu = 0;
     const bool exl = s.status & 2;
     if (!exl) {
         s.epc = s.delay ? s.pc_cur - 4 : s.pc_cur;
@@ -424,8 +425,10 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
         s.ddirty[idx] = 0;
         extra_ += kDcacheMiss;
     }
-    extra_ += kDcacheHit;
-    if (write) s.ddirty[idx] = 1;
+    if (write) {
+        extra_ += kDcacheHit;
+        s.ddirty[idx] = 1;
+    }
     return s.ddata + idx * 16 + (paddr & 15);
 }
 
@@ -819,7 +822,15 @@ uint32_t Cpu::step() {
                 std::fprintf(trace_, "%08X %08X\n", uint32_t(s.pc), op);
             s.pc = s.npc;
             s.npc += 4;
+            if (s.lu) {
+                if (s.lu & lu_reads(op)) {  // espera o valor da instrucao anterior
+                    extra_ += 1;
+                    jctx_.pending = extra_;
+                }
+                s.lu = 0;
+            }
             execute(op);
+            if (!exc_taken_) s.lu = lu_sets(op);
             ++instr_;
         }
     }
@@ -1497,13 +1508,13 @@ void Cpu::fpu_op_s(uint32_t op) {
     case 0x03:  // DIV.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x / y); });
-        extra_ += 28;
+        extra_ += 27;
         finish(rf, cause);
         return;
     case 0x04:  // SQRT.S
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); rf = std::sqrt(float(x)); });
-        extra_ += 28;
+        extra_ += 27;
         finish(rf, cause);
         return;
     case 0x05:  // ABS.S
@@ -1533,7 +1544,7 @@ void Cpu::fpu_op_s(uint32_t op) {
         const double lim = is_long ? 9007199254740992.0 : 2147483648.0;
         if (double(r) >= lim || double(r) < -lim || (is_long && double(r) == -lim)) { fpu_check(kFpE); return; }
         if (fpu_check(cause)) return;
-        if (fn == 0x0D) extra_ += 5;  // console: TRUNC.W.S seguido de MFC1, 7 ciclos
+        if (fn == 0x0D) extra_ += 4;  // console: TRUNC.W.S seguido de MFC1, 7 ciclos (1 e a espera do uso)
         if (is_long) dst_d(fd, uint64_t(int64_t(r)));
         else dst_s(fd, uint32_t(int32_t(r)));
         return;
@@ -1618,13 +1629,13 @@ void Cpu::fpu_op_d(uint32_t op) {
     case 0x03:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x / y); });
-        extra_ += 57;
+        extra_ += 56;
         finish(rd, cause);
         return;
     case 0x04:
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rd = std::sqrt(double(x)); });
-        extra_ += 57;
+        extra_ += 56;
         finish(rd, cause);
         return;
     case 0x05:
@@ -1691,7 +1702,7 @@ void Cpu::fpu_op_int(uint32_t op, bool is_long) {
         float rf = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
         if (fpu_check(cause & (kFpI | kFpO))) return;
-        if (!is_long) extra_ += 5;  // console: CVT.S.W seguido de uso, 7 ciclos
+        if (!is_long) extra_ += 4;  // console: CVT.S.W seguido de uso, 7 ciclos (1 e a espera do uso)
         dst_s(fd, bits_f(rf));
     } else if (fn == 0x21) {  // CVT.D.W/L
         double rd = 0;
