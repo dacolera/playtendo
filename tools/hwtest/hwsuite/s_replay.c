@@ -1781,8 +1781,7 @@ void suite_env2(void) {
 // largura, a escala, o entrelacado, divot, gamma, a janela visivel e a
 // origem, sempre trocando os registradores no intervalo vertical. Cada
 // medicao comeca na mesma linha e grava a linha do VI no comeco e no fim.
-typedef struct { const char *name; uint32_t ctrl, width, xs, ys, hv, vv; int org; } vicfg_t;
-static int vig_wait_vblank(void) {
+int vig_wait_vblank(void) {
     volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
     const uint32_t c0 = C0_COUNT();
     for (;;) {
@@ -1791,7 +1790,7 @@ static int vig_wait_vblank(void) {
         if (C0_COUNT() - c0 > 3000000) return 0;
     }
 }
-static int vig_wait_line(uint32_t line) {
+int vig_wait_line(uint32_t line) {
     volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
     const uint32_t c0 = C0_COUNT();
     for (;;) {
@@ -2264,7 +2263,7 @@ void suite_cpuwr(void) {
 // Um trabalho medido num modo de video: troca os registradores no intervalo
 // vertical, espera um campo no modo novo, comeca na linha pedida (0: logo
 // depois da troca, ainda no intervalo vertical) e volta ao modo de antes.
-static const char *vig_with(const vicfg_t *c, uint32_t start_line, void (*work)(void *), void *arg, uint32_t *l0, uint32_t *l1, uint32_t *ctl, uint32_t *org) {
+const char *vig_with(const vicfg_t *c, uint32_t start_line, void (*work)(void *), void *arg, uint32_t *l0, uint32_t *l1, uint32_t *ctl, uint32_t *org) {
     volatile uint32_t *VI = (volatile uint32_t *)0xA4400000;
     disable_interrupts();
     const uint32_t vc = VI[0], vo = VI[1], vw = VI[2], vh = VI[9], vv = VI[10], vx = VI[12], vy = VI[13];
@@ -2339,8 +2338,7 @@ void suite_vireal(void) {
 // RDRAM sem cache, faltas do cache de dados) em tres modos de video, longos
 // (mais de um campo) e curtos (comecando na area visivel e no intervalo
 // vertical). O RDP fica parado.
-typedef struct { int kind; uint32_t n, ticks; } cvjob_t;
-static void cv_work(void *arg) {
+void cv_work(void *arg) {
     cvjob_t *j = (cvjob_t *)arg;
     uint32_t c0, c1, n = j->n;
     void *p = j->kind == 3 ? (void *)0x80380000 : UNCACHED(0x80380000);
