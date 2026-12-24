@@ -47,6 +47,7 @@ struct CpuState {
     // do pipeline (carga, resultado da FPU): bits 0 a 31 = GPR, 32 a 63 = FPR.
     // A instrucao seguinte que le esse registro espera 1 ciclo.
     uint64_t lu = 0;
+    uint64_t lu_ld = 0;  // a parte de lu que veio de LWC1/LDC1 (ver Cpu::lu_wait)
     // COP0
     uint64_t entry_lo0 = 0, entry_lo1 = 0, context = 0, entry_hi = 0;
     uint64_t bad_vaddr = 0, epc = 0, xcontext = 0, error_epc = 0;
@@ -212,20 +213,43 @@ private:
         }
         case 0x02: case 0x03: case 0x0F: case 0x12: break;
         case 0x04: case 0x05: case 0x14: case 0x15: m = gs | gt; break;
-        case 0x10: if (rs == 4 || rs == 5) m = gt; break;
+        case 0x10: if (rs < 2 || rs == 4 || rs == 5) m = gt; break;      // MFC0 compara o campo rt (console)
         case 0x11:
             if (rs == 0 || rs == 1) m = fs;
             else if (rs == 4 || rs == 5 || rs == 6) m = gt;
-            else if (rs >= 0x10) m = ((op & 0x3F) < 4 || (op & 0x3F) >= 0x30) ? fs | ft : fs;
+            else if (rs >= 0x10) m = fs | ft;                           // o campo ft conta mesmo sem uso (console)
             break;
         case 0x1A: case 0x1B: case 0x22: case 0x26:                    // LDL, LDR, LWL, LWR: juntam com rt
         case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x38: case 0x3C: case 0x3F:
             m = gs | gt;
             break;
-        case 0x39: case 0x3D: m = gs | ft; break;                      // SWC1, SDC1
+        case 0x31: case 0x35: case 0x39: case 0x3D: m = gs | ft; break;  // LWC1, LDC1, SWC1, SDC1
+        case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x30: case 0x34: case 0x37:
+            m = gs | gt;                                               // cargas: o campo rt conta (console)
+            break;
         default: m = gs; break;
         }
-        return m & ~1ull;
+        return (m & ~1ull) | (lu_mem(op) ? 1ull : 0ull);
+    }
+    // Acesso ao cache de dados (carga ou escrita): espera 1 ciclo quando vem
+    // logo depois de uma escrita (bit 0 da marca).
+    static bool lu_mem(uint32_t op) {
+        const uint32_t k = op >> 26;
+        return k == 0x1A || k == 0x1B || (k >= 0x20 && k <= 0x2E) || k == 0x30 || k == 0x31 || k == 0x34 || k == 0x35 || k >= 0x37;
+    }
+    void lu_mark(uint32_t op) {
+        s.lu = lu_sets(op);
+        s.lu_ld = lu_fp_load(op) ? s.lu : 0;
+    }
+    static bool lu_fp_load(uint32_t op) { return (op >> 26) == 0x31 || (op >> 26) == 0x35; }
+    // ADD, SUB, MUL, DIV e SQRT da FPU nao esperam o operando que acabou de
+    // ser carregado (console: LWC1 + ADD.S, 4 ciclos; LWC1 + MOV.S, 3).
+    static bool lu_fp_arith(uint32_t op) {
+        const uint32_t rs = (op >> 21) & 31;
+        return (op >> 26) == 0x11 && (rs == 0x10 || rs == 0x11) && (op & 0x3F) <= 4;
+    }
+    static bool lu_wait(uint32_t prev, uint32_t op) {
+        return (lu_sets(prev) & lu_reads(op)) && !(lu_fp_load(prev) && lu_fp_arith(op));
     }
     // Registro que a instrucao entrega tarde (mascara como CpuState::lu):
     // cargas e as contas da FPU medidas no console (soma, subtracao,
@@ -237,18 +261,19 @@ private:
         case 0x30: case 0x34: case 0x37:
             return (1ull << rt) & ~1ull;
         case 0x31: case 0x35: return 1ull << (32 + rt);
+        case 0x10: return rs < 2 ? (1ull << rt) & ~1ull : 0;           // MFC0, DMFC0
         case 0x11: {
             const uint32_t fn = op & 0x3F;
             const uint64_t fd = 1ull << (32 + ((op >> 6) & 31));
-            if ((rs == 0x10 || rs == 0x11) && fn < 5) return fd;
-            if (rs == 0x10 && fn == 0x0D) return fd;
-            if (rs == 0x14 && fn == 0x20) return fd;
+            if ((rs == 0x10 || rs == 0x11 || rs == 0x14 || rs == 0x15) && fn < 0x30) return fd;
             return 0;
         }
+        case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x39: case 0x3D: case 0x3F:
+            return 1;                                                  // escrita: o cache de dados fica ocupado
         default: return 0;
         }
     }
-    static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 35, kDcacheWriteback = 14, kIcacheMiss = 45;
+    static constexpr uint32_t kDcacheWriteMiss = 5, kDcacheMiss = 35, kDcacheWriteback = 17, kDcacheWritebackSame = 33, kCacheOpWriteback = 14, kIcacheMiss = 45;
     static constexpr uint32_t kRdramUncachedLoad = 33, kCacheOpD = 4;  // leitura sem cache: 33,4 no cpuwr
     // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
     // 17 ciclos para entregar; a escrita ou leitura sem cache seguinte espera

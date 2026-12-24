@@ -29,6 +29,7 @@ constexpr int32_t kPc = int32_t(offsetof(CpuState, pc));
 constexpr int32_t kNpc = int32_t(offsetof(CpuState, npc));
 constexpr int32_t kStatus = int32_t(offsetof(CpuState, status));
 constexpr int32_t kLu = int32_t(offsetof(CpuState, lu));
+constexpr int32_t kLuLd = int32_t(offsetof(CpuState, lu_ld));
 constexpr int32_t kCause = int32_t(offsetof(CpuState, cause));
 constexpr int32_t kEpc = int32_t(offsetof(CpuState, epc));
 constexpr int32_t kLatch = int32_t(offsetof(CpuState, latch));
@@ -131,7 +132,7 @@ struct CpuJitHelpers {
         c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
-        if (!c->exc_taken_) s.lu = Cpu::lu_sets(op);
+        if (!c->exc_taken_) c->lu_mark(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
     }
     // COP0 no meio do bloco (cop0_inline): depois de uma escrita, a entrada
@@ -165,7 +166,7 @@ struct CpuJitHelpers {
         c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
-        if (!c->exc_taken_) s.lu = Cpu::lu_sets(op);
+        if (!c->exc_taken_) c->lu_mark(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
     }
 };
@@ -365,7 +366,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu64_r_r(ADD, RDI, R11);
         e.mov64_m_r(R15, kNowTmp, RDI);
     };
-    auto dmiss = [&](Label& miss, Label& back, Label& slow) {
+    auto dmiss = [&](Label& miss, Label& back, Label& slow, bool write) {
         Label no_wb;
         e.bind(miss);
         // Ciclo da falta, para a disputa com o RDP (Cpu::contention).
@@ -409,11 +410,25 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.movdqu_x_m(0, R11, kDdata);
         e.movdqu_mi_x(R13, RSI, 0);
         dcont(RSI, Cpu::kDlineWriteback);
+        // A linha que sai custa mais no mesmo megabyte da que entra
+        // (Cpu::dcache_access): a etiqueta antiga ainda esta em r9.
+        static_assert(Cpu::kDcacheWritebackSame - Cpu::kDcacheWriteback == 16);
+        e.alu_r_r(XOR, R11, R11);
+        e.mov_r_m(RDI, R9, kDtag);
+        e.alu_r_r(XOR, RDI, RCX);
+        e.shift_imm(SHR, RDI, 20);
+        e.setcc(E, R11);
+        e.shift_imm(SHL, R11, 4);
+        e.alu_r_imm(ADD, R11, Cpu::kDcacheWriteback);
         e.mov64_r_m(RDI, R15, kNowTmp);
-        e.alu64_r_imm(ADD, RDI, Cpu::kDcacheWriteback);
+        e.alu64_r_r(ADD, RDI, R11);
         e.mov64_m_r(R15, kNowTmp, RDI);
-        e.alu_r_imm(ADD, R14, Cpu::kDcacheWriteback);
-        e.alu_r_imm(SUB, RBP, Cpu::kDcacheWriteback);
+        e.alu_r_r(ADD, R14, R11);
+        e.alu_r_r(SUB, RBP, R11);
+        if (write) {  // linha suja: sem o extra da escrita, somado no fim
+            e.alu_r_imm(SUB, R14, Cpu::kDcacheWriteMiss);
+            e.alu_r_imm(ADD, RBP, Cpu::kDcacheWriteMiss);
+        }
         e.bind(no_wb);
         e.mov_r_r(RDI, RDX);
         e.shift_imm(SHL, RDI, 2);
@@ -426,8 +441,8 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.mov_m_r(R9, kDtag, R8);
         e.mov_m_imm(R9, kDdirty, 0);
         dcont(RCX, Cpu::kDlineFill);
-        e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss);
-        e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss);
+        e.alu_r_imm(ADD, R14, Cpu::kDcacheMiss + (write ? Cpu::kDcacheWriteMiss : 0));
+        e.alu_r_imm(SUB, RBP, Cpu::kDcacheMiss + (write ? Cpu::kDcacheWriteMiss : 0));
         e.jmp(back);
     };
     // Com cache, o acerto le e escreve so a linha (CpuState::ddata), como no
@@ -449,11 +464,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
         e.jcc(NE, miss);
         e.bind(miss_back);
-        if (write) {  // o acerto so custa na escrita (ver Cpu::dcache_access)
-            e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
-            e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
-            e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
-        }
+        if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
         Label done;
         e.mov_r64_r64(R9, RBX);
         e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
@@ -587,7 +598,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.bind(slow);
         e.alu_r_imm(OR, RDX, 1);  // ZF desligado: interpretador
         e.ret();
-        dmiss(miss, miss_back, slow);
+        dmiss(miss, miss_back, slow, is_store);
     }
     // ADD.S, SUB.S e MUL.S: o caminho nativo inteiro (ver fpu_s), com o
     // retorno empilhado (o slot do MXCSR fica 8 bytes acima).
@@ -933,10 +944,12 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
     // entrada trouxe; dentro do bloco a instrucao anterior e conhecida. Quem
     // marca e a carga ou a conta da FPU (set_lu, ou o interpretador nos
     // helpers); quem vem logo depois sempre limpa.
-    auto set_lu = [&](uint64_t m) {
+    auto set_lu = [&](uint64_t m, bool fp_load = false) {
         if (m >> 31) {
             e.mov_r64_imm(RAX, m);
             e.mov64_m_r(RBX, kLu, RAX);
+            if (fp_load) e.mov64_m_r(RBX, kLuLd, RAX);
+            else e.mov64_m_imm(RBX, kLuLd, 0);
         } else {
             e.mov64_m_imm(RBX, kLu, int32_t(m));
         }
@@ -951,6 +964,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
                 Label skip;
                 e.mov_r64_imm(RAX, reads);
                 e.alu64_r_m(AND, RAX, RBX, kLu);
+                if (Cpu::lu_fp_arith(op)) {  // sem a parte que veio de LWC1/LDC1
+                    e.mov64_r_m(RCX, RBX, kLuLd);
+                    e.not64(RCX);
+                    e.alu64_r_r(AND, RAX, RCX);
+                }
                 e.jcc(E, skip);
                 if (br) {
                     e.alu_r_imm(CMP, RBP, 2);
@@ -963,9 +981,10 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov64_m_imm(RBX, kLu, 0);
             return;
         }
-        const uint64_t prev = Cpu::lu_sets(word(paddr0 + 4 * (i - 1)));
+        const uint32_t prev_op = word(paddr0 + 4 * (i - 1));
+        const uint64_t prev = Cpu::lu_sets(prev_op);
         if (!prev) return;
-        if (prev & reads) {
+        if (Cpu::lu_wait(prev_op, op)) {
             if (br) {
                 e.alu_r_imm(CMP, RBP, i + 2);
                 e.jcc(LE, before[i]);
@@ -1082,8 +1101,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.mov_r_m(RAX, RBX, rd == 12 ? kStatus : kEpc);
             e.movsxd(RAX, RAX);
             e.mov64_m_r(RBX, gpr_off(int(rt)), RAX);
+            set_lu(Cpu::lu_sets(op));
             return true;
         }
+        e.alu_r_imm(ADD, R14, 1);  // MTC0 leva 2 ciclos (Cpu::cop0)
+        e.alu_r_imm(SUB, RBP, 1);
         // MTC0: o valor estendido vai para o latch.
         ld32(RAX, int(rt));
         e.movsxd(RAX, RAX);
@@ -1332,7 +1354,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         else if (kind == 0x35) fpr_d_store(rt, RAX);
         else if (!is_store) st(rt, RAX);
         cold(slow, op, i, pc, delay);
-        if (!is_store) set_lu(Cpu::lu_sets(op));
+        set_lu(Cpu::lu_sets(op), fpu && !is_store);
     };
 
     // Instrucao que nao e desvio.
