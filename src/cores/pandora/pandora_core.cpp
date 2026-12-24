@@ -312,7 +312,7 @@ double PandoraCore::vi_steal_fraction() const {
         return t[i] + (t[i + 1] - t[i]) * (px - kPx[i]) / (kPx[i + 1] - kPx[i]);
     };
     double f = at(kS[mode][0]) * (1.0 - pf) + at(kS[mode][1]) * pf;
-    if (((vi_.origin >> 20) & 7) == ((rdp_.s.ci_addr >> 20) & 7)) f += 0.024;
+    if (((vi_.origin >> 20) & 7) == ((rdp_.timing_ci_addr() >> 20) & 7)) f += 0.024;
     // Os custos do RdpTiming foram todos medidos com o video da ROM de
     // testes ligado (modo 3, 320 pixels): os 0,016 dele ja estao la dentro.
     // So o que passa disso atrasa o RDP.
@@ -323,6 +323,7 @@ double PandoraCore::vi_steal_fraction() const {
 // Na linha visivel [from, to) o RDP so anda (1 - f) do tempo: o que ele
 // ainda tem a fazer atrasa f vezes o trecho em que esteve ocupado.
 void PandoraCore::vi_steal(uint64_t from, uint64_t to) {
+    rdp_loss_apply();  // o fim do RDP ja com a perda que a CPU causou (ver dp_delay)
     if (sys_.dp_until <= from) return;
     const uint32_t v0 = (vi_.v_video >> 16) & 0x3FF, v1 = vi_.v_video & 0x3FF;
     const uint32_t half = vi_.line << 1;
@@ -634,11 +635,20 @@ void PandoraCore::rdp_loss_apply() {
     const uint32_t d = cpu_.s.rdp_loss / 16;
     if (!d) return;
     cpu_.s.rdp_loss %= 16;
-    dp_delay(loss_h_, 2ull * d);
+    dp_shift(loss_h_, 2ull * d);
+}
+
+// Atraso vindo de fora da CPU (DMA do SP, busca do VI). A perda que a CPU
+// ja causou entra antes: o atraso so vale com o RDP ainda desenhando, e o
+// fim dele nao pode depender de quando a perda foi entregue (o JIT entrega
+// em outros pontos que o interpretador).
+void PandoraCore::dp_delay(uint64_t h, uint64_t d) {
+    rdp_loss_apply();
+    dp_shift(h, d);
 }
 
 // O RDP atrasa d meios ciclos a partir de h: o que ainda vem depois anda.
-void PandoraCore::dp_delay(uint64_t h, uint64_t d) {
+void PandoraCore::dp_shift(uint64_t h, uint64_t d) {
     if (sys_.dp_until <= h) return;
     sys_.dp_until += d;
     if (sys_.dp_list_begin > h) sys_.dp_list_begin += d;

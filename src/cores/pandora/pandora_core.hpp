@@ -162,6 +162,7 @@ private:
     void rdp_loss_apply();                      // entrega a perda do RDP acumulada pela CPU
     uint64_t loss_h_ = 0;                       // comeco do trecho da janela atual (meios ciclos)
     void dp_delay(uint64_t from, uint64_t d);   // o RDP perde d meios ciclos a partir de from
+    void dp_shift(uint64_t from, uint64_t d);   // o mesmo, sem entregar antes a perda da CPU
     void cpu_rdp_window(bool invalidate);       // CpuState::rdp_busy_until (e a janela de disputa)
     int64_t cpu_off_ = 0;                       // sys_.now - ciclos da CPU no lote
     uint32_t seg_hint_ = 0;                     // trecho da ultima consulta de disputa

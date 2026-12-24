@@ -28,6 +28,7 @@ constexpr int32_t kLo = int32_t(offsetof(CpuState, lo));
 constexpr int32_t kPc = int32_t(offsetof(CpuState, pc));
 constexpr int32_t kNpc = int32_t(offsetof(CpuState, npc));
 constexpr int32_t kStatus = int32_t(offsetof(CpuState, status));
+constexpr int32_t kLu = int32_t(offsetof(CpuState, lu));
 constexpr int32_t kCause = int32_t(offsetof(CpuState, cause));
 constexpr int32_t kEpc = int32_t(offsetof(CpuState, epc));
 constexpr int32_t kLatch = int32_t(offsetof(CpuState, latch));
@@ -130,6 +131,7 @@ struct CpuJitHelpers {
         c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
+        if (!c->exc_taken_) s.lu = Cpu::lu_sets(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
     }
     // COP0 no meio do bloco (cop0_inline): depois de uma escrita, a entrada
@@ -163,6 +165,7 @@ struct CpuJitHelpers {
         c->time_base_ = c->jctx_.pending;
         c->exc_taken_ = false;
         c->execute(op);
+        if (!c->exc_taken_) s.lu = Cpu::lu_sets(op);
         return c->extra_ | (c->exc_taken_ ? 0x80000000u : 0u);
     }
 };
@@ -446,9 +449,11 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_mid(CMP, R8, RBX, RDX, int32_t(offsetof(CpuState, dtag)));
         e.jcc(NE, miss);
         e.bind(miss_back);
-        if (write) e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
-        e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
-        e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
+        if (write) {  // o acerto so custa na escrita (ver Cpu::dcache_access)
+            e.mov_mid_imm(RBX, RDX, int32_t(offsetof(CpuState, ddirty)), 1);
+            e.alu_r_imm(ADD, R14, Cpu::kDcacheHit);
+            e.alu_r_imm(SUB, RBP, Cpu::kDcacheHit);
+        }
         Label done;
         e.mov_r64_r64(R9, RBX);
         e.alu64_r_imm(ADD, R9, int32_t(offsetof(CpuState, ddata)));
@@ -924,6 +929,53 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         e.movsxd(r, r);
         e.mov64_m_r(RBX, gpr_off(g), r);
     };
+    // Valor que chega tarde (CpuState::lu): a instrucao 0 confere o que a
+    // entrada trouxe; dentro do bloco a instrucao anterior e conhecida. Quem
+    // marca e a carga ou a conta da FPU (set_lu, ou o interpretador nos
+    // helpers); quem vem logo depois sempre limpa.
+    auto set_lu = [&](uint64_t m) {
+        if (m >> 31) {
+            e.mov_r64_imm(RAX, m);
+            e.mov64_m_r(RBX, kLu, RAX);
+        } else {
+            e.mov64_m_imm(RBX, kLu, int32_t(m));
+        }
+    };
+    // Desvio (br): com a espera ele gasta 2 ciclos; se o limite acaba neles,
+    // o interpretador para depois do desvio e o delay slot fica para a
+    // proxima fatia. Aqui o desvio sai para o interpretador, sem mexer em nada.
+    auto lu_pre = [&](uint32_t op, uint32_t i, bool br = false) {
+        const uint64_t reads = Cpu::lu_reads(op);
+        if (i == 0) {
+            if (reads) {
+                Label skip;
+                e.mov_r64_imm(RAX, reads);
+                e.alu64_r_m(AND, RAX, RBX, kLu);
+                e.jcc(E, skip);
+                if (br) {
+                    e.alu_r_imm(CMP, RBP, 2);
+                    e.jcc(LE, before[0]);
+                }
+                e.alu_r_imm(ADD, R14, 1);
+                e.alu_r_imm(SUB, RBP, 1);
+                e.bind(skip);
+            }
+            e.mov64_m_imm(RBX, kLu, 0);
+            return;
+        }
+        const uint64_t prev = Cpu::lu_sets(word(paddr0 + 4 * (i - 1)));
+        if (!prev) return;
+        if (prev & reads) {
+            if (br) {
+                e.alu_r_imm(CMP, RBP, i + 2);
+                e.jcc(LE, before[i]);
+            }
+            e.alu_r_imm(ADD, R14, 1);
+            e.alu_r_imm(SUB, RBP, 1);
+        }
+        e.mov64_m_imm(RBX, kLu, 0);
+    };
+
     auto cycles_so_far = [&](uint32_t i) {  // eax = ciclos antes da instrucao i
         e.mov_r_r(RAX, R14);
         if (i) e.alu_r_imm(ADD, RAX, i);
@@ -1075,6 +1127,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         return true;
     };
     branch_alone = [&](uint32_t op, uint32_t i, uint64_t pc) {
+        lu_pre(op, i);  // sem a saida do limite: o desvio ja vai sozinho
         helper(op, i, pc, false);
         e.jmp(after[i]);
     };
@@ -1204,8 +1257,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.movd_r_x(RAX, 0);
             arith_s_store(fd, RAX);
-            e.alu_r_imm(ADD, R14, 5);  // como Cpu::fpu_op_int (console: 7 ciclos com o uso)
-            e.alu_r_imm(SUB, RBP, 5);
+            e.alu_r_imm(ADD, R14, 4);  // como Cpu::fpu_op_int (console: 7 ciclos com o uso)
+            e.alu_r_imm(SUB, RBP, 4);
         } else if (fn == 6) {  // MOV.S: copia os 64 bits (de fs, o par com FR = 0)
             fr_split(fs, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs)); }, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs & ~1)); });
             e.mov64_m_r(RBX, fpr_off(fd), RAX);
@@ -1242,8 +1295,8 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.mov_r_m(RAX, RSP, kCsrSlot + 4);
             arith_s_store(fd, RAX);
-            e.alu_r_imm(ADD, R14, 5);  // como Cpu::fpu_op_s
-            e.alu_r_imm(SUB, RBP, 5);
+            e.alu_r_imm(ADD, R14, 4);  // como Cpu::fpu_op_s
+            e.alu_r_imm(SUB, RBP, 4);
         } else {  // ADD.S, SUB.S, MUL.S: o caminho nativo fica no stub (build_mem_stubs)
             arith_s_load(RAX, fs);
             e.mov_r_m(RDX, RBX, fpr_off(ft));  // ft: indice cru
@@ -1252,6 +1305,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             arith_s_store(fd, RAX);
         }
         cold(slow, op, i, pc, delay);
+        if (const uint64_t m = Cpu::lu_sets(op)) set_lu(m);
     };
 
     // Load/store: o caminho rapido fica nos stubs (build_mem_stubs); o lento,
@@ -1278,6 +1332,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         else if (kind == 0x35) fpr_d_store(rt, RAX);
         else if (!is_store) st(rt, RAX);
         cold(slow, op, i, pc, delay);
+        if (!is_store) set_lu(Cpu::lu_sets(op));
     };
 
     // Instrucao que nao e desvio.
@@ -1551,6 +1606,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             e.jcc(LE, before[i]);
         }
         if (icached && i && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, br, op, i);
+        lu_pre(op, i, br);
         if (cop0_block || (eret_end && i + 1 == len)) {
             helper(op, i, pc, false);
             e.jmp(after[i]);  // o pc pode ter mudado (ERET)
@@ -1629,6 +1685,7 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         pc += 4;
         // O indice entra no ciclo da falta (disputa com o RDP).
         if (icached && !(uint32_t(pc) & 31)) icheck(pc, paddr0 + 4 * i, false, 0, i);
+        lu_pre(word(paddr0 + 4 * i), i);
         plain(word(paddr0 + 4 * i), i, pc, true);
         auto to_const = [&](uint32_t n, uint64_t next) { to_next(n, next); };
         const uint32_t kind = op >> 26;

@@ -3,6 +3,7 @@
 // entradas, excecoes, Count/Compare) e COP1 (FPU). Base: manual do VR4300
 // (NEC, "VR4300 User's Manual") e as notas de hardware do n64brew.
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <memory>
 #include <type_traits>
@@ -42,6 +43,10 @@ struct CpuState {
     uint64_t pc_cur = 0;           // endereco da instrucao em execucao
     uint64_t cop2_latch = 0;       // o COP2 do VR4300 so tem este latch de 64 bits
     uint64_t fpr[32] = {};
+    // Registro escrito pela instrucao anterior quando o valor so chega no fim
+    // do pipeline (carga, resultado da FPU): bits 0 a 31 = GPR, 32 a 63 = FPR.
+    // A instrucao seguinte que le esse registro espera 1 ciclo.
+    uint64_t lu = 0;
     // COP0
     uint64_t entry_lo0 = 0, entry_lo1 = 0, context = 0, entry_hi = 0;
     uint64_t bad_vaddr = 0, epc = 0, xcontext = 0, error_epc = 0;
@@ -186,10 +191,63 @@ private:
     // (tools/hwtest/hwsuite, 22/12/2026), em ciclos
     // alem do da instrucao: falta de dados 35, linha suja de volta para a
     // RDRAM 14, falta de instrucoes 45; leitura sem cache da RDRAM 33; a
-    // instrucao CACHE de dados custa 4 a mais. O acerto custa 1: no console a
-    // leitura custa 1 e a escrita 2, mas a leitura seguida de uso espera 1
-    // (load-use), que o modelo ainda nao tem; o 1 em toda leitura cobre esse
-    // caso, o mais comum.
+    // instrucao CACHE de dados custa 4 a mais. No console (suite cpu) o
+    // acerto de leitura nao custa nada e o de escrita custa 1; a instrucao
+    // logo depois de uma carga que le o registro carregado espera 1 ciclo
+    // (CpuState::lu, lu_reads e lu_sets).
+    // Registros que a instrucao le (mascara como CpuState::lu).
+    static uint64_t lu_reads(uint32_t op) {
+        const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31;
+        const uint64_t gs = 1ull << rs, gt = 1ull << rt;
+        const uint64_t ft = 1ull << (32 + rt), fs = 1ull << (32 + ((op >> 11) & 31));
+        uint64_t m = 0;
+        switch (op >> 26) {
+        case 0x00: {
+            const uint32_t fn = op & 0x3F;
+            if (fn < 4 || fn >= 0x38) m = gt;                           // deslocamentos por constante
+            else if (fn == 8 || fn == 9 || fn == 0x11 || fn == 0x13) m = gs;  // JR, JALR, MTHI, MTLO
+            else if (fn == 0x0C || fn == 0x0D || fn == 0x0F || fn == 0x10 || fn == 0x12) m = 0;
+            else m = gs | gt;
+            break;
+        }
+        case 0x02: case 0x03: case 0x0F: case 0x12: break;
+        case 0x04: case 0x05: case 0x14: case 0x15: m = gs | gt; break;
+        case 0x10: if (rs == 4 || rs == 5) m = gt; break;
+        case 0x11:
+            if (rs == 0 || rs == 1) m = fs;
+            else if (rs == 4 || rs == 5 || rs == 6) m = gt;
+            else if (rs >= 0x10) m = ((op & 0x3F) < 4 || (op & 0x3F) >= 0x30) ? fs | ft : fs;
+            break;
+        case 0x1A: case 0x1B: case 0x22: case 0x26:                    // LDL, LDR, LWL, LWR: juntam com rt
+        case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x38: case 0x3C: case 0x3F:
+            m = gs | gt;
+            break;
+        case 0x39: case 0x3D: m = gs | ft; break;                      // SWC1, SDC1
+        default: m = gs; break;
+        }
+        return m & ~1ull;
+    }
+    // Registro que a instrucao entrega tarde (mascara como CpuState::lu):
+    // cargas e as contas da FPU medidas no console (soma, subtracao,
+    // multiplicacao, divisao, raiz, TRUNC.W.S e CVT.S.W).
+    static uint64_t lu_sets(uint32_t op) {
+        const uint32_t rs = (op >> 21) & 31, rt = (op >> 16) & 31;
+        switch (op >> 26) {
+        case 0x1A: case 0x1B: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+        case 0x30: case 0x34: case 0x37:
+            return (1ull << rt) & ~1ull;
+        case 0x31: case 0x35: return 1ull << (32 + rt);
+        case 0x11: {
+            const uint32_t fn = op & 0x3F;
+            const uint64_t fd = 1ull << (32 + ((op >> 6) & 31));
+            if ((rs == 0x10 || rs == 0x11) && fn < 5) return fd;
+            if (rs == 0x10 && fn == 0x0D) return fd;
+            if (rs == 0x14 && fn == 0x20) return fd;
+            return 0;
+        }
+        default: return 0;
+        }
+    }
     static constexpr uint32_t kDcacheHit = 1, kDcacheMiss = 35, kDcacheWriteback = 14, kIcacheMiss = 45;
     static constexpr uint32_t kRdramUncachedLoad = 33, kCacheOpD = 4;  // leitura sem cache: 33,4 no cpuwr
     // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
