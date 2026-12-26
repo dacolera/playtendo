@@ -1,0 +1,9 @@
+key,value
+version,2
+run,1
+ram,4194304
+heap_end,001CD000
+sd,1
+tv_type,1
+reset_type,0
+count_at_main,15704630

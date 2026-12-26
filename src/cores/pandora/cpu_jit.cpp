@@ -616,6 +616,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         fpu_stub_[fn] = code_ + tramp_base_ + e.size();
         Label slow, normal, no_trap;
         e.mov_r_r(R10, RDX);
+        e.mov_r_r(R9, RAX);  // fs para o custo no fim (r9 e rascunho nos stubs)
         auto bad_in = [&] {
             Label ok;
             e.mov_r_r(RCX, RAX);
@@ -726,10 +727,32 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.shift_imm(SHL, RCX, 2);
         e.alu_r_r(OR, RDX, RCX);
         e.mov_m_r(RBX, kFcr31, RDX);
-        // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na multiplicacao.
+        // Ciclos extras do interpretador: 2 na soma e na subtracao, 4 na
+        // multiplicacao; 1 com operando que encurta a conta (Cpu::fpu_op_s:
+        // zero ou infinito na soma, mantissa zerada na multiplicacao).
+        // fs esta em r9 e ft em r10.
         const uint32_t extra = fn == 2 ? 4 : 2;
+        Label fast;
+        e.mov_r_r(RCX, R9);
+        for (int k = 0; k < 2; ++k) {
+            if (fn == 2) {
+                e.test_r_imm(RCX, 0x007FFFFF);
+                e.jcc(E, fast);
+            } else {
+                e.alu_r_imm(AND, RCX, 0x7FFFFFFF);
+                e.jcc(E, fast);
+                e.alu_r_imm(CMP, RCX, 0x7F800000);
+                e.jcc(E, fast);
+            }
+            if (!k) e.mov_r_r(RCX, R10);
+        }
         e.alu_r_imm(ADD, R14, extra);
         e.alu_r_imm(SUB, RBP, extra);
+        e.alu_r_r(XOR, RDX, RDX);
+        e.ret();
+        e.bind(fast);
+        e.alu_r_imm(ADD, R14, 1);
+        e.alu_r_imm(SUB, RBP, 1);
         e.alu_r_r(XOR, RDX, RDX);
         e.ret();
         e.bind(slow);
@@ -916,6 +939,11 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
         ++len;
     }
     if (len == 0) return ret_;  // fica com o interpretador
+    // Codigo sem cache: cada busca e uma leitura do barramento (Cpu::icache_fetch).
+    {
+        const uint32_t p32 = uint32_t(pc0);
+        if (!(p32 >= 0x80000000u && p32 < 0xC0000000u ? p32 < 0xA0000000u : cpu_.tlb_cached(pc0))) return ret_;
+    }
 
     if (code_cap_ - code_used_ < 256 * 1024) return nullptr;
     Emitter e(code_ + code_used_, code_cap_ - code_used_);
@@ -1295,8 +1323,19 @@ const uint8_t* CpuJit::compile(uint64_t pc0, uint32_t paddr0) {
             check_inexact();
             e.movd_r_x(RAX, 0);
             arith_s_store(fd, RAX);
-            e.alu_r_imm(ADD, R14, 4);  // como Cpu::fpu_op_int (console: 7 ciclos com o uso)
+            // Como Cpu::fpu_op_int (console: 7 ciclos com o uso; o inteiro
+            // zero, guardado no slot, encurta a conversao).
+            Label zero_in, charged;
+            e.mov_r_m(RCX, RSP, kCsrSlot + 4);
+            e.test_r_r(RCX, RCX);
+            e.jcc(E, zero_in);
+            e.alu_r_imm(ADD, R14, 4);
             e.alu_r_imm(SUB, RBP, 4);
+            e.jmp(charged);
+            e.bind(zero_in);
+            e.alu_r_imm(ADD, R14, 1);
+            e.alu_r_imm(SUB, RBP, 1);
+            e.bind(charged);
         } else if (fn == 6) {  // MOV.S: copia os 64 bits (de fs, o par com FR = 0)
             fr_split(fs, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs)); }, [&] { e.mov64_r_m(RAX, RBX, fpr_off(fs & ~1)); });
             e.mov64_m_r(RBX, fpr_off(fd), RAX);

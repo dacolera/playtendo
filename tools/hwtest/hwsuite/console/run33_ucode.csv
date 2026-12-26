@@ -1,0 +1,9 @@
+body,n,where,ticks_min,ticks_max
+nop,16,cached,9,51
+nop,16,uncached,280,314
+nop,80,cached,40,255
+nop,80,uncached,1336,1376
+nop,200,cached,100,642
+nop,200,uncached,3354,3358
+addiu,80,cached,40,255
+addiu,80,uncached,1336,1378
