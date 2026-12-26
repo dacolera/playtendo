@@ -49,6 +49,7 @@
 // lento, a cadencia e os fps da tela e do jogo com minimo e maximo; no fim,
 // o resumo da sessao. PANDORA_MUTE=1 poe silencio na fila de som.
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sched.h>
 #include <strings.h>
 #include <ctime>
@@ -215,6 +216,8 @@ int main(int argc, char** argv) {
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     double st_heavy = 0, st_heavy_cpu = 0, st_heavy_gpu = 0;
     int st_heavy_mhz = 0;
+    int st_heavy_core = -1, st_cpu_last = -1, st_cpu_moves = 0;
+    const bool pin = std::getenv("PLAYTENDO_PIN") != nullptr;
     auto thread_cpu_s = [] {
         struct timespec ts{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -303,8 +306,25 @@ int main(int argc, char** argv) {
         // O quadro mais pesado da janela, decomposto: tempo de CPU desta
         // thread, tempo de GPU do RDP e o clock do nucleo na hora. Diz se um
         // pico e trabalho, espera por outra thread ou clock baixo.
+        // Troca de nucleo: a thread que chega num nucleo frio roda no clock
+        // baixo dele. PLAYTENDO_PIN=1 prende a thread de emulacao no nucleo
+        // em que ela esta depois de 600 quadros (as outras threads ja
+        // existem), para medir se os picos vem da troca.
+        const int cpu_now = sched_getcpu();
+        if (cpu_now != st_cpu_last) {
+            if (st_cpu_last >= 0) ++st_cpu_moves;
+            st_cpu_last = cpu_now;
+        }
+        if (pin && frame == 600) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpu_now, &set);
+            const int rc = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+            std::fprintf(stderr, "thread de emulacao presa no nucleo %d%s\n", cpu_now, rc ? " (falhou)" : "");
+        }
         if (stats && emu_s > st_heavy) {
             st_heavy = emu_s;
+            st_heavy_core = cpu_now;
             st_heavy_cpu = thread_cpu_s() - c_emu0;
             st_heavy_gpu = (core.rdp_gpu() ? core.rdp_gpu()->gpu_seconds() : 0) - g_emu0;
             st_heavy_mhz = 0;
@@ -386,11 +406,12 @@ int main(int argc, char** argv) {
         st_present += now_s() - t_p0;
         if (stats) fps.frame(now_s(), emu_s, core.vi().origin, true);
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s, quadro pesado: cpu %.2f ms, gpu %.2f ms, clock %d MHz\n",
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s, quadro pesado: cpu %.2f ms, gpu %.2f ms, clock %d MHz, nucleo %d, trocas de nucleo %d\n",
                          static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
                          st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy, fps.window().c_str(),
-                         st_heavy_cpu * 1000, st_heavy_gpu * 1000, st_heavy_mhz);
+                         st_heavy_cpu * 1000, st_heavy_gpu * 1000, st_heavy_mhz, st_heavy_core, st_cpu_moves);
             st_heavy = 0;
+            st_cpu_moves = 0;
             st_emu = st_wait = st_present = 0;
             st_empty = 0;
             st_busy = 0;

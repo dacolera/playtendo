@@ -24,6 +24,9 @@ mkdir -p "$logs"
 name=$(basename -- "$rom")
 name=${name%.*}
 ln -sfn "logs/$name.log" "$HOME/.local/share/playtendo/last-run.log"
+# Variaveis de teste (PLAYTENDO_PACER, PLAYTENDO_PIN...), uma por linha, sem
+# precisar de teclado no Deck: ~/.config/playtendo/env.
+[ -f "$HOME/.config/playtendo/env" ] && { set -a; . "$HOME/.config/playtendo/env"; set +a; }
 export PLAYTENDO_STATS="${PLAYTENDO_STATS-1}"
 exec "$here/bin/classic_play" "$rom" --system "$system" --fullscreen --saves "$saves" --firmware "$fw" $opts "$@" \
     2>"$logs/$name.log"
