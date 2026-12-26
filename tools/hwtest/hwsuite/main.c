@@ -16,8 +16,8 @@ static int sd_ok;
 int run_no = 1;
 static FILE *sd_f;
 static char sd_path[64];
-#if __has_include("only_batch8.h") || __has_include("only_batch8b.h") || __has_include("only_batch8d.h")
-#define RAM_CSV_KB 512
+#if __has_include("only_batch8.h") || __has_include("only_batch8b.h") || __has_include("only_batch8d.h") || __has_include("only_batch9.h")
+#define RAM_CSV_KB 640
 #else
 #define RAM_CSV_KB 192
 #endif
@@ -170,6 +170,20 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch9.h")
+    // Lote 9: primeiro o que usa codigo ja rodado no console (tempo por volta
+    // e fila de escritas), depois o RSP, o codigo sem cache e por ultimo o
+    // cpu4, que termina com os operandos de risco da FPU.
+    status("lote 9: cop0, trace2, wq, rsp3, ucode, cpu4");
+    suite_cop0();
+    suite_trace2();
+    suite_wq();
+    suite_rsp3();
+    suite_ucode();
+    suite_cpu4();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch8d.h")
     // So o cpu3 sem os acessos de 64 bits a DMEM (no console o primeiro, dld,
     // para a CPU: execucao 31).
