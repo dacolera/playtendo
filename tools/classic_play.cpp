@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 
+#include "play_pacer.hpp"
 #include "play_stats.hpp"
 #include "common/sdl_host.hpp"
 #include "cores/atlas/atlas_core.hpp"
@@ -181,6 +182,7 @@ int main(int argc, char** argv) {
     const double bytes_per_sec = double(rate) * 4;
     auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const bool stats = std::getenv("PLAYTENDO_STATS") != nullptr;
+    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / double(rate));
     // Espera acordada depois de quadro pesado (ver o pandora_play); aqui o
     // jogo comeca dormindo: NES e SNES sao leves.
     constexpr double kBusyBelow = 0.30, kSleepAbove = 0.55;
@@ -273,16 +275,7 @@ int main(int argc, char** argv) {
                 const std::vector<int16_t> silence(size_t(kAudioPrime * rate) * 2, 0);
                 sdl.SDL_QueueAudio(dev, silence.data(), uint32_t(silence.size() * sizeof(int16_t)));
             }
-            for (;;) {
-                const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / bytes_per_sec;
-                if (fill + chunk <= kAudioLatency) break;
-                if (busy_wait) {
-                    for (int n = 0; n < 64; ++n) __builtin_ia32_pause();
-                    continue;
-                }
-                struct timespec ts{0, long(std::clamp(fill + chunk - kAudioLatency, 0.0002, 0.01) * 1e9)};
-                nanosleep(&ts, nullptr);
-            }
+            pacer.wait(chunk, busy_wait, [&] { return double(sdl.SDL_GetQueuedAudioSize(dev)) / bytes_per_sec; }, now_s);
             if (sdl.SDL_GetQueuedAudioSize(dev) == 0 && frame > 60) ++st_empty;
             st_wait += now_s() - t_w0;
             sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
