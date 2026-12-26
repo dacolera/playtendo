@@ -8,9 +8,12 @@
 // corrige essa hora devagar (a diferenca entre os dois relogios e de partes
 // por milhao): a media da fila fica no alvo e os quadros saem regulares.
 // - quadro atrasado: a hora marcada nao anda, e os seguintes saem assim que
-//   ficam prontos ate recuperar o atraso (ate dois blocos): a folga do som
-//   vale mais que a regularidade, e em cena pesada quem dita o intervalo e
-//   a emulacao. Sem isso a fila caia de 40 ms para 4 ms na demo pesada;
+//   ficam prontos ate recuperar o atraso todo: o atraso em relacao a hora
+//   marcada e o som que falta na fila, e a folga do som vale mais que a
+//   regularidade (em cena pesada quem dita o intervalo e a emulacao). So
+//   se esquece o atraso que passa da fila inteira: esse som ja faltou.
+//   Com o limite em dois blocos, a fila ficava 20 ms mais baixa em cena
+//   pesada e esvaziou numa demo que antes passava com folga;
 // - fila baixa: o quadro sai na hora, sem esperar (prioridade para o som);
 // - fila acima do teto: espera caber, como antes (a latencia tem limite).
 #pragma once
@@ -41,7 +44,7 @@ public:
         double f = fill();
         if (due_ == 0) { due_ = t; avg_ = f; }
         due_ += chunk + (avg_ - target) * kGain;
-        if (due_ < t - 2 * block_) due_ = t - 2 * block_;  // atraso sem volta
+        if (due_ < t - (target + block_)) due_ = t - (target + block_);  // fila vazia: som perdido
         if (f < low) due_ = t;
         for (;;) {
             double rest = due_ - t;
