@@ -157,6 +157,10 @@ struct CpuJitHelpers {
     static uint32_t cont(Cpu* c, uint32_t paddr, uint32_t type, uint64_t now) {
         return c->contention_at(paddr, type, now);
     }
+    // Acesso sem cache a RDRAM: os ciclos que a CPU espera.
+    static uint32_t bus(Cpu* c, uint32_t paddr, uint32_t write, uint64_t now) {
+        return c->bus_access((write & 1) != 0, paddr, now, (write & 2) != 0);
+    }
     // Falta de instrucoes com o RDP desenhando: os ciclos da disputa.
     static uint32_t icont(Cpu* c, uint32_t paddr, uint64_t now) {
         return c->contention_at(paddr, Cpu::kIlineFill, now);
@@ -476,7 +480,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
     // linha que enche ou volta para a RDRAM confere as dela (dmiss). O
     // vetor de marcas do RDP tem 128 KB e errava o cache do host a cada
     // acesso.
-    auto dcheck = [&](Label& slow, Label& miss, Label& miss_back, bool write) {
+    auto dcheck = [&](Label& slow, Label& miss, Label& miss_back, bool write, bool wide) {
         Label uncached;
         e.mov_r_r(RDX, RAX);
         e.alu_r_imm(CMP, RDX, 0xA0000000u);
@@ -512,45 +516,22 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             mark_check(cpu_.rdp_ld_);
             e.jcc(NE, slow);
         }
-        // Buffer de escrita (Cpu::uncached_rdram). r11 = indice da instrucao
-        // no bloco (mem_op): agora = s.cycles + r14 + r11, como cycles_so_far.
-        {
-            Label no_wait;
-            e.mov64_r_m(RDX, RBX, int32_t(offsetof(CpuState, cycles)));
-            e.alu64_r_r(ADD, RDX, R14);
-            e.alu64_r_r(ADD, RDX, R11);
-            e.mov64_r_m(R8, RBX, int32_t(offsetof(CpuState, wb_free)));
-            e.alu64_r_r(SUB, R8, RDX);
-            e.jcc(BE, no_wait);
-            e.alu_r_r(ADD, R14, R8);
-            e.alu_r_r(SUB, RBP, R8);
-            e.alu64_r_r(ADD, RDX, R8);
-            e.bind(no_wait);
-            // Disputa com o RDP (Cpu::contention): r8 = ciclos a mais.
-            Label call, joined;
-            cont_window(e, RDX, RCX, -1, write ? Cpu::kUncachedWrite : Cpu::kUncachedRead, R8, R11, call, joined);
-            e.bind(call);
-            e.push(RAX); e.push(RCX); e.push(RDX); e.push(R9); e.push(R10); e.push(R11); e.push(R11);  // 7: pilha alinhada
-            e.mov_r64_r64(RDI, R12);
-            e.mov_r_r(RSI, RCX);
-            e.mov_r64_r64(RCX, RDX);
-            e.mov_r_imm(RDX, write ? Cpu::kUncachedWrite : Cpu::kUncachedRead);
-            e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::cont)));
-            e.call_r(RAX);
-            e.mov_r_r(R8, RAX);
-            e.pop(R11); e.pop(R11); e.pop(R10); e.pop(R9); e.pop(RDX); e.pop(RCX); e.pop(RAX);
-            e.bind(joined);
-            if (write) {
-                e.alu64_r_r(ADD, RDX, R8);
-                e.alu64_r_imm(ADD, RDX, Cpu::kRdramUncachedStore);
-                e.mov64_m_r(RBX, int32_t(offsetof(CpuState, wb_free)), RDX);
-            } else {
-                e.alu_r_r(ADD, R14, R8);
-                e.alu_r_r(SUB, RBP, R8);
-                e.alu_r_imm(ADD, R14, Cpu::kRdramUncachedLoad);
-                e.alu_r_imm(SUB, RBP, Cpu::kRdramUncachedLoad);
-            }
-        }
+        // Barramento (Cpu::bus_access). r11 = indice da instrucao no bloco
+        // (mem_op): agora = s.cycles + r14 + r11, como cycles_so_far.
+        e.mov64_r_m(RDX, RBX, int32_t(offsetof(CpuState, cycles)));
+        e.alu64_r_r(ADD, RDX, R14);
+        e.alu64_r_r(ADD, RDX, R11);
+        e.push(RAX); e.push(RCX); e.push(RDX); e.push(R9); e.push(R10); e.push(R11); e.push(R11);  // 7: pilha alinhada
+        e.mov_r64_r64(RDI, R12);
+        e.mov_r_r(RSI, RCX);
+        e.mov_r64_r64(RCX, RDX);
+        e.mov_r_imm(RDX, (write ? 1 : 0) | (wide ? 2 : 0));
+        e.mov_r64_imm(RAX, uint64_t(reinterpret_cast<uintptr_t>(&CpuJitHelpers::bus)));
+        e.call_r(RAX);
+        e.mov_r_r(R8, RAX);
+        e.pop(R11); e.pop(R11); e.pop(R10); e.pop(R9); e.pop(RDX); e.pop(RCX); e.pop(RAX);
+        e.alu_r_r(ADD, R14, R8);
+        e.alu_r_r(SUB, RBP, R8);
         e.mov_r64_r64(R9, R13);
         e.bind(done);
     };
@@ -581,7 +562,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
         e.alu_r_imm(CMP, RCX, ram_size - size);
         e.jcc(A, slow);
         if (is_store) {
-            dcheck(slow, miss, miss_back, true);
+            dcheck(slow, miss, miss_back, true, size == 8);
             e.mov_r64_r64(RAX, R10);
             switch (size) {
             case 1: e.mov_mi_r8(R9, RCX, RAX); break;
@@ -590,7 +571,7 @@ void CpuJit::build_mem_stubs(uint32_t ram_size) {
             default: e.bswap64(RAX); e.mov64_mi_r(R9, RCX, RAX); break;
             }
         } else {
-            dcheck(slow, miss, miss_back, false);
+            dcheck(slow, miss, miss_back, false, size == 8);
             switch (kind) {
             case 0x20: e.movsx8_r_mi(RAX, R9, RCX); e.movsxd(RAX, RAX); break;
             case 0x24: e.movzx8_r_mi(RAX, R9, RCX); break;

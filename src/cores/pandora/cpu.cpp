@@ -406,10 +406,9 @@ void Cpu::iline_fill(uint32_t idx, uint32_t paddr) {
 // Acesso de dados: com cache conta acerto ou falha, enche a linha (a suja que
 // sai volta antes para a RDRAM) e devolve onde o dado esta no cache; sem
 // cache, o custo do barramento e nullptr (o acesso vai a RDRAM).
-uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
+uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write, bool wide) {
     if (!cached_) {
-        if (paddr < 0x03F00000) uncached_rdram(write, paddr);
-        else extra_ += write ? bus_write_cost(paddr) : bus_cost(paddr);
+        extra_ += bus_access(write, paddr, s.cycles + time_base_ + extra_, wide);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 4) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
@@ -441,22 +440,41 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write) {
 
 // Acesso sem cache a RDRAM: espera o buffer de escrita esvaziar; a escrita
 // entra nele, a leitura paga o barramento inteiro.
-void Cpu::uncached_rdram(bool write, uint32_t paddr) {
-    wb_wait();
+// Acesso sem cache no ciclo now (inicio da instrucao): devolve os ciclos
+// que a CPU espera alem do da instrucao. Ver BusDev em cpu.hpp.
+uint32_t Cpu::bus_access(bool write, uint32_t paddr, uint64_t now, bool wide) {
+    const BusDev* d = bus_dev(paddr);
+    if (!d) return write ? 0 : kCartRead;
+    const bool rdram = d == &kBusRdram;
+    const uint32_t w = wide ? kBusWide : 0;  // 64 bits: dois acessos de 32
+    const auto align = [](uint64_t x) { return (x + 2) / 3 * 3; };
+    const uint64_t post = 2 * s.wb_free;  // linha suja do cache ainda no barramento
+    uint64_t t = 2 * now;
     if (write) {
-        const uint32_t c = contention(paddr, kUncachedWrite);  // o buffer demora mais a esvaziar
-        s.wb_free = s.cycles + time_base_ + extra_ + kRdramUncachedStore + c;
-    } else {
-        extra_ += contention(paddr, kUncachedRead);
-        extra_ += kRdramUncachedLoad;
+        if (!d->ww) return 0;
+        if (s.bus_qs > t) t = (s.bus_qs + 1) & ~uint64_t(1);  // a vaga esta ocupada
+        const uint64_t st = align(std::max({t + kBusWriteLead, s.bus_fw, post}));
+        // A disputa com o RDP e com o VI conta quando a escrita chega ao barramento.
+        const uint64_t c = rdram ? 2 * uint64_t(contention_at(paddr, kUncachedWrite, st / 2)) : 0;
+        s.bus_qs = st;
+        s.bus_fw = st + d->ww + w + c;
+        s.bus_fr = st + d->wr + w + c;
+        s.wb_free = std::max(s.wb_free, (s.bus_fr + 1) / 2);  // as faltas do cache tambem esperam
+        return uint32_t(t / 2 - now);
     }
+    if (rdram) t += 2 * uint64_t(contention_at(paddr, kUncachedRead, now));
+    const uint64_t end = align(std::max({t, s.bus_fr, post})) + d->rd + w;
+    s.bus_fr = end + kBusReadGap;
+    s.bus_fw = end;
+    return uint32_t((end + kBusReadBack + 1) / 2 - now - 1);
 }
 
 // Busca de instrucao: falha no cache enche a linha; sem cache, o barramento
 // e nullptr.
 const uint8_t* Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
     if (!cached_) {
-        extra_ += bus_cost(paddr);
+        // Codigo sem cache na RDRAM segue sem custo (nao medido).
+        if (paddr >= 0x03F00000) extra_ += bus_access(false, paddr, s.cycles + time_base_ + extra_);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
@@ -573,7 +591,7 @@ bool Cpu::load(uint64_t vaddr, int size, uint64_t& out) {
     uint32_t paddr;
     if (!translate(vaddr, Access::Load, paddr)) return false;
     if (reverse_endian()) paddr ^= re_xor(size);
-    const uint8_t* c = dcache_access(vaddr, paddr, false);
+    const uint8_t* c = dcache_access(vaddr, paddr, false, size == 8);
     out = c ? rd_be(c, size) : bus_.phys_read(paddr, size);
     return true;
 }
@@ -583,7 +601,7 @@ bool Cpu::store(uint64_t vaddr, int size, uint64_t value) {
     uint32_t paddr;
     if (!translate(vaddr, Access::Store, paddr)) return false;
     if (reverse_endian()) paddr ^= re_xor(size);
-    if (uint8_t* c = dcache_access(vaddr, paddr, true)) wr_be(c, value, size);
+    if (uint8_t* c = dcache_access(vaddr, paddr, true, size == 8)) wr_be(c, value, size);
     else bus_.phys_write(paddr, value, size);
     return true;
 }
@@ -1086,7 +1104,7 @@ void Cpu::execute(uint32_t op) {
         if (!translate(addr, Access::Store, pa)) return;  // como no SWL/SWR
         pa &= ~7u;
         const uint32_t k = reverse_endian() ? 7 - uint32_t(addr & 7) : uint32_t(addr & 7);  // little-endian: espelhado
-        uint8_t* c = dcache_access(addr & ~7ull, pa, true);
+        uint8_t* c = dcache_access(addr & ~7ull, pa, true, true);
         const uint64_t m = c ? rd_be(c, 8) : bus_.phys_read(pa, 8);
         uint64_t w;
         if ((op >> 26) == 0x2C) {

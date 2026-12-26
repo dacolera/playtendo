@@ -57,6 +57,9 @@ struct CpuState {
     uint64_t latch = 0;            // ultimo valor escrito em qualquer registro do COP0
     uint64_t cycles = 0;           // ciclos da CPU desde que ligou
     uint64_t wb_free = 0;          // ciclo em que a escrita pendente (sem cache, ou linha suja do cache) larga o barramento
+    // Barramento do RCP (Cpu::bus_access), em meios ciclos da CPU: quando
+    // aceita outra leitura, outra escrita, e o inicio da ultima escrita.
+    uint64_t bus_fr = 0, bus_fw = 0, bus_qs = 0;
     uint64_t rdp_busy_until = 0;   // ate quando o RDP desenha (ciclo da CPU; o core atualiza)
     // Janela de disputa (CpuBus::rdram_window), em ciclos da CPU: ciclos a
     // mais da CPU e perda do RDP (1/16 de ciclo) por [tipo * 8 + banco].
@@ -194,11 +197,11 @@ private:
     bool translate(uint64_t vaddr, Access acc, uint32_t& paddr);
     bool tlb_lookup(uint64_t vaddr, Access acc, uint32_t& paddr, bool raise);
 
-    // Tempo da memoria. Leitura sem cache de registro do RCP ou da PIF e do
-    // cartucho (+270): bus_cost. O resto foi medido no console
+    // Tempo da memoria. Acesso sem cache: bus_access (modelo do barramento
+    // do RCP). O resto foi medido no console
     // (tools/hwtest/hwsuite, 22/12/2026), em ciclos
     // alem do da instrucao: falta de dados 35, linha suja de volta para a
-    // RDRAM 14, falta de instrucoes 45; leitura sem cache da RDRAM 33; a
+    // RDRAM 14, falta de instrucoes 45; a
     // instrucao CACHE de dados custa 4 a mais. No console (suite cpu) o
     // acerto de leitura nao custa nada e o de escrita custa 1; a instrucao
     // logo depois de uma carga que le o registro carregado espera 1 ciclo
@@ -281,25 +284,30 @@ private:
         }
     }
     static constexpr uint32_t kDcacheWriteMiss = 5, kDcacheMiss = 35, kDcacheWriteback = 20, kDcacheWritebackSame = 36, kCacheOpWriteback = 14, kIcacheMiss = 45;
-    static constexpr uint32_t kRdramUncachedLoad = 33, kCacheOpD = 4;  // leitura sem cache: 33,4 no cpuwr
-    // Escrita sem cache na RDRAM: o buffer de escrita aceita na hora e leva
-    // 17 ciclos para entregar; a escrita ou leitura sem cache seguinte espera
-    // ele esvaziar (console: sw seguido a cada 4 instrucoes, 17,4 ciclos).
-    static constexpr uint32_t kRdramUncachedStore = 17;
-    // Registros do RCP pela CPU, sem cache (hwsuite cpuwr, execucao 28, 256
-    // acessos em laco de 6 instrucoes): leitura de registro 21 ciclos alem
-    // do da instrucao, da DMEM e da IMEM 27, do MI 10,5 (fica 11); escrita na
-    // DMEM e na IMEM 4,4 (fica 4). A escrita nos outros registros nao foi
-    // medida e segue sem custo.
-    static uint32_t bus_cost(uint32_t paddr) {
-        if (paddr < 0x03F00000) return 0;
-        if (paddr >= 0x04000000 && paddr < 0x04002000) return 27;
-        if (paddr >= 0x04300000 && paddr < 0x04400000) return 11;
-        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return 21;
-        return 270;
+    static constexpr uint32_t kCacheOpD = 4;
+    // Acessos sem cache pela CPU (hwsuite cpu3, execucao 32, e cpuwr,
+    // execucao 28). O barramento do RCP anda no relogio dele, 1,5 ciclo da
+    // CPU: todo acesso comeca num multiplo de 3 meios ciclos e a CPU volta
+    // num ciclo inteiro dela. A leitura segura a CPU ate o dado chegar. A
+    // escrita nao: fica pendente, e a CPU so espera se a escrita anterior
+    // ainda nao tiver comecado (uma vaga). Depois do inicio de uma escrita
+    // o barramento so aceita outra escrita ou uma leitura passados os
+    // tempos abaixo. RDRAM, DMEM/IMEM e registros dividem o barramento.
+    // Tempos em meios ciclos: duracao da leitura, e da escrita ate outra
+    // escrita e ate uma leitura (0: escrita sem custo, nao medida).
+    struct BusDev { uint32_t rd, ww, wr; };
+    static constexpr BusDev kBusRdram{61, 33, 24}, kBusSpMem{52, 20, 10}, kBusMi{18, 0, 0}, kBusReg{40, 0, 0};
+    static constexpr uint32_t kBusReadBack = 3, kBusReadGap = 6, kBusWriteLead = 1, kBusWide = 3;
+    static constexpr uint32_t kCartRead = 270;  // cartucho: fora do modelo, custo fixo
+    static const BusDev* bus_dev(uint32_t paddr) {
+        if (paddr < 0x03F00000) return &kBusRdram;
+        if (paddr >= 0x04000000 && paddr < 0x04002000) return &kBusSpMem;
+        if (paddr >= 0x04300000 && paddr < 0x04400000) return &kBusMi;
+        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return &kBusReg;
+        return nullptr;
     }
-    static uint32_t bus_write_cost(uint32_t paddr) { return paddr >= 0x04000000 && paddr < 0x04002000 ? 4 : 0; }
-    uint8_t* dcache_access(uint64_t vaddr, uint32_t paddr, bool write);
+    uint32_t bus_access(bool write, uint32_t paddr, uint64_t now, bool wide = false);
+    uint8_t* dcache_access(uint64_t vaddr, uint32_t paddr, bool write, bool wide = false);
     const uint8_t* icache_fetch(uint64_t vaddr, uint32_t paddr);
     void dline_writeback(uint32_t idx);
     void dline_fill(uint32_t idx, uint32_t paddr);
@@ -347,7 +355,6 @@ private:
     // Ciclos do bloco nativo antes desta instrucao, quando ela vem do JIT
     // (CpuJitHelpers); 0 no passo a passo. Agora = s.cycles + time_base_ + extra_.
     uint32_t time_base_ = 0;
-    void uncached_rdram(bool write, uint32_t paddr);
 public:
     // Tipos de acesso a RDRAM (indice de CpuState::cont_pen).
     enum Rdram : uint32_t { kUncachedRead, kUncachedWrite, kDlineFill, kDlineWriteback, kIlineFill };
