@@ -193,7 +193,6 @@ int main(int argc, char** argv) {
     // PANDORA_MUTE=1: a fila de som recebe silencio (medir a cadencia numa
     // maquina sem fazer barulho; o ritmo e o mesmo).
     const bool mute = std::getenv("PANDORA_MUTE") != nullptr;
-    if (dev && std::getenv("PANDORA_STATS")) std::fprintf(stderr, "audio: %d Hz, blocos de %u amostras\n", have.freq, unsigned(have.samples));
     // Fila de som maxima, em segundos: o que segura a emulacao no ritmo. Em
     // regime a fila fica com ~40 ms no ponto mais baixo: cobre trechos com
     // dezenas de quadros pesados seguidos (demo do Indiana Jones no Steam
@@ -212,6 +211,7 @@ int main(int argc, char** argv) {
     bool audio_primed = false;
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
     playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / 48000.0);
+    if (dev && stats) std::fprintf(stderr, "audio: %d Hz, blocos de %u amostras, ritmo %s\n", have.freq, unsigned(have.samples), pacer.by_clock() ? "pelo relogio" : "pela fila");
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     double st_heavy = 0, st_heavy_cpu = 0, st_heavy_gpu = 0;
     int st_heavy_mhz = 0;
