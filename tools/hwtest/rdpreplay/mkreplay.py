@@ -45,6 +45,21 @@ def read_capture(path):
         lists = [l for l in frames[f] if l]
         if lists and self_contained([w for l in lists for w in l]):
             return lists, f, order[0]
+    # Jogos de 30 quadros por segundo entregam o quadro em listas pequenas que
+    # atravessam dois campos: junta a janela toda e corta nos SYNC_FULL.
+    seg = []
+    for f in order:
+        for l in frames[f]:
+            i = 0
+            while i < len(l):
+                op = bits(l[i], 56, 6)
+                n = cmd_words(op)
+                seg.extend(l[i:i + n])
+                i += n
+                if op == 0x29:
+                    if self_contained(seg):
+                        return [seg], f, order[0]
+                    seg = []
     return None, None, order[0] if order else None
 
 
@@ -194,6 +209,7 @@ def main():
     ap.add_argument("capture")
     ap.add_argument("out")
     ap.add_argument("--info", action="store_true")
+    ap.add_argument("--loose", action="store_true", help="aceita um quadro que nao e o primeiro da janela (a RDRAM e a do comeco)")
     ap.add_argument("--ram", type=int, default=4, choices=(4, 8), help="MB do console (4: sem Expansion Pak)")
     a = ap.parse_args()
     lists, frame, first = read_capture(a.capture)
@@ -221,7 +237,7 @@ def main():
     cmd_at = free[fb][0]
     # O RDRAM capturado e o do comeco da janela: so serve se o quadro
     # escolhido for o primeiro dela.
-    if frame != first:
+    if frame != first and not a.loose:
         sys.exit(f"o primeiro quadro que se basta ({frame}) nao e o primeiro da janela ({first})")
     # Na sequencia inteira: um comando pode atravessar o fim de uma lista.
     flat = relocate([w for l in lists for w in l], mapping)

@@ -2382,3 +2382,153 @@ void suite_cpuvi(void) {
                 }
     out_end();
 }
+
+// ---------------------------------------------------------------- cuts
+
+// Lote 10: cada cena dividida em ate 96 trechos de comandos inteiros. Cada
+// trecho e uma submissao propria que acaba em SYNC_FULL (o da cena, ou um
+// posto no lugar do primeiro comando do trecho seguinte e desfeito depois),
+// com os contadores do DPC zerados antes. O estado do RDP e as imagens seguem
+// de um trecho para o outro, entao basta uma carga por passada. Depois a cena
+// inteira, como no replay, no modo de video da ROM e em mais tres.
+#define CUT_MAX 128
+static uint32_t cseg_w[CUT_MAX + 1], ncseg;
+static struct {
+    uint32_t clock, cmd, pipe, tmem, cpu;
+} cseg[CUT_MAX];
+
+static void cuts_plan(uint32_t want) {
+    const volatile uint64_t *w = UNCACHED(cmd_at);
+    const uint32_t end = nsync ? cut[nsync - 1] : 0;
+    const uint32_t step = end / want ? end / want : 1;
+    uint32_t next = step;
+    ncseg = 0;
+    cseg_w[0] = 0;
+    for (uint32_t i = 0; i < end;) {
+        const int sync = ((uint32_t)(w[i] >> 56) & 0x3F) == 0x29;
+        i += words_of(w[i]);
+        if (i >= end) break;
+        if ((sync || i >= next) && ncseg < CUT_MAX - 2) {
+            cseg_w[++ncseg] = i | (sync ? 0x80000000u : 0);
+            while (next <= i) next += step;
+        }
+    }
+    cseg_w[++ncseg] = end | 0x80000000u;
+}
+
+static int run_cuts(void) {
+    tmem_clear();
+    volatile uint32_t *w = UNCACHED(cmd_at);
+    int ok = 1;
+    disable_interrupts();
+    HW_MI_MODE = 0x800;
+    DPC[3] = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200;
+    for (uint32_t k = 0; k < ncseg && ok; ++k) {
+        const uint32_t from = cseg_w[k] & 0x7FFFFFFF, to = cseg_w[k + 1] & 0x7FFFFFFF;
+        const int orig = (int)(cseg_w[k + 1] >> 31);
+        uint32_t keep0 = 0, keep1 = 0;
+        if (!orig) {
+            keep0 = w[to * 2];
+            keep1 = w[to * 2 + 1];
+            w[to * 2] = 0x29000000;
+            w[to * 2 + 1] = 0;
+        }
+        DPC[3] = 0x40 | 0x80 | 0x100 | 0x200;
+        const uint32_t c0 = C0_COUNT();
+        DPC[0] = cmd_at + from * 8;
+        DPC[1] = cmd_at + (to + (orig ? 0 : 1)) * 8;
+        while (!(HW_MI_INTR & 0x20))
+            if (C0_COUNT() - c0 > 46875000) {
+                ok = 0;
+                break;
+            }
+        cseg[k].cpu = C0_COUNT() - c0;
+        cseg[k].clock = DPC[4] & 0xFFFFFF;
+        cseg[k].cmd = DPC[5] & 0xFFFFFF;
+        cseg[k].pipe = DPC[6] & 0xFFFFFF;
+        cseg[k].tmem = DPC[7] & 0xFFFFFF;
+        HW_MI_MODE = 0x800;
+        if (!orig) {
+            w[to * 2] = keep0;
+            w[to * 2 + 1] = keep1;
+        }
+    }
+    enable_interrupts();
+    return ok;
+}
+
+void suite_cuts(void) {
+    static const vicfg_t M[] = {{"f3_320", 0x300, 320, 0x200, 0x400, 0, 0, 0},
+                                {"f0_640", 0x000, 640, 0x400, 0x400, 0, 0, 0},
+                                {"f1_640", 0x100, 640, 0x400, 0x400, 0, 0, 0},
+                                {"f0_640i", 0x040, 640, 0x400, 0x02000800, 0, 0, 0}};
+    out_begin("cuts");
+    out_printf("name,kind,a,b,c,d,e,f,g,h\n");
+    cn = 0;
+    rdp_run();
+    FILE *idx = fopen("rom:/rp/index.txt", "r");
+    char name[64];
+    while (idx && fgets(name, sizeof name, idx)) {
+        name[strcspn(name, "\r\n")] = 0;
+        if (!name[0]) continue;
+        status("cuts %s", name);
+        log_step("cuts %s", name);
+        const char *err = NULL;
+        int stop = 0;
+        // A cena inteira no modo de video da ROM (caminho ja rodado no console).
+        for (int k = -1; k < 0 && !err; ++k) {
+            if (!rdp_idle()) { err = "RDP nao parou"; stop = 1; break; }
+            err = load(name);
+            if (err) break;
+            meas_t m = {0};
+            uint32_t l0 = 0, l1 = 0, ctl = 0, org = 0;
+            if (k < 0) m = run();
+            else err = vig_with(&M[k], 0x30, vr_work, &m, &l0, &l1, &ctl, &org);
+            const uint32_t bpp = ci_size == 3 ? 4 : ci_size == 2 ? 2 : 1;
+            out_printf("%s,W,%s,%lu,%lu,%lu,%lu,%lu,%d,%08lX\n", name, k < 0 ? "rom" : M[k].name, (unsigned long)m.clock, (unsigned long)m.cmd,
+                       (unsigned long)m.pipe, (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok, (unsigned long)crc32_of(ci_addr, ci_width * 240 * bpp));
+            if (!m.ok) { err = "sem SYNC_FULL em 1 s"; stop = 1; }
+        }
+        // Duas passadas por trechos.
+        for (int r = 0; r < 2 && !err; ++r) {
+            if (!rdp_idle()) { err = "RDP nao parou"; stop = 1; break; }
+            err = load(name);
+            if (err) break;
+            cuts_plan(96);
+            const int ok = run_cuts();
+            const uint32_t bpp = ci_size == 3 ? 4 : ci_size == 2 ? 2 : 1;
+            out_printf("%s,H,%d,%lu,%lu,%lu,%lu,%d,%08lX,%08lX\n", name, r, (unsigned long)total, (unsigned long)ncseg, (unsigned long)ci_size,
+                       (unsigned long)ci_width, ok, (unsigned long)crc32_of(ci_addr, ci_width * 240 * bpp),
+                       (unsigned long)crc32_of(zi_addr, ci_width * 240 * 2));
+            for (uint32_t k = 0; k < ncseg; k += 8) {
+                out_printf("%s,D,%d,%lu,", name, r, (unsigned long)k);
+                for (uint32_t s = k; s < k + 8 && s < ncseg; ++s)
+                    out_printf("%04lX%06lX%06lX%06lX%05lX%06lX", (unsigned long)(cseg_w[s + 1] & 0xFFFF), (unsigned long)cseg[s].clock,
+                               (unsigned long)cseg[s].cmd, (unsigned long)cseg[s].pipe, (unsigned long)(cseg[s].tmem & 0xFFFFF),
+                               (unsigned long)cseg[s].cpu);
+                out_printf("\n");
+            }
+            if (!ok) { err = "trecho sem SYNC_FULL em 1 s"; stop = 1; }
+        }
+        // A cena inteira em quatro modos de video.
+        for (int k = 0; k < (int)(sizeof M / sizeof M[0]) && !err; ++k) {
+            if (!rdp_idle()) { err = "RDP nao parou"; stop = 1; break; }
+            err = load(name);
+            if (err) break;
+            meas_t m = {0};
+            uint32_t l0 = 0, l1 = 0, ctl = 0, org = 0;
+            if (k < 0) m = run();
+            else err = vig_with(&M[k], 0x30, vr_work, &m, &l0, &l1, &ctl, &org);
+            const uint32_t bpp = ci_size == 3 ? 4 : ci_size == 2 ? 2 : 1;
+            out_printf("%s,W,%s,%lu,%lu,%lu,%lu,%lu,%d,%08lX\n", name, k < 0 ? "rom" : M[k].name, (unsigned long)m.clock, (unsigned long)m.cmd,
+                       (unsigned long)m.pipe, (unsigned long)m.tmem, (unsigned long)m.cpu, m.ok, (unsigned long)crc32_of(ci_addr, ci_width * 240 * bpp));
+            if (!m.ok) { err = "sem SYNC_FULL em 1 s"; stop = 1; }
+        }
+        if (err) out_printf("%s,E,%s\n", name, err);
+        out_flush();
+        log_step("cuts %s: %s", name, err ? err : "ok");
+        if (stop) break;
+    }
+    if (idx) fclose(idx);
+    out_end();
+}
