@@ -1,11 +1,11 @@
 # Baseline da suite Canario do Pandora (tools/pandora_canary.py --update).
 # jogo	status	hash da imagem do VI no ultimo quadro	cores
-n64-systemtest.z64	ok	87140C2A	709
+n64-systemtest.z64	ok	330FEC20	709
 Super Mario 64 (USA).zip	ok	4CE95656	42086
 F-Zero X (USA).zip	ok	C1DB7FB1	9882
 Legend of Zelda, The - Ocarina of Time (USA).zip	ok	B878A7DF	42432
 Star Wars - Rogue Squadron (USA).zip	ok	96FDB508	13241
-Star Wars Episode I - Battle for Naboo (USA).zip	ok	0F077087	18895
+Star Wars Episode I - Battle for Naboo (USA).zip	ok	FFE7CA97	18916
 Indiana Jones and the Infernal Machine (USA).zip	ok	E04F424F	5671
 World Driver Championship (USA).zip	ok	CEE2220B	41508
 Stunt Racer 64 (USA).zip	ok	7038B8A6	8024
@@ -13,7 +13,7 @@ Last Legion UX (J) [T-Eng].zip	ok	F738B7D9	17622
 Shin Nihon Pro Wrestling Toukon Road - Brave Spirits (Japan).zip	ok	3F0406AC	29902
 Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation (Japan).zip	ok	EEFA9B08	141
 Bass Rush - ECOGEAR PowerWorm Championship (Japan).zip	ok	A8FE0BEE	28725
-Conker's Bad Fur Day (USA).zip	ok	562E33BD	27478
+Conker's Bad Fur Day (USA).zip	ok	6AAE9C35	27666
 007 - GoldenEye (USA).zip	ok	E7A9B634	1877
 Perfect Dark (USA).zip	ok	B5208B7D	16844
 Banjo-Tooie (USA).zip	ok	70486DB4	63163
@@ -31,7 +31,7 @@ Killer Instinct Gold (USA).zip	ok	C23AFB52	2683
 Top Gear Rally (USA).zip	ok	AB26E263	25099
 SpaceStation Silicon Valley (USA).zip	ok	C11FFADD	4518
 Donkey Kong 64 (USA).zip	ok	51A00C9D	45994
-Doubutsu no Mori (Japan).zip	ok	9B593114	80497
+Doubutsu no Mori (Japan).zip	ok	FD42D134	80347
 Pokemon Stadium 2 (USA).zip	ok	C99958F0	161338
 Yoshi's Story (USA) (En,Ja).zip	ok	C81E0E79	27013
 Tetris 64 (Japan) (En).zip	ok	4C96AB58	44667

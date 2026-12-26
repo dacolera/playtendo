@@ -444,7 +444,17 @@ uint8_t* Cpu::dcache_access(uint64_t vaddr, uint32_t paddr, bool write, bool wid
 // que a CPU espera alem do da instrucao. Ver BusDev em cpu.hpp.
 uint32_t Cpu::bus_access(bool write, uint32_t paddr, uint64_t now, bool wide) {
     const BusDev* d = bus_dev(paddr);
-    if (!d) return write ? 0 : kCartRead;
+    if (!d) {
+        // Cartucho (hwsuite cpu5, execucao 35): a leitura espera a escrita
+        // pendente e a linha suja como as outras, comeca num multiplo de 3
+        // meios ciclos e ocupa o barramento ate o dado chegar.
+        if (write) return 0;
+        const uint64_t st = (std::max({2 * now, s.bus_fr, 2 * s.wb_free}) + 2) / 3 * 3;
+        const uint64_t end = st + kBusCartRead;
+        s.bus_fr = end + kBusCartGap;
+        s.bus_fw = end;
+        return uint32_t((end + kBusReadBack + 1) / 2 - now - 1);
+    }
     const bool rdram = d == &kBusRdram;
     const uint32_t w = wide ? kBusWide : 0;  // 64 bits: dois acessos de 32
     const auto align = [](uint64_t x) { return (x + 2) / 3 * 3; };
