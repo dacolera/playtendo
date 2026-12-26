@@ -49,6 +49,7 @@
 // lento, a cadencia e os fps da tela e do jogo com minimo e maximo; no fim,
 // o resumo da sessao. PANDORA_MUTE=1 poe silencio na fila de som.
 #include <dlfcn.h>
+#include <sched.h>
 #include <strings.h>
 #include <ctime>
 #include <fcntl.h>
@@ -212,6 +213,13 @@ int main(int argc, char** argv) {
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
     playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / 48000.0);
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
+    double st_heavy = 0, st_heavy_cpu = 0, st_heavy_gpu = 0;
+    int st_heavy_mhz = 0;
+    auto thread_cpu_s = [] {
+        struct timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+    };
     playtendo::tools::FpsStats fps;
     int st_empty = 0;
 
@@ -287,10 +295,27 @@ int main(int argc, char** argv) {
         p.analog_x = int16_t(std::clamp(ax, -32767, 32767));
         p.analog_y = int16_t(std::clamp(ay, -32767, 32767));
 
-        const double t_emu0 = now_s();
+        const double t_emu0 = now_s(), c_emu0 = thread_cpu_s();
+        const double g_emu0 = core.rdp_gpu() ? core.rdp_gpu()->gpu_seconds() : 0;
         core.run_frame(in, true);
         const double emu_s = now_s() - t_emu0;
         st_emu += emu_s;
+        // O quadro mais pesado da janela, decomposto: tempo de CPU desta
+        // thread, tempo de GPU do RDP e o clock do nucleo na hora. Diz se um
+        // pico e trabalho, espera por outra thread ou clock baixo.
+        if (stats && emu_s > st_heavy) {
+            st_heavy = emu_s;
+            st_heavy_cpu = thread_cpu_s() - c_emu0;
+            st_heavy_gpu = (core.rdp_gpu() ? core.rdp_gpu()->gpu_seconds() : 0) - g_emu0;
+            st_heavy_mhz = 0;
+            char path[80];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", sched_getcpu());
+            if (FILE* ff = std::fopen(path, "r")) {
+                long khz = 0;
+                if (std::fscanf(ff, "%ld", &khz) == 1) st_heavy_mhz = int(khz / 1000);
+                std::fclose(ff);
+            }
+        }
         const auto a = core.get_audio_samples();
         if (dev && !a.empty()) {
             // Audio bloqueante: com a fila cheia, dorme o tempo que falta
@@ -361,9 +386,11 @@ int main(int argc, char** argv) {
         st_present += now_s() - t_p0;
         if (stats) fps.frame(now_s(), emu_s, core.vi().origin, true);
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s\n",
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s, quadro pesado: cpu %.2f ms, gpu %.2f ms, clock %d MHz\n",
                          static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
-                         st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy, fps.window().c_str());
+                         st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy, fps.window().c_str(),
+                         st_heavy_cpu * 1000, st_heavy_gpu * 1000, st_heavy_mhz);
+            st_heavy = 0;
             st_emu = st_wait = st_present = 0;
             st_empty = 0;
             st_busy = 0;
