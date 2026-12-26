@@ -43,8 +43,10 @@
 // dormir, e cenas leves nao gastam bateria a mais. O jogo ja comeca
 // acordado: o boot (JIT compilando tudo pela primeira vez) e pesado.
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
-// de espera do audio e de apresentacao, o minimo da fila de som e quantos
-// quadros esperaram acordados.
+// de espera do audio e de apresentacao, o minimo da fila de som, quantos
+// quadros esperaram acordados e, de tools/play_stats.hpp, o quadro mais
+// lento e os fps da tela e do jogo com minimo e maximo; no fim, o resumo
+// da sessao.
 #include <dlfcn.h>
 #include <strings.h>
 #include <ctime>
@@ -63,6 +65,7 @@
 #include <string>
 #include <vector>
 
+#include "play_stats.hpp"
 #include "common/png.hpp"
 #include "common/sdl_host.hpp"
 #include "cores/pandora/pandora_core.hpp"
@@ -202,6 +205,7 @@ int main(int argc, char** argv) {
     bool audio_primed = false;
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
+    playtendo::tools::FpsStats fps;
     int st_empty = 0;
 
     void* pad = nullptr;
@@ -278,7 +282,8 @@ int main(int argc, char** argv) {
 
         const double t_emu0 = now_s();
         core.run_frame(in, true);
-        st_emu += now_s() - t_emu0;
+        const double emu_s = now_s() - t_emu0;
+        st_emu += emu_s;
         const auto a = core.get_audio_samples();
         if (dev && !a.empty()) {
             // Audio bloqueante: com a fila cheia, dorme o tempo que falta
@@ -353,10 +358,11 @@ int main(int argc, char** argv) {
         if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
         sdl.SDL_RenderPresent(ren);
         st_present += now_s() - t_p0;
+        if (stats) fps.frame(now_s(), emu_s, core.vi().origin, true);
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d\n",
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s\n",
                          static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
-                         st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy);
+                         st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy, fps.window().c_str());
             st_emu = st_wait = st_present = 0;
             st_empty = 0;
             st_busy = 0;
@@ -365,6 +371,7 @@ int main(int argc, char** argv) {
         if (++frame % 300 == 0) save();
     }
     save();
+    if (stats) std::fprintf(stderr, "sessao: %llu quadros%s\n", static_cast<unsigned long long>(frame), fps.total().c_str());
     if (const auto* g = core.rdp_gpu())
         std::fprintf(stderr, "RDP GPU %s: %llu envios, %.2f s de GPU\n", g->device_name().c_str(),
                      static_cast<unsigned long long>(g->submits_total()), g->gpu_seconds());

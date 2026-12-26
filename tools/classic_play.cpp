@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 
+#include "play_stats.hpp"
 #include "common/sdl_host.hpp"
 #include "cores/atlas/atlas_core.hpp"
 #include "cores/vega/vega_core.hpp"
@@ -187,6 +188,7 @@ int main(int argc, char** argv) {
     bool busy_wait = false, audio_primed = false;
     int light_frames = 0, st_busy = 0, st_empty = 0;
     double t_work0 = now_s(), st_emu = 0, st_wait = 0;
+    playtendo::tools::FpsStats fps;
 
     void* pads[2] = {nullptr, nullptr};
     auto open_pads = [&] {
@@ -254,7 +256,8 @@ int main(int argc, char** argv) {
 
         const double t_emu0 = now_s();
         core->run_frame(in, true);
-        st_emu += now_s() - t_emu0;
+        const double emu_s = now_s() - t_emu0;
+        st_emu += emu_s;
         const auto a = core->get_audio_samples();
         if (dev && !a.empty()) {
             const double t_w0 = now_s();
@@ -300,15 +303,17 @@ int main(int argc, char** argv) {
         sdl.SDL_RenderClear(ren);
         if (tex) sdl.SDL_RenderCopy(ren, tex, nullptr, nullptr);
         sdl.SDL_RenderPresent(ren);
+        if (stats) fps.frame(now_s(), emu_s);
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, fila vazia %d, acordado %d\n",
-                         static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000, st_empty, st_busy);
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, fila vazia %d, acordado %d%s\n",
+                         static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000, st_empty, st_busy, fps.window().c_str());
             st_emu = st_wait = 0;
             st_empty = st_busy = 0;
         }
         if (++frame % 300 == 0) save();
     }
     save();
+    if (stats) std::fprintf(stderr, "sessao: %llu quadros%s\n", static_cast<unsigned long long>(frame), fps.total().c_str());
     for (auto* p : pads)
         if (p) sdl.SDL_GameControllerClose(p);
     sdl.SDL_Quit();
