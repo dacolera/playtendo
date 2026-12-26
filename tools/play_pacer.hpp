@@ -16,9 +16,15 @@
 //   pesada e esvaziou numa demo que antes passava com folga;
 // - fila baixa: o quadro sai na hora, sem esperar (prioridade para o som);
 // - fila acima do teto: espera caber, como antes (a latencia tem limite).
+// Estado: o ritmo pelo relogio fica desligado por padrao. Em sessao real no
+// Steam Deck os picos de emulacao nas trocas de cena cresceram cerca de
+// 10 ms com ele (causa ainda nao isolada) e o som falhou num jogo que passava
+// com o ritmo antigo. PLAYTENDO_PACER=clock liga para medir.
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 namespace playtendo::tools {
@@ -26,13 +32,30 @@ namespace playtendo::tools {
 class FramePacer {
 public:
     // latency: fila maxima em regime (s); block: bloco do dispositivo (s).
-    FramePacer(double latency, double block) : latency_(latency), block_(block) {}
+    FramePacer(double latency, double block) : latency_(latency), block_(block) {
+        const char* e = std::getenv("PLAYTENDO_PACER");
+        clock_ = e && !std::strcmp(e, "clock");
+    }
+    bool by_clock() const { return clock_; }
 
     // Espera a hora do quadro cujo som dura `chunk` segundos. fill() devolve
     // a fila em segundos, now() o relogio, busy gira em vez de dormir.
     // Devolve a fila na hora da saida.
     template <class Fill, class Now>
     double wait(double chunk, bool busy, Fill&& fill, Now&& now) {
+        if (!clock_) {
+            // Ritmo antigo: espera caber o trecho na fila.
+            for (;;) {
+                const double f = fill();
+                if (f + chunk <= latency_) return f;
+                if (busy) {
+                    for (int n = 0; n < 64; ++n) __builtin_ia32_pause();
+                } else {
+                    struct timespec ts{0, long(std::clamp(f + chunk - latency_, 0.0002, 0.01) * 1e9)};
+                    nanosleep(&ts, nullptr);
+                }
+            }
+        }
         // O ritmo antigo soltava o quadro logo depois de um bloco sair, com
         // a fila entre latency - chunk - block e latency - chunk e um bloco
         // inteiro ainda no dispositivo. Aqui a saida cai em qualquer ponto
@@ -67,6 +90,7 @@ private:
     static constexpr double kGain = 0.02;  // por quadro, sobre o erro medio
     static constexpr double kAvg = 16;     // quadros da media da fila
     double latency_, block_, due_ = 0, avg_ = 0;
+    bool clock_ = false;
 };
 
 }  // namespace playtendo::tools
