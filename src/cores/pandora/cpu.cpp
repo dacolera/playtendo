@@ -463,7 +463,11 @@ uint32_t Cpu::bus_access(bool write, uint32_t paddr, uint64_t now, bool wide) {
         return uint32_t(t / 2 - now);
     }
     if (rdram) t += 2 * uint64_t(contention_at(paddr, kUncachedRead, now));
-    const uint64_t end = align(std::max({t, s.bus_fr, post})) + d->rd + w;
+    // A leitura da RDRAM comeca num multiplo de 2 ciclos do RCP (6 meios
+    // ciclos): no console o par de leituras sobe em degraus de 3 ciclos.
+    uint64_t st = std::max({t, s.bus_fr, post});
+    st = rdram ? (st + 5) / 6 * 6 : align(st);
+    const uint64_t end = st + d->rd + w;
     s.bus_fr = end + kBusReadGap;
     s.bus_fw = end;
     return uint32_t((end + kBusReadBack + 1) / 2 - now - 1);
@@ -473,8 +477,9 @@ uint32_t Cpu::bus_access(bool write, uint32_t paddr, uint64_t now, bool wide) {
 // e nullptr.
 const uint8_t* Cpu::icache_fetch(uint64_t vaddr, uint32_t paddr) {
     if (!cached_) {
-        // Codigo sem cache na RDRAM segue sem custo (nao medido).
-        if (paddr >= 0x03F00000) extra_ += bus_access(false, paddr, s.cycles + time_base_ + extra_);
+        // Console (ucode, lote 9): cada instrucao sem cache e uma leitura
+        // do barramento (33,6 ciclos por instrucao na RDRAM).
+        extra_ += bus_access(false, paddr, s.cycles + time_base_ + extra_);
         return nullptr;
     }
     const uint32_t idx = (uint32_t(vaddr) >> 5) & 0x1FF, tag = (paddr & ~0xFFFu) | 1;
@@ -1469,6 +1474,19 @@ void Cpu::cop1(uint32_t op) {
     }
 }
 
+// Console (cpu4, lote 9): a FPU encurta a operacao pelos operandos. Soma,
+// subtracao e divisao com um operando zero ou infinito, raiz de zero ou de
+// infinito e multiplicacao em que um operando tem a mantissa zerada (zero,
+// infinito ou potencia de dois) levam 2 ciclos no lugar de 3, 5, 8, 29 ou 58;
+// a conversao do inteiro zero leva 2 no lugar de 5.
+static inline bool fp_zi_s(uint32_t x) { return !(x & 0x007FFFFFu) && (!(x & 0x7F800000u) || (x & 0x7F800000u) == 0x7F800000u); }
+static inline bool fp_p2_s(uint32_t x) { return !(x & 0x007FFFFFu); }
+static inline bool fp_zi_d(uint64_t x) {
+    const uint64_t e = x & 0x7FF0000000000000ull;
+    return !(x & 0x000FFFFFFFFFFFFFull) && (!e || e == 0x7FF0000000000000ull);
+}
+static inline bool fp_p2_d(uint64_t x) { return !(x & 0x000FFFFFFFFFFFFFull); }
+
 void Cpu::fpu_op_s(uint32_t op) {
     const int ft = rt_of(op), fs = rd_of(op), fd = sa_of(op);
     const uint32_t a = src_s(fs), b = uint32_t(s.fpr[ft]);  // ft: indice cru
@@ -1517,31 +1535,31 @@ void Cpu::fpu_op_s(uint32_t op) {
     case 0x00:  // ADD.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x + y); });
-        extra_ += 2;
+        extra_ += fp_zi_s(a) || fp_zi_s(b) ? 1 : 2;
         finish(rf, cause);
         return;
     case 0x01:  // SUB.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x - y); });
-        extra_ += 2;
+        extra_ += fp_zi_s(a) || fp_zi_s(b) ? 1 : 2;
         finish(rf, cause);
         return;
     case 0x02:  // MUL.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x * y); });
-        extra_ += 4;
+        extra_ += fp_p2_s(a) || fp_p2_s(b) ? 1 : 4;
         finish(rf, cause);
         return;
     case 0x03:  // DIV.S
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rf, [&] { volatile float x = as_f(a), y = as_f(b); return float(x / y); });
-        extra_ += 28;
+        extra_ += fp_zi_s(a) || fp_zi_s(b) ? 1 : 28;
         finish(rf, cause);
         return;
     case 0x04:  // SQRT.S
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile float x = as_f(a); rf = std::sqrt(float(x)); });
-        extra_ += 28;
+        extra_ += fp_zi_s(a) ? 1 : 28;
         finish(rf, cause);
         return;
     case 0x05:  // ABS.S
@@ -1638,31 +1656,31 @@ void Cpu::fpu_op_d(uint32_t op) {
     case 0x00:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x + y); });
-        extra_ += 2;
+        extra_ += fp_zi_d(a) || fp_zi_d(b) ? 1 : 2;
         finish(rd, cause);
         return;
     case 0x01:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x - y); });
-        extra_ += 2;
+        extra_ += fp_zi_d(a) || fp_zi_d(b) ? 1 : 2;
         finish(rd, cause);
         return;
     case 0x02:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x * y); });
-        extra_ += 7;
+        extra_ += fp_p2_d(a) || fp_p2_d(b) ? 1 : 7;
         finish(rd, cause);
         return;
     case 0x03:
         if (!inputs_ok(a, b, true)) return;
         cause = fp_op(s.fcr31, rd, [&] { volatile double x = as_d(a), y = as_d(b); return double(x / y); });
-        extra_ += 57;
+        extra_ += fp_zi_d(a) || fp_zi_d(b) ? 1 : 57;
         finish(rd, cause);
         return;
     case 0x04:
         if (!inputs_ok(a, 0, false)) return;
         cause = host_fp(s.fcr31, [&] { volatile double x = as_d(a); rd = std::sqrt(double(x)); });
-        extra_ += 57;
+        extra_ += fp_zi_d(a) ? 1 : 57;
         finish(rd, cause);
         return;
     case 0x05:
@@ -1731,13 +1749,13 @@ void Cpu::fpu_op_int(uint32_t op, bool is_long) {
         float rf = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rf = float(x); });
         if (fpu_check(cause & (kFpI | kFpO))) return;
-        extra_ += 4;  // console: toda conversao de inteiro leva 5 ciclos
+        extra_ += v ? 4 : 1;  // console: toda conversao de inteiro leva 5 ciclos; a do zero, 2
         dst_s(fd, bits_f(rf));
     } else if (fn == 0x21) {  // CVT.D.W/L
         double rd = 0;
         const uint32_t cause = host_fp(s.fcr31, [&] { volatile int64_t x = v; rd = double(x); });
         if (fpu_check(cause & kFpI)) return;
-        extra_ += 4;
+        extra_ += v ? 4 : 1;
         dst_d(fd, bits_d(rd));
     } else {
         fpu_check(kFpE);

@@ -296,14 +296,21 @@ private:
     // Tempos em meios ciclos: duracao da leitura, e da escrita ate outra
     // escrita e ate uma leitura (0: escrita sem custo, nao medida).
     struct BusDev { uint32_t rd, ww, wr; };
-    static constexpr BusDev kBusRdram{61, 33, 24}, kBusSpMem{52, 20, 10}, kBusMi{18, 0, 0}, kBusReg{40, 0, 0};
+    // Registros (lote 9): a escrita ocupa o barramento como a da DMEM (duas
+    // escritas seguidas no VI ou no SP levam 10,5 ciclos cada), a do MI 2
+    // ciclos. A PIF fica atras do barramento serial do SI: 354 ciclos por
+    // leitura da ROM dela e 2977 da RAM (escrita nao medida).
+    static constexpr BusDev kBusRdram{60, 33, 24}, kBusSpMem{52, 20, 10}, kBusMi{18, 4, 0}, kBusReg{40, 20, 10};
+    static constexpr BusDev kBusPifRom{702, 0, 0}, kBusPifRam{5949, 0, 0};
     static constexpr uint32_t kBusReadBack = 3, kBusReadGap = 6, kBusWriteLead = 1, kBusWide = 3;
-    static constexpr uint32_t kCartRead = 270;  // cartucho: fora do modelo, custo fixo
+    static constexpr uint32_t kCartRead = 215;  // cartucho: fora do modelo, custo fixo (216 ciclos por leitura no console)
     static const BusDev* bus_dev(uint32_t paddr) {
         if (paddr < 0x03F00000) return &kBusRdram;
         if (paddr >= 0x04000000 && paddr < 0x04002000) return &kBusSpMem;
         if (paddr >= 0x04300000 && paddr < 0x04400000) return &kBusMi;
-        if (paddr < 0x05000000 || (paddr >= 0x1FC00000 && paddr < 0x1FD00000)) return &kBusReg;
+        if (paddr < 0x05000000) return &kBusReg;
+        if (paddr >= 0x1FC00000 && paddr < 0x1FC007C0) return &kBusPifRom;
+        if (paddr >= 0x1FC007C0 && paddr < 0x1FC00800) return &kBusPifRam;
         return nullptr;
     }
     uint32_t bus_access(bool write, uint32_t paddr, uint64_t now, bool wide = false);
