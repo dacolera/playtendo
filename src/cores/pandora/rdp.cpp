@@ -1115,7 +1115,6 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
     const PixMode& md = mode_;
     constexpr bool two = Two;
     const bool aa = md.aa;
-    if (!aa) cvg = 8;
     const Color& blend = md.blend;
     const Color& fog = md.fog;
     auto unpack = [](uint32_t v) { return Color{int32_t(v >> 24), int32_t((v >> 16) & 0xFF), int32_t((v >> 8) & 0xFF), int32_t(v & 0xFF)}; };
@@ -1346,7 +1345,6 @@ void Rdp::span_pixel_t(PixCtx& cx, int x, int y, const Pixel& p, uint32_t cvg, u
 // com antialias podem parar o pixel, e eles nao dependem do combiner.
 bool Rdp::pixel_survives(int x, int y, uint32_t pz, int32_t dzpix, uint32_t cvg) const {
     const PixMode& md = mode_;
-    if (!md.aa) cvg = 8;
     const bool b32 = s.ci_size == 3;
     const uint32_t ca = md.ci_addr + (uint32_t(y) * md.ci_width + uint32_t(x)) * (b32 ? 4 : 2);
     uint32_t mem_cvg = 7;
@@ -2087,10 +2085,10 @@ uint32_t Rdp::tri_row_t(const TriSetup& t, TriRow& r, PixCtx& cx) {
         if (x >= r.in_lo && x <= r.in_hi) {
             // No miolo todas as amostras das sublinhas validas estao cobertas;
             // sem AA so a amostra (0,0) conta, e ela e da sublinha 0.
-            cvg = s0_only_ ? (r.valid[0] ? 8 : 0) : r.full;
-        } else if (s0_only_) {
-            cvg = sample0(r, x) ? 8 : 0;
-        } else {
+            // (hwsuite shade, execucao 35: a amostra (0,0) decide se o
+            // pixel sai, mas a cobertura gravada e a contagem de verdade.)
+            cvg = s0_only_ ? (r.valid[0] ? r.full : 0) : r.full;
+        } else if (!s0_only_ || sample0(r, x)) {
             for (int i = 0; i < 4; ++i) {
                 if (!r.valid[i]) continue;
                 for (int j = 0; j < 2; ++j) {
