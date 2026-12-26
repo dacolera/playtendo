@@ -30,9 +30,10 @@
 // um defeito visual quadro a quadro.
 //
 // Um relogio so, o do audio: cada quadro emulado entra na fila de som, que
-// fica com no maximo kAudioLatency segundos, e a emulacao espera enquanto
-// ela esta cheia. O video nao bloqueia (sem vsync): o quadro vai para a tela
-// assim que fica pronto, uma vez. Dois relogios (vsync e fila de som) brigam
+// fica com cerca de kAudioLatency segundos no maximo, e a emulacao espera a
+// hora do quadro (tools/play_pacer.hpp: hora marcada, corrigida pela fila).
+// O video nao bloqueia (sem vsync): o quadro vai para a tela assim que fica
+// pronto, uma vez. Dois relogios (vsync e fila de som) brigam
 // e fazem quadros atrasarem, repetirem e o som falhar.
 // Espera acordada depois de quadro pesado: num Steam Deck (amd-pstate-epp,
 // balance_performance) o nucleo fica em 2,4 GHz dos 3,5 enquanto a thread
@@ -45,8 +46,8 @@
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
 // de espera do audio e de apresentacao, o minimo da fila de som, quantos
 // quadros esperaram acordados e, de tools/play_stats.hpp, o quadro mais
-// lento e os fps da tela e do jogo com minimo e maximo; no fim, o resumo
-// da sessao.
+// lento, a cadencia e os fps da tela e do jogo com minimo e maximo; no fim,
+// o resumo da sessao. PANDORA_MUTE=1 poe silencio na fila de som.
 #include <dlfcn.h>
 #include <strings.h>
 #include <ctime>
@@ -65,6 +66,7 @@
 #include <string>
 #include <vector>
 
+#include "play_pacer.hpp"
 #include "play_stats.hpp"
 #include "common/png.hpp"
 #include "common/sdl_host.hpp"
@@ -187,6 +189,10 @@ int main(int argc, char** argv) {
     const uint32_t dev = sdl.SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (dev) sdl.SDL_PauseAudioDevice(dev, 0);
     else std::fprintf(stderr, "sem audio: %s\n", sdl.SDL_GetError());
+    // PANDORA_MUTE=1: a fila de som recebe silencio (medir a cadencia numa
+    // maquina sem fazer barulho; o ritmo e o mesmo).
+    const bool mute = std::getenv("PANDORA_MUTE") != nullptr;
+    if (dev && std::getenv("PANDORA_STATS")) std::fprintf(stderr, "audio: %d Hz, blocos de %u amostras\n", have.freq, unsigned(have.samples));
     // Fila de som maxima, em segundos: o que segura a emulacao no ritmo. Em
     // regime a fila fica com ~40 ms no ponto mais baixo: cobre trechos com
     // dezenas de quadros pesados seguidos (demo do Indiana Jones no Steam
@@ -204,6 +210,7 @@ int main(int argc, char** argv) {
     constexpr double kAudioPrime = 0.040;  // silencio na fila ao comecar
     bool audio_primed = false;
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
+    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / 48000.0);
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     playtendo::tools::FpsStats fps;
     int st_empty = 0;
@@ -310,22 +317,16 @@ int main(int argc, char** argv) {
                 const std::vector<int16_t> silence(size_t(kAudioPrime * 48000) * 2, 0);
                 sdl.SDL_QueueAudio(dev, silence.data(), uint32_t(silence.size() * sizeof(int16_t)));
             }
-            for (;;) {
-                const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
-                if (fill + chunk <= kAudioLatency) break;
-                if (busy_wait) {
-                    for (int k = 0; k < 64; ++k) __builtin_ia32_pause();
-                    continue;
-                }
-                const double over = fill + chunk - kAudioLatency;
-                struct timespec ts{0, long(std::clamp(over, 0.0002, 0.01) * 1e9)};
-                nanosleep(&ts, nullptr);
-            }
-            const double fill = double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec;
+            const double fill = pacer.wait(chunk, busy_wait, [&] { return double(sdl.SDL_GetQueuedAudioSize(dev)) / kBytesPerSec; }, now_s);
             if (fill == 0.0 && frame > 60) ++st_empty;
             st_fill_min = std::min(st_fill_min, fill);
             st_wait += now_s() - t_w0;
-            sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
+            if (mute) {
+                const std::vector<int16_t> silence(a.size(), 0);
+                sdl.SDL_QueueAudio(dev, silence.data(), uint32_t(silence.size() * sizeof(int16_t)));
+            } else {
+                sdl.SDL_QueueAudio(dev, a.data(), uint32_t(a.size() * sizeof(int16_t)));
+            }
             t_work0 = now_s();
         }
         uint32_t fw = 0, fh = 0;
