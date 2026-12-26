@@ -18,6 +18,8 @@ static FILE *sd_f;
 static char sd_path[64];
 #if __has_include("only_batch8.h") || __has_include("only_batch8b.h") || __has_include("only_batch8d.h") || __has_include("only_batch9.h")
 #define RAM_CSV_KB 640
+#elif __has_include("only_batch10b.h")
+#define RAM_CSV_KB 768
 #else
 #define RAM_CSV_KB 192
 #endif
@@ -170,6 +172,26 @@ int main(void) {
     out_printf("tv_type,%lu\nreset_type,%lu\ncount_at_main,%lu\n", (unsigned long)REG32(0x80000300),
                (unsigned long)REG32(0x8000030C), (unsigned long)C0_COUNT());
     out_end();
+#if __has_include("only_batch10a.h")
+    // Lote 10, ROM A: cenas de jogos repetidas em trechos (precisa da RAM
+    // livre para as cenas, por isso fica numa ROM propria).
+    status("lote 10a: cuts");
+    suite_cuts();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
+#if __has_include("only_batch10b.h")
+    // Lote 10, ROM B: posicao na linha do video nos modos ja rodados no
+    // console, triangulo sombreado, sobras do barramento e, por ultimo, os
+    // modos de video novos (escalas e 32 bits).
+    status("lote 10b: vipos, shade, cpu5, vipos2");
+    suite_vipos();
+    suite_shade();
+    suite_cpu5();
+    suite_vipos2();
+    status("FIM (execucao %d). pode desligar.", run_no);
+    for (;;) {}
+#endif
 #if __has_include("only_batch9.h")
     // Lote 9: primeiro o que usa codigo ja rodado no console (tempo por volta
     // e fila de escritas), depois o RSP, o codigo sem cache e por ultimo o
