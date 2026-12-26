@@ -303,7 +303,11 @@ private:
     static constexpr BusDev kBusRdram{60, 33, 24}, kBusSpMem{52, 20, 10}, kBusMi{18, 4, 0}, kBusReg{40, 20, 10};
     static constexpr BusDev kBusPifRom{702, 0, 0}, kBusPifRam{5949, 0, 0};
     static constexpr uint32_t kBusReadBack = 3, kBusReadGap = 6, kBusWriteLead = 1, kBusWide = 3;
-    static constexpr uint32_t kCartRead = 215;  // cartucho: fora do modelo, custo fixo (216 ciclos por leitura no console)
+    // Cartucho, em meios ciclos: 212 ciclos de leitura. Com uma leitura da
+    // RDRAM, dos registros ou outra do cartucho ao lado o par bate com o
+    // console em 0,4 ciclo; com uma escrita sem cache antes ou depois, que
+    // saia 9 ciclos barata, em 0,5. A folga de 0 e a de 3 dao o mesmo.
+    static constexpr uint32_t kBusCartRead = 424, kBusCartGap = 3;
     static const BusDev* bus_dev(uint32_t paddr) {
         if (paddr < 0x03F00000) return &kBusRdram;
         if (paddr >= 0x04000000 && paddr < 0x04002000) return &kBusSpMem;
