@@ -218,6 +218,22 @@ int main(int argc, char** argv) {
     int st_heavy_mhz = 0;
     int st_heavy_core = -1, st_cpu_last = -1, st_cpu_moves = 0;
     const bool pin = std::getenv("PLAYTENDO_PIN") != nullptr;
+    // PLAYTENDO_AWAKE=1: a espera nunca dorme (medir quanto dos picos nas
+    // trocas de cena vem do clock baixo de quem estava dormindo).
+    const bool awake = std::getenv("PLAYTENDO_AWAKE") != nullptr;
+    // Clock do nucleo da thread, lido a cada quadro: media e minimo da janela.
+    double st_mhz_sum = 0;
+    int st_mhz_min = 1 << 30, st_mhz_n = 0;
+    auto core_mhz = [](int cpu) {
+        char path[80];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+        long khz = 0;
+        if (FILE* ff = std::fopen(path, "r")) {
+            if (std::fscanf(ff, "%ld", &khz) != 1) khz = 0;
+            std::fclose(ff);
+        }
+        return int(khz / 1000);
+    };
     auto thread_cpu_s = [] {
         struct timespec ts{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -322,19 +338,18 @@ int main(int argc, char** argv) {
             const int rc = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
             std::fprintf(stderr, "thread de emulacao presa no nucleo %d%s\n", cpu_now, rc ? " (falhou)" : "");
         }
+        const int mhz_now = stats ? core_mhz(cpu_now) : 0;
+        if (mhz_now > 0) {
+            st_mhz_sum += mhz_now;
+            st_mhz_min = std::min(st_mhz_min, mhz_now);
+            ++st_mhz_n;
+        }
         if (stats && emu_s > st_heavy) {
             st_heavy = emu_s;
             st_heavy_core = cpu_now;
             st_heavy_cpu = thread_cpu_s() - c_emu0;
             st_heavy_gpu = (core.rdp_gpu() ? core.rdp_gpu()->gpu_seconds() : 0) - g_emu0;
-            st_heavy_mhz = 0;
-            char path[80];
-            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", sched_getcpu());
-            if (FILE* ff = std::fopen(path, "r")) {
-                long khz = 0;
-                if (std::fscanf(ff, "%ld", &khz) == 1) st_heavy_mhz = int(khz / 1000);
-                std::fclose(ff);
-            }
+            st_heavy_mhz = mhz_now;
         }
         const auto a = core.get_audio_samples();
         if (dev && !a.empty()) {
@@ -346,6 +361,8 @@ int main(int argc, char** argv) {
             const double left = chunk - (t_w0 - t_work0);
             if (power_save) {
                 busy_wait = false;
+            } else if (awake) {
+                busy_wait = true;
             } else if (left < chunk * kBusyBelow) {
                 busy_wait = true;
                 light_frames = 0;
@@ -406,10 +423,14 @@ int main(int argc, char** argv) {
         st_present += now_s() - t_p0;
         if (stats) fps.frame(now_s(), emu_s, core.vi().origin, true);
         if (stats && frame % 300 == 299) {
-            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s, quadro pesado: cpu %.2f ms, gpu %.2f ms, clock %d MHz, nucleo %d, trocas de nucleo %d\n",
+            std::fprintf(stderr, "quadro %llu: emulacao %.2f ms, espera do audio %.2f ms, present %.2f ms, fila min %.1f ms, fila vazia %d, acordado %d%s, quadro pesado: cpu %.2f ms, gpu %.2f ms, clock %d MHz, nucleo %d, trocas de nucleo %d, clock da janela %d MHz (min %d)\n",
                          static_cast<unsigned long long>(frame + 1), st_emu / 300 * 1000, st_wait / 300 * 1000,
                          st_present / 300 * 1000, st_fill_min * 1000, st_empty, st_busy, fps.window().c_str(),
-                         st_heavy_cpu * 1000, st_heavy_gpu * 1000, st_heavy_mhz, st_heavy_core, st_cpu_moves);
+                         st_heavy_cpu * 1000, st_heavy_gpu * 1000, st_heavy_mhz, st_heavy_core, st_cpu_moves,
+                         st_mhz_n ? int(st_mhz_sum / st_mhz_n) : 0, st_mhz_n ? st_mhz_min : 0);
+            st_mhz_sum = 0;
+            st_mhz_n = 0;
+            st_mhz_min = 1 << 30;
             st_heavy = 0;
             st_cpu_moves = 0;
             st_emu = st_wait = st_present = 0;
