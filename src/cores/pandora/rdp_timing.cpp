@@ -109,6 +109,22 @@ constexpr ZNarrow kZ1cCmp = {{47.3, 53.6, 55.6, 50.0, 67.5}};
 constexpr ZNarrow kZ1cImrd = {{53.9, 57.8, 54.2, 56.4, 77.7}};
 constexpr ZNarrow kZ2c = {{34.2, 34.6, 28.4, 29.0, 50.4}};
 constexpr ZNarrow kZ2cImrd = {{52.0, 52.0, 54.0, 56.1, 80.4}};
+// Triangulos de cenas de jogos (hwsuite cuts, execucao 34: 19 cenas cortadas
+// em 1848 trechos, cada um medido sozinho no console). As tabelas acima
+// vieram de primitivas de lados verticais desenhadas sempre no mesmo lugar;
+// nos triangulos dos jogos a linha custa outra coisa, e a diferenca cresce
+// com a comparacao de Z. Aqui fica a diferenca medida, por linha nao vazia,
+// por pixel e por pixel alem de 32 (linhas largas com Z saem mais baratas,
+// provavelmente pelos pixels reprovados). A causa ainda nao foi isolada
+// (alinhamento do inicio da linha, inclinacao do Z ou troca de pagina da
+// RDRAM): vale so para triangulos. Ajuste com uma cena de fora de cada vez:
+// com isto e com a largura medida linha a linha dentro do scissor o erro
+// por trecho cai de 19,3% para 8,0% e o da cena inteira de 12,0% para 3,2%.
+struct GameRow { double row, px, wide; };
+constexpr GameRow kGameFlat[2] = {{-5.5, 0.29, 0.11}, {-5.8, 0.40, 0.41}};  // 16 bits sem Z: sem e com leitura da imagem
+// 1 ciclo, 1 ciclo com leitura da imagem, 2 ciclos, 2 ciclos com leitura.
+constexpr GameRow kGameZ[4] = {{6.0, 0.88, 1.3}, {28.0, 0.0, 1.5}, {22.0, 0.56, 1.1}, {22.0, 0.19, 0.5}};
+constexpr double kGameZEmpty = -10.0;  // linha de triangulo sem nenhum pixel
 static double z_narrow(const ZNarrow& t, double px, double at32) {
     if (px <= 1.0) return t.c[0];
     if (px >= 16.0) return t.c[4] + (at32 - t.c[4]) * (px - 16.0) / 16.0;
@@ -143,15 +159,18 @@ static double row_table(const RowTable& t, double px) {
 // so vale para trechos inteiros reprovados. O modelo ainda nao sabe quantos
 // falham, porque o custo sai antes do desenho.
 double RdpTiming::line(double px, bool rect) const {
-    (void)rect;
     const uint32_t cycle = uint32_t(other_modes_ >> 52) & 3;
     const double bytes = ci_size_ == 3 ? 4.0 : ci_size_ == 2 ? 2.0 : 1.0;
     if (cycle == 3) return fill_row(bytes * px);
     if (cycle == 2) return ci_size_ == 2 ? row_table(kRowCopy, px) : 8.0 + 0.29 * bytes * px;
     const double sz = bytes / 2;
     const bool imrd = other_modes_ & 0x40, zr = other_modes_ & 0x10, zw = other_modes_ & 0x20;
-    if (ci_size_ == 2 && !zr && !zw)
-        return row_table(cycle == 1 ? (imrd ? kRow2cImrd : kRow2c) : (imrd ? kRow1cImrd : kRow1c), px);
+    if (ci_size_ == 2 && !zr && !zw) {
+        const double c = row_table(cycle == 1 ? (imrd ? kRow2cImrd : kRow2c) : (imrd ? kRow1cImrd : kRow1c), px);
+        if (rect || px < 0.01) return c;
+        const GameRow& g = kGameFlat[imrd ? 1 : 0];
+        return std::max(c + g.row + g.px * px - g.wide * std::max(px - 32.0, 0.0), 4.0);
+    }
     double mem = 0.92 * sz;
     double base = 14.0;
     if (imrd) {
@@ -166,12 +185,16 @@ double RdpTiming::line(double px, bool rect) const {
     }
     const double pipe = cycle == 1 ? 2.0 : 1.0;
     const double slope = std::max(pipe, mem);
+    const bool game = zr && !rect;
+    const GameRow& g = kGameZ[(cycle == 1 ? 2 : 0) + (imrd ? 1 : 0)];
+    const double extra = !game ? 0.0 : px < 0.01 ? kGameZEmpty : g.row + g.px * px;
     if ((zr || zw) && ci_size_ == 2 && px < 32.0) {
         const ZNarrow& t = cycle == 1 ? (imrd ? kZ2cImrd : kZ2c) : imrd ? kZ1cImrd : (zr && !zw) ? kZ1cCmp : kZ1c;
-        return z_narrow(t, px, std::max(base + 32.0 * slope, 62.0));
+        return z_narrow(t, px, std::max(base + 32.0 * slope, 62.0)) + extra;
     }
-    const double c = base + px * slope;
-    return (zr || zw) ? std::max(c, 62.0) : c;
+    double c = base + px * slope;
+    if (game && px > 32.0) c -= (px - 32.0) * std::min(g.wide, slope - 1.0);
+    return ((zr || zw) ? std::max(c, 62.0) : c) + extra;
 }
 
 // Desenho: fill e copy so escrevem a cor; 1 e 2 ciclos leem tambem com Z ou
@@ -195,7 +218,6 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
     banks_ = 0;
     const double sx0 = double(sc_xh_) / 4, sx1 = double(sc_xl_) / 4;
     const double sy0 = double(sc_yh_) / 4, sy1 = double(sc_yl_) / 4;
-    const double sw = sx1 > sx0 ? sx1 - sx0 : 0;
     const uint32_t cycle = uint32_t(other_modes_ >> 52) & 3;
     const double after = (other_modes_ >> 55) & 1 ? kOnePrim : 0;
     switch (op) {
@@ -212,21 +234,24 @@ uint32_t RdpTiming::cost(const uint64_t* w, uint32_t op) {
         const double yl = sext(bits(w0, 32, 14), 14) / 4.0, ym = sext(bits(w0, 16, 14), 14) / 4.0, yh = sext(bits(w0, 0, 14), 14) / 4.0;
         auto fx = [](uint64_t v) { return double(int32_t(uint32_t(v))) / 65536.0; };
         const double xl = fx(w[1] >> 32), dxl = fx(w[1]), xh = fx(w[2] >> 32), dxh = fx(w[2]), xm = fx(w[3] >> 32), dxm = fx(w[3]);
-        // Largura de cada metade (linear em y), integrada so nas linhas do scissor.
-        auto area = [&](double y0, double y1, auto width) {
-            y0 = std::max(y0, sy0);
-            y1 = std::min(y1, sy1);
-            if (y1 <= y0) return 0.0;
-            const double a = std::min(std::fabs(width(y0)), sw), b = std::min(std::fabs(width(y1)), sw);
-            return (a + b) / 2 * (y1 - y0);
-        };
-        const double px = area(yh, ym, [&](double y) { return (xh + dxh * (y - yh)) - (xm + dxm * (y - yh)); }) +
-                          area(ym, yl, [&](double y) { return (xh + dxh * (y - yh)) - (xl + dxl * (y - ym)); });
         const double rows = std::floor(std::max(0.0, std::min(yl, sy1) - std::max(yh, sy0)));
         // Linhas acima do scissor: 1 ciclo cada para avancar (n64brew).
         const double skipped = std::max(0.0, std::min(yl, sy0) - yh);
         const uint32_t words = 4 + ((op & 4) ? 8 : 0) + ((op & 2) ? 8 : 0) + ((op & 1) ? 2 : 0);
-        const double span = rows > 0 ? rows * line(px / rows, false) : 0.0;
+        // Linha a linha: a largura vale so dentro do scissor (a parte do
+        // triangulo fora da tela nao e desenhada) e o custo de uma linha nao
+        // e linear na largura.
+        double span = 0.0;
+        if (rows > 0) {
+            const double ytop = std::max(yh, sy0);
+            for (int r = 0, n = int(rows); r < n; ++r) {
+                const double yc = ytop + r + 0.5;
+                const double xa = xh + dxh * (yc - yh);
+                const double xb = yc < ym ? xm + dxm * (yc - yh) : xl + dxl * (yc - ym);
+                const double lo = std::max(std::min(xa, xb), sx0), hi = std::min(std::max(xa, xb), sx1);
+                span += line(std::max(hi - lo, 0.0), false);
+            }
+        }
         if (span > 0) draw_traffic();
         return whole(kPrim + kWord * words + after + skipped + span);
     }
