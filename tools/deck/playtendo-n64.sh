@@ -20,7 +20,7 @@ name=$(basename -- "$rom")
 name=${name%.*}
 ln -sfn "logs/$name.log" "$HOME/.local/share/playtendo/last-run.log"
 # Tempos a cada 300 quadros no log, para diagnostico (PANDORA_STATS= desliga).
-# Variaveis de teste (PLAYTENDO_PACER, PLAYTENDO_PIN...), uma por linha, sem
+# Variaveis de teste (PLAYTENDO_PACER, PLAYTENDO_AWAKE...), uma por linha, sem
 # precisar de teclado no Deck: ~/.config/playtendo/env.
 [ -f "$HOME/.config/playtendo/env" ] && { set -a; . "$HOME/.config/playtendo/env"; set +a; }
 export PANDORA_STATS="${PANDORA_STATS-1}"
