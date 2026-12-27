@@ -16,10 +16,11 @@
 //   pesada e esvaziou numa demo que antes passava com folga;
 // - fila baixa: o quadro sai na hora, sem esperar (prioridade para o som);
 // - fila acima do teto: espera caber, como antes (a latencia tem limite).
-// Estado: o ritmo pelo relogio fica desligado por padrao. Em sessao real no
-// Steam Deck os picos de emulacao nas trocas de cena cresceram cerca de
-// 10 ms com ele (causa ainda nao isolada) e o som falhou num jogo que passava
-// com o ritmo antigo. PLAYTENDO_PACER=clock liga para medir.
+// O ritmo pelo relogio precisa da espera acordada: num Steam Deck, dormindo
+// nas cenas leves, o nucleo caia para 2,4 GHz e os primeiros quadros de uma
+// cena pesada levavam 30 ms em vez de 21, o bastante para esvaziar a fila.
+// O player do N64 usa o relogio com a espera sempre acordada; o de NES e
+// SNES segue pela fila. PLAYTENDO_PACER=clock ou queue troca.
 #pragma once
 
 #include <algorithm>
@@ -32,9 +33,8 @@ namespace playtendo::tools {
 class FramePacer {
 public:
     // latency: fila maxima em regime (s); block: bloco do dispositivo (s).
-    FramePacer(double latency, double block) : latency_(latency), block_(block) {
-        const char* e = std::getenv("PLAYTENDO_PACER");
-        clock_ = e && !std::strcmp(e, "clock");
+    FramePacer(double latency, double block, bool by_clock) : latency_(latency), block_(block), clock_(by_clock) {
+        if (const char* e = std::getenv("PLAYTENDO_PACER")) clock_ = !std::strcmp(e, "clock");
     }
     bool by_clock() const { return clock_; }
 

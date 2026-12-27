@@ -35,21 +35,20 @@
 // O video nao bloqueia (sem vsync): o quadro vai para a tela assim que fica
 // pronto, uma vez. Dois relogios (vsync e fila de som) brigam
 // e fazem quadros atrasarem, repetirem e o som falhar.
-// Espera acordada depois de quadro pesado: num Steam Deck (amd-pstate-epp,
-// balance_performance) o nucleo fica em 2,4 GHz dos 3,5 enquanto a thread
-// dorme um ou dois milissegundos por quadro, e um trecho que cabe no quadro
-// com o clock cheio passa a nao caber. Um quadro que deixa menos de 30% do
-// seu tempo livre faz a espera seguinte girar em vez de dormir (o clock
-// sobe); depois de 30 quadros seguidos com mais de 55% livres, volta a
-// dormir, e cenas leves nao gastam bateria a mais. O jogo ja comeca
-// acordado: o boot (JIT compilando tudo pela primeira vez) e pesado.
+// Espera acordada: num Steam Deck (amd-pstate-epp, balance_performance) o
+// nucleo fica em 2,4 GHz dos 3,5 enquanto a thread dorme entre os quadros, e
+// os primeiros quadros de uma cena pesada passam a nao caber no quadro. A
+// espera gira em vez de dormir, sempre; --power-save dorme sempre e volta ao
+// ritmo pela fila. PLAYTENDO_AWAKE=0 liga a regra antiga (gira depois de um
+// quadro que deixa menos de 30% do tempo livre, dorme depois de 30 quadros
+// seguidos com mais de 55% livres), que com o ritmo pelo relogio deixou o
+// som falhar nas trocas de cena.
 // PANDORA_STATS=1 imprime, a cada 300 quadros, os tempos medios de emulacao,
 // de espera do audio e de apresentacao, o minimo da fila de som, quantos
 // quadros esperaram acordados e, de tools/play_stats.hpp, o quadro mais
 // lento, a cadencia e os fps da tela e do jogo com minimo e maximo; no fim,
 // o resumo da sessao. PANDORA_MUTE=1 poe silencio na fila de som.
 #include <dlfcn.h>
-#include <pthread.h>
 #include <sched.h>
 #include <strings.h>
 #include <ctime>
@@ -211,16 +210,17 @@ int main(int argc, char** argv) {
     constexpr double kAudioPrime = 0.040;  // silencio na fila ao comecar
     bool audio_primed = false;
     double t_work0 = now_s();  // fim da ultima espera: comeco do trabalho do quadro
-    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / 48000.0);
+    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / 48000.0, !power_save);
     if (dev && stats) std::fprintf(stderr, "audio: %d Hz, blocos de %u amostras, ritmo %s\n", have.freq, unsigned(have.samples), pacer.by_clock() ? "pelo relogio" : "pela fila");
     double st_emu = 0, st_wait = 0, st_present = 0, st_fill_min = 1e9;
     double st_heavy = 0, st_heavy_cpu = 0, st_heavy_gpu = 0;
     int st_heavy_mhz = 0;
     int st_heavy_core = -1, st_cpu_last = -1, st_cpu_moves = 0;
-    const bool pin = std::getenv("PLAYTENDO_PIN") != nullptr;
-    // PLAYTENDO_AWAKE=1: a espera nunca dorme (medir quanto dos picos nas
-    // trocas de cena vem do clock baixo de quem estava dormindo).
-    const bool awake = std::getenv("PLAYTENDO_AWAKE") != nullptr;
+    // A espera nunca dorme (so com --power-save): medido num Steam Deck, o
+    // nucleo de quem dorme nas cenas leves esta a 2,4 GHz quando a cena pesada
+    // comeca. PLAYTENDO_AWAKE=0 volta a dormir depois de quadros leves.
+    const char* awake_env = std::getenv("PLAYTENDO_AWAKE");
+    const bool awake = !(awake_env && awake_env[0] == '0');
     // Clock do nucleo da thread, lido a cada quadro: media e minimo da janela.
     double st_mhz_sum = 0;
     int st_mhz_min = 1 << 30, st_mhz_n = 0;
@@ -322,21 +322,11 @@ int main(int argc, char** argv) {
         // O quadro mais pesado da janela, decomposto: tempo de CPU desta
         // thread, tempo de GPU do RDP e o clock do nucleo na hora. Diz se um
         // pico e trabalho, espera por outra thread ou clock baixo.
-        // Troca de nucleo: a thread que chega num nucleo frio roda no clock
-        // baixo dele. PLAYTENDO_PIN=1 prende a thread de emulacao no nucleo
-        // em que ela esta depois de 600 quadros (as outras threads ja
-        // existem), para medir se os picos vem da troca.
+        // Trocas de nucleo da thread de emulacao (nao explicaram os picos).
         const int cpu_now = sched_getcpu();
         if (cpu_now != st_cpu_last) {
             if (st_cpu_last >= 0) ++st_cpu_moves;
             st_cpu_last = cpu_now;
-        }
-        if (pin && frame == 600) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpu_now, &set);
-            const int rc = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-            std::fprintf(stderr, "thread de emulacao presa no nucleo %d%s\n", cpu_now, rc ? " (falhou)" : "");
         }
         const int mhz_now = stats ? core_mhz(cpu_now) : 0;
         if (mhz_now > 0) {

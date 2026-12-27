@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
     const double bytes_per_sec = double(rate) * 4;
     auto now_s = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const bool stats = std::getenv("PLAYTENDO_STATS") != nullptr;
-    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / double(rate));
+    playtendo::tools::FramePacer pacer(kAudioLatency, (have.samples ? have.samples : 1024) / double(rate), false);
     // Espera acordada depois de quadro pesado (ver o pandora_play); aqui o
     // jogo comeca dormindo: NES e SNES sao leves.
     constexpr double kBusyBelow = 0.30, kSleepAbove = 0.55;
