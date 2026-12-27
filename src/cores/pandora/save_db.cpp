@@ -98,15 +98,24 @@ constexpr CartEntry kCart[] = {
 
 } // namespace
 
+// As tabelas foram medidas com as ROMs que havia (quase so americanas e
+// japonesas). O save e do cartucho do jogo, nao da regiao: sem o codigo
+// exato, vale o de outra regiao do mesmo jogo (as tres primeiras letras).
+// Sem isso a versao europeia de um jogo de EEPROM de 16 Kbit recebia a de
+// 4 Kbit e recusava o controle ("NO CONTROLLER" na tela de titulo).
 int eeprom_kbit_for(const uint8_t code[4]) {
     for (const Entry& e : kEeprom)
         if (e.code[0] && std::memcmp(e.code, code, 4) == 0) return e.kbit;
+    for (const Entry& e : kEeprom)
+        if (e.code[0] && std::memcmp(e.code, code, 3) == 0) return e.kbit;
     return 4;
 }
 
 CartSave cart_save_for(const uint8_t code[4]) {
     for (const CartEntry& e : kCart)
         if (e.code[0] && std::memcmp(e.code, code, 4) == 0) return e.kind;
+    for (const CartEntry& e : kCart)
+        if (e.code[0] && std::memcmp(e.code, code, 3) == 0) return e.kind;
     return CartSave::None;
 }
 
